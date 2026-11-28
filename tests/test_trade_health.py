@@ -1,5 +1,5 @@
 import unittest
-from trade_health import quote_health, bar_health, order_activity
+from trade_health import quote_health, bar_health, order_activity, stale_broker_supervision
 from datetime import datetime, timezone
 
 class TradeHealthTests(unittest.TestCase):
@@ -21,3 +21,14 @@ class TradeHealthTests(unittest.TestCase):
         result=order_activity([{"id":"1","created_at":90,"filled_at":95,"status":"filled"}],100000,True)
         self.assertEqual(result["filled_orders_24h"],0)
         self.assertIsNotNone(result["last_fill_utc"])
+
+    def test_broker_outage_with_unknown_stock(self):
+        r=stale_broker_supervision([{"symbol":"AEP","qty":"2"},{"symbol":"BTCUSD","asset_class":"crypto","qty":"1"},{"symbol":"BAD","qty":"x"}])
+        self.assertFalse(r["broker_data_fresh"])
+        self.assertEqual(r["unknown_positions"],["AEP"])
+        self.assertEqual(r["unmanaged_positions"]["AEP"]["protection_status"],"BROKER_DATA_STALE")
+        self.assertEqual(r["actions"],{})
+
+    def test_capped_broker_counts_marked_as_lower_bound(self):
+        r=order_activity([],100,True,history_may_be_capped=True)
+        self.assertTrue(r["history_may_be_capped"])
