@@ -2155,10 +2155,33 @@ def main() -> None:
 
                 # V4.5 dynamic opportunity universe. Existing positions are always kept active.
                 closes_map = {ss: bars_cache.get_closes(ss) for ss in stocks}
+                # In PAPER mode, rank entry candidates only if their data can pass
+                # the existing freshness checks. Never consume a slot with a stale
+                # quote or bar, and never remove existing positions from supervision.
+                eligible_stock_symbols = None
+                if cfg.paper:
+                    eligible_stock_symbols = set()
+                    _rank_now = time.time()
+                    _rank_bar_limit = max(180, timeframe_to_seconds(timeframe)*5)
+                    for _sym in stocks:
+                        try:
+                            _q = quotes_by_sym.get(_sym.upper()) or {}
+                            _bid, _ask = float(_q.get("bp") or 0), float(_q.get("ap") or 0)
+                            _dt = parse_any_ts(_q.get("t") or _q.get("timestamp"))
+                            _bars = bars_cache.get_bars(_sym)
+                            _last = epoch((_bars[-1] if _bars else {}).get("t"))
+                            if (closes_map.get(_sym) and math.isfinite(_bid) and math.isfinite(_ask)
+                                    and 0 < _bid <= _ask and _dt is not None
+                                    and -2 <= _rank_now - _dt.timestamp() <= quote_stale_sec
+                                    and _last is not None and -2 <= _rank_now - _last <= _rank_bar_limit):
+                                eligible_stock_symbols.add(_sym)
+                        except (ValueError, TypeError, OverflowError, AttributeError):
+                            continue
                 if dynamic_universe_enabled:
                     active_universe, universe_scores = dynamic_universe(
                         stocks, closes_map, quotes_by_sym, intelligence,
                         top_n=dynamic_universe_top_n, positions=positions_map,
+                        eligible_symbols=eligible_stock_symbols,
                     )
                 else:
                     active_universe, universe_scores = list(stocks), {ss: 50.0 for ss in stocks}
@@ -3136,7 +3159,7 @@ def main() -> None:
                                 if crypto_strategy_mode == "scalp":
                                     confirmations = crypto_long_confirmations(
                                         closes, st.get("price"), fast_sma, slow_sma, hype_mom_n,
-                                        min_mom_pct, min_move_pct, min_slope_pct, crypto_entry_confirm_bars,
+                                        min_mom_pct, min_move_pct, min_slope_pct, tier_confirm_required,
                                     )
                                 st["debug"]["entry_confirmations"] = confirmations
                                 st["debug"]["entry_confirmations_required"] = tier_confirm_required
@@ -3150,7 +3173,14 @@ def main() -> None:
                                 elif not runtime_audit.summary()["persistent"] and not cfg.paper:
                                     st["action"] = "WAIT_PERSISTENT_STORAGE"
                                 elif intelligence_enabled and not bool(intel.get("entry_allowed")):
-                                    st["action"] = f"WAIT_INTEL:{float(intel.get('score', 0)):.0f}"
+                                    if bool(intel.get("event_blackout")):
+                                        st["action"] = "WAIT_EVENT_BLACKOUT"
+                                    elif bool(intel.get("risk_veto")):
+                                        st["action"] = "WAIT_RISK_VETO"
+                                    elif float(intel.get("score", 0) or 0) < tier_score_threshold:
+                                        st["action"] = f"WAIT_SCORE:{float(intel.get('score', 0)):.0f}/{tier_score_threshold:.0f}"
+                                    else:
+                                        st["action"] = f"WAIT_INTEL:{float(intel.get('score', 0)):.0f}"
                                 elif (profit_engine_enabled and profit_plan is not None and crypto_tier == 2
                                       and float(profit_plan.expected_value_bps or -999.0) < (crypto_min_net_edge_bps + crypto_tier2_ev_bonus_bps)):
                                     st["action"] = f"WAIT_TIER2_EDGE:{profit_plan.expected_value_bps:+.0f}bp"
@@ -3299,6 +3329,8 @@ def main() -> None:
                     "blocker_counts": dict(blocker_top),
                     "active_universe_size": len(active_universe_set) if trade_stocks and stock_ok else 0,
                     "configured_dynamic_top_n": dynamic_universe_top_n,
+                    "eligible_stock_symbols": (len(eligible_stock_symbols) if eligible_stock_symbols is not None else None) if trade_stocks and stock_ok else None,
+                    "universe_state": "DISABLED" if not trade_stocks else ("MARKET_CLOSED" if not stock_ok else "SCANNING"),
                     "global_risk": round(float(getattr(intelligence, "global_risk", 0.0) or 0.0), 2) if intelligence_enabled else None,
                 },
                 "adaptive_edge": {
