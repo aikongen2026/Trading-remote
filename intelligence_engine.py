@@ -1086,7 +1086,9 @@ class IntelligenceEngine:
             self.source_health["gdelt"] = f"OK:{n}"
         except Exception as exc:
             self.external_retry_after["gdelt"] = time.time() + 30 * 60
-            self.source_health["gdelt"] = f"DEGRADED:{type(exc).__name__}:BACKOFF_30M"
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            detail = f":{status}" if status is not None else ""
+            self.source_health["gdelt"] = f"DEGRADED:{type(exc).__name__}{detail}:BACKOFF_30M"
 
     # -------------------- official sources --------------------
     def _poll_rss(self, source: str, url: str) -> int:
@@ -1245,7 +1247,9 @@ class IntelligenceEngine:
             self.source_health["sec"] = f"OK:{count}"
         except Exception as exc:
             self.external_retry_after["sec"] = time.time() + 60 * 60
-            self.source_health["sec"] = f"DEGRADED:{type(exc).__name__}:BACKOFF_60M"
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            detail = f":{status}" if status is not None else ""
+            self.source_health["sec"] = f"DEGRADED:{type(exc).__name__}{detail}:BACKOFF_60M"
 
     # -------------------- cross-market regime --------------------
     def _market_regime(self) -> None:
