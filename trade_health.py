@@ -24,7 +24,8 @@ def quote_health(bid, ask, timestamp, now, max_age):
             "limit_sec": max_age, "valid_book": valid}
 
 def bar_health(bars, now, timeframe_sec):
-    t = stamp((bars[-1] if bars else {}).get("t"))
+    last = bars[-1] if bars else {}
+    t = stamp(last.get("t") or last.get("timestamp"))
     age = now - t if t is not None else None
     limit = max(180, timeframe_sec * 3)
     return {"fresh": bool(age is not None and -2 <= age <= limit),
