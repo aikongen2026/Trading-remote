@@ -42,7 +42,7 @@ from runtime_audit import RuntimeAudit, EntryConfirmation, supervise_stocks, epo
 from broker_history import BrokerHistory
 from state_storage import resolve_state_dir, health as backup_health
 from render_usage_guard import read_usage, throttle_limits
-from trade_health import quote_health, bar_health, order_activity
+from trade_health import quote_health, bar_health, order_activity, stale_broker_supervision
 
 try:
     import tkinter as tk
@@ -84,7 +84,7 @@ def merge_fresh_stream_quotes(rest_quotes: Dict[str, Dict[str, Any]], symbols: L
         try:
             bid, ask = float(stream.get("bid") or 0), float(stream.get("ask") or 0)
             stamp = parse_any_ts(stream.get("ts"))
-            if not (bid > 0 and ask >= bid and stamp):
+            if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask >= bid and stamp):
                 continue
             age = (now - stamp).total_seconds()
             if not (-2 <= age <= max(1, int(stale_sec))):
@@ -2050,27 +2050,13 @@ def main() -> None:
             broker_fresh = all(time.time()-cache["ts"] < 15 for cache in (cached_positions, cached_orders, cached_open_orders, cached_clock))
             if "orders" in results and not isinstance(results.get("open_orders"), list):
                 broker_fresh = False
-            supervision = {"actions": {}, "unknown_positions": [], "missing_protection": []}
+            supervision = stale_broker_supervision(pos_raw)
             if broker_fresh:
                 supervision = supervise_stocks(api, pos_raw, orders, trade_plans, execution_guard,
                                                control, clk, runtime_audit,
                                                open_orders=cached_open_orders.get("value") or [])
                 save_trade_plans(trade_plans)
             else:
-                supervision["broker_data_fresh"] = False
-                # Do not present unknown positions as safe if the latest broker
-                # open-order snapshot cannot be verified. This is read-only.
-                for _p in pos_raw if isinstance(pos_raw, list) else []:
-                    _symbol = str(_p.get("symbol") or "").upper()
-                    _is_crypto = "/" in _symbol or str(_p.get("asset_class") or "").lower() == "crypto"
-                    if _symbol and not _is_crypto and float(_p.get("qty") or 0) > 0:
-                        supervision["unknown_positions"].append(_symbol)
-                        supervision["unmanaged_positions"][_symbol] = {
-                            "qty": float(_p.get("qty") or 0),
-                            "protection_status": "BROKER_DATA_STALE",
-                            "open_stop_orders": None,
-                            "open_stop_qty": None,
-                        }
                 notes.append("Broker data stale: entries blocked; stock protection status unverified")
             if supervision["actions"]:
                 notes.append("Risk supervision: " + json.dumps(supervision["actions"]))
@@ -2209,6 +2195,7 @@ def main() -> None:
                         "debug": {},
                     }
 
+                    quote_is_stale_early = True
                     try:
                         pos = position_for_symbol(positions_map, sym)
                         if pos:
@@ -2257,9 +2244,10 @@ def main() -> None:
                                 pass
 
                         closes = bars_cache.get_closes(sym.upper())
-                        quote_dt = parse_any_ts(st.get("quote_time")) if st.get("quote_time") else None
-                        quote_is_stale_early = not (quote_dt and st.get("bid") and st.get("ask") and quote_age_ok
-                                                   and -2 <= (utc_now()-quote_dt).total_seconds() <= quote_stale_sec)
+                        qh = quote_health(st.get("bid"), st.get("ask"), st.get("quote_time"), time.time(), quote_stale_sec)
+                        quote_is_stale_early = not qh["fresh"]
+                        st["debug"].update({"quote_fresh": qh["fresh"], "quote_age_sec": qh["age_sec"],
+                                            "quote_fresh_limit_sec": qh["limit_sec"]})
                         if quote_is_stale_early:
                             # Never feed stale/wide quotes into EV, stop-loss, or sizing.
                             if "spread_bps" in st["debug"]:
@@ -2352,14 +2340,15 @@ def main() -> None:
                                 st["debug"]["risk_veto"] = intel.get("risk_veto")
                             except Exception as e:
                                 st["debug"]["intel_error"] = str(e)
+                                intel["entry_allowed"] = False
 
                         intel["entry_threshold"] = intelligence_entry_score
                         profit_plan = None
-                        if profit_engine_enabled and st.get("price"):
+                        if profit_engine_enabled and st.get("price") and not quote_is_stale_early:
                             try:
                                 profit_plan = profit_engine.plan(
                                     market="STOCK", symbol=sym, price=float(st["price"]), closes=closes,
-                                    spread_bps=0.0 if quote_is_stale_early else float(st["debug"].get("spread_bps", 0.0) or 0.0),
+                                    spread_bps=float(st["debug"]["spread_bps"]),
                                     intelligence=intel, strategy=effective_strategy, profile=activity_profile,
                                     account_equity=account_equity, base_stock_qty=stock_qty,
                                     stock_slippage_bps=stock_slippage_bps,
@@ -2418,7 +2407,9 @@ def main() -> None:
 
                         # Stale quotes block new entries, but existing positions must still
                         # be able to execute protective exits.
-                        quote_is_stale = quote_is_stale_early
+                        qh = quote_health(st.get("bid"), st.get("ask"), st.get("quote_time"), time.time(), quote_stale_sec)
+                        quote_is_stale = not qh["fresh"]
+                        st["debug"].update({"quote_fresh": qh["fresh"], "quote_age_sec": qh["age_sec"]})
                         pkey = trade_plan_key("STOCK", sym)
                         saved_plan = trade_plans.get(pkey) if isinstance(trade_plans.get(pkey), dict) else {}
 
@@ -2684,6 +2675,8 @@ def main() -> None:
                             qty = float(profit_plan.qty) if profit_engine_enabled and profit_plan is not None else stock_qty
                             if not broker_fresh:
                                 st["action"] = "WAIT_BROKER_DATA"
+                            elif quote_is_stale:
+                                st["action"] = "QUOTE_STALE"
                             elif not bar_fresh:
                                 st["action"] = "WAIT_FRESH_BARS"
                             elif not runtime_audit.summary()["persistent"] and not cfg.paper:
@@ -3010,6 +3003,7 @@ def main() -> None:
                                     st["debug"]["risk_veto"] = intel.get("risk_veto")
                                 except Exception as e:
                                     st["debug"]["intel_error"] = str(e)
+                                    intel["entry_allowed"] = False
 
                             intel["entry_threshold"] = tier_score_threshold
                             profit_plan = None
@@ -3084,8 +3078,11 @@ def main() -> None:
                                 st["debug"]["position_pnl_pct"] = round(pnl_pct, 6)
                                 if k not in position_seen_ts:
                                     position_seen_ts[k] = epoch(saved_plan.get("entry_filled_at") or saved_plan.get("created_at")) or now_crypto_ts
-                                peak = max(position_peak_price.get(k, live_price), live_price)
-                                position_peak_price[k] = peak
+                                # Never advance trailing-stop state from a stale quote or bar.
+                                peak = position_peak_price.get(k, avg_entry)
+                                if not quote_is_stale:
+                                    peak = max(peak, live_price)
+                                    position_peak_price[k] = peak
                                 held_sec = max(0.0, now_crypto_ts - position_seen_ts.get(k, now_crypto_ts))
                                 st["debug"]["held_sec"] = int(held_sec)
 
@@ -3336,7 +3333,8 @@ def main() -> None:
                 except Exception:
                     pass
             blocker_top = sorted(blocker_counts.items(), key=lambda kv: (-kv[1], kv[0]))
-            trade_activity = order_activity(flatten_orders(orders), time.time(), broker_fresh)
+            trade_activity = order_activity(flatten_orders(orders), time.time(), broker_fresh,
+                                            history_may_be_capped=len(orders) >= 500)
 
             out = {
                 "version": runtime_bot_version(),
