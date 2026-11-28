@@ -42,6 +42,7 @@ from runtime_audit import RuntimeAudit, EntryConfirmation, supervise_stocks, epo
 from broker_history import BrokerHistory
 from state_storage import resolve_state_dir, health as backup_health
 from render_usage_guard import read_usage, throttle_limits
+from trade_health import quote_health, bar_health, order_activity
 
 try:
     import tkinter as tk
@@ -90,7 +91,10 @@ def merge_fresh_stream_quotes(rest_quotes: Dict[str, Dict[str, Any]], symbols: L
                 continue
             previous = merged.get(sym) or merged.get(sym.upper()) or {}
             prev_dt = parse_any_ts(previous.get("t") or previous.get("timestamp"))
-            if prev_dt is None or stamp > prev_dt:
+            previous_ok = quote_health(previous.get("bp"), previous.get("ap"),
+                                       previous.get("t") or previous.get("timestamp"),
+                                       now.timestamp(), stale_sec)["fresh"]
+            if not previous_ok or prev_dt is None or stamp > prev_dt:
                 merged[sym.upper()] = {"bp": bid, "ap": ask, "t": stamp.isoformat()}
         except (ValueError, TypeError, OverflowError):
             continue
@@ -2910,6 +2914,8 @@ def main() -> None:
                             "quote_time": None, "signal": None, "pos_qty": 0, "avg_entry": None,
                             "action": "NONE", "error": "", "debug": {"session": "24/7"},
                         }
+                        # Per-symbol initialization also covers exceptions before quote parsing.
+                        quote_is_stale = True
                         try:
                             pos = position_for_symbol(positions_map, sym)
                             if pos:
@@ -2939,6 +2945,21 @@ def main() -> None:
                                         if age > max(quote_stale_sec, 30):
                                             quote_age_ok = False
 
+                            # Record freshness independently of whichever decision gate wins.
+                            qh = quote_health(st.get("bid"), st.get("ask"), st.get("quote_time"),
+                                              time.time(), max(quote_stale_sec, 30))
+                            bh = bar_health(crypto_bars_cache.get_bars(sym), time.time(),
+                                            timeframe_to_seconds(timeframe))
+                            st["debug"].update({"quote_fresh": qh["fresh"], "quote_age_sec": qh["age_sec"],
+                                                "quote_fresh_limit_sec": qh["limit_sec"],
+                                                "bar_fresh": bh["fresh"], "bar_age_sec": bh["age_sec"],
+                                                "bar_fresh_limit_sec": bh["limit_sec"],
+                                                "effective_strategy": crypto_strategy_mode})
+                            quote_is_stale = not qh["fresh"]
+                            if quote_is_stale:
+                                st["debug"]["stale_quote_ignored"] = True
+                                st["debug"].pop("spread_bps", None)
+                                st["bid"] = st["ask"] = st["spread"] = st["price"] = None
                             closes = crypto_bars_cache.get_closes(sym)
                             if closes and st["price"] is None:
                                 st["price"] = closes[-1]
@@ -2978,6 +2999,9 @@ def main() -> None:
                                     )
                                     intel["exit_bias"] = bool(float(intel.get("score", 50)) <= intelligence_exit_score)
                                     st["debug"]["intel_score"] = intel.get("score")
+                                    st["debug"]["intel_reason"] = intel.get("reason")
+                                    st["debug"]["technical_score"] = intel.get("technical")
+                                    st["debug"]["mtf_score"] = intel.get("mtf")
                                     st["debug"]["news_score"] = intel.get("news")
                                     st["debug"]["regime_score"] = intel.get("regime")
                                     st["debug"]["global_risk"] = intel.get("global_risk")
@@ -2989,7 +3013,7 @@ def main() -> None:
 
                             intel["entry_threshold"] = tier_score_threshold
                             profit_plan = None
-                            if profit_engine_enabled and st.get("price"):
+                            if profit_engine_enabled and st.get("price") and not quote_is_stale and bh["fresh"]:
                                 try:
                                     profit_plan = profit_engine.plan(
                                         market="CRYPTO", symbol=sym, price=float(st["price"]), closes=closes,
@@ -3006,6 +3030,7 @@ def main() -> None:
                                     pd = profit_plan.to_dict()
                                     st["debug"].update({
                                         "prob_up_pct": pd.get("probability_up_pct"),
+                                        "p_tp_before_sl_pct": pd.get("probability_tp_before_sl_pct"),
                                         "ev_bps": pd.get("expected_value_bps"),
                                         "dynamic_tp_pct": pd.get("take_profit_pct"),
                                         "dynamic_sl_pct": pd.get("stop_loss_pct"),
@@ -3026,9 +3051,12 @@ def main() -> None:
                                 symbols_state[sym] = st
                                 continue
 
-                            quote_dt = parse_any_ts(st.get("quote_time")) if st.get("quote_time") else None
-                            quote_is_stale = not (quote_dt and st.get("bid") and st.get("ask") and quote_age_ok
-                                                  and -2 <= (utc_now()-quote_dt).total_seconds() <= max(quote_stale_sec, 30))
+                            # Recheck at decision time; earlier analytics may have taken time.
+                            qh = quote_health(st.get("bid"), st.get("ask"), st.get("quote_time"),
+                                              time.time(), max(quote_stale_sec, 30))
+                            quote_is_stale = not qh["fresh"]
+                            st["debug"]["quote_fresh"] = qh["fresh"]
+                            st["debug"]["quote_age_sec"] = qh["age_sec"]
                             # Keep crypto shadow training evidence, including rejected entries.
                             # Challengers only write observations; they cannot submit orders.
                             if champion_challenger_enabled and st.get("price") and not quote_is_stale:
@@ -3086,7 +3114,16 @@ def main() -> None:
 
                                 exit_reason = ""
                                 soft_reason = ""
-                                if tp_pct > 0 and pnl_pct >= tp_pct:
+                                if quote_is_stale:
+                                    # A last-bar fallback is not an executable quote. Pending
+                                    # exits were reconciled above; time-based exits still apply.
+                                    if crypto_max_hold_sec > 0 and held_sec >= crypto_max_hold_sec:
+                                        exit_reason = "MAX_HOLD"
+                                    else:
+                                        st["action"] = "QUOTE_STALE_HOLD"
+                                        symbols_state[sym] = st
+                                        continue
+                                elif tp_pct > 0 and pnl_pct >= tp_pct:
                                     exit_reason = "TAKE_PROFIT"
                                 elif sl_pct > 0 and pnl_pct <= -sl_pct:
                                     exit_reason = "STOP_LOSS"
@@ -3166,6 +3203,10 @@ def main() -> None:
 
                                 if not broker_fresh:
                                     st["action"] = "WAIT_BROKER_DATA"
+                                elif quote_is_stale:
+                                    st["action"] = "QUOTE_STALE"
+                                elif not bh["fresh"]:
+                                    st["action"] = "WAIT_FRESH_BARS"
                                 elif not broker_history.enabled:
                                     st["action"] = "WAIT_BROKER_ARCHIVE"
                                 elif backup_health(STATE_DIR).get("configured") and not backup_health(STATE_DIR).get("restored"):
@@ -3188,7 +3229,8 @@ def main() -> None:
                                     if profit_plan is None:
                                         st["action"] = "WAIT_EDGE"
                                     else:
-                                        st["action"] = f"WAIT_EDGE:{profit_plan.probability_up*100:.0f}%/{profit_plan.expected_value_bps:+.0f}bp"
+                                        _reason = str(profit_plan.reason or "WAIT_EDGE").replace("WAIT_", "")
+                                        st["action"] = f"WAIT_EDGE_{_reason}:{profit_plan.probability_tp_before_sl*100:.0f}%/{profit_plan.expected_value_bps:+.0f}bp"
                                 elif (not cfg.paper and profit_engine_enabled and profit_plan is not None
                                       and not allow_unvalidated_live and profit_plan.calibration_samples < min_live_calibration_samples):
                                     st["action"] = f"WAIT_VALIDATION:{profit_plan.calibration_samples:.0f}/{min_live_calibration_samples:.0f}"
@@ -3294,6 +3336,7 @@ def main() -> None:
                 except Exception:
                     pass
             blocker_top = sorted(blocker_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            trade_activity = order_activity(flatten_orders(orders), time.time(), broker_fresh)
 
             out = {
                 "version": runtime_bot_version(),
@@ -3323,7 +3366,9 @@ def main() -> None:
                     "broker_brackets": bool(broker_bracket_enabled),
                     "journal": "learning_v3.sqlite",
                     "calibration": profit_engine.calibration_summary("STOCK"),
+                    "crypto_calibration": profit_engine.calibration_summary("CRYPTO"),
                 },
+                "trade_activity": trade_activity,
                 "entry_diagnostics": {
                     "positive_signals": positive_signal_count,
                     "blocker_counts": dict(blocker_top),
@@ -3387,7 +3432,8 @@ def main() -> None:
                     f"armed={armed} paused={paused} TEST={test_mode} orders={len(orders)} "
                     f"poll={poll_sec}s bars_refresh={refresh_bars_every_sec}s "
                     f"disk_used_mb={state_disk['used_mb']} disk_remaining_mb={state_disk['remaining_mb']} disk_blocked={state_disk['new_entries_blocked']} "
-                    f"positive_signals={positive_signal_count} blockers={dict(blocker_top[:8])} notes={out['notes']}"
+                    f"positive_signals={positive_signal_count} blockers={dict(blocker_top[:8])} "
+                    f"filled_24h={trade_activity['filled_orders_24h']} notes={out['notes']}"
                 )
 
         except Exception as e:
