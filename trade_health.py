@@ -31,7 +31,7 @@ def bar_health(bars, now, timeframe_sec):
     return {"fresh": bool(age is not None and -2 <= age <= limit),
             "age_sec": round(age, 3) if age is not None else None, "limit_sec": limit}
 
-def order_activity(orders, now, broker_fresh):
+def order_activity(orders, now, broker_fresh, *, history_may_be_capped=False):
     # Cached broker orders only. Count filled orders rather than every fill event.
     # Missing broker data must not be reported as a confirmed zero.
     if not broker_fresh:
@@ -50,4 +50,25 @@ def order_activity(orders, now, broker_fresh):
                 filled += 1
     return {"broker_fresh": True, "orders_24h": new, "filled_orders_24h": filled,
             "last_fill_utc": datetime.fromtimestamp(last, timezone.utc).isoformat() if last is not None else None,
-            "history_may_be_capped": len(unique) >= 500}
+            "history_may_be_capped": bool(history_may_be_capped or len(unique) >= 500)}
+
+
+def stale_broker_supervision(positions):
+    """Report unverified stock holdings, without any execution or API side effects."""
+    result = {"actions": {}, "unknown_positions": [], "missing_protection": [],
+              "unmanaged_positions": {}, "broker_data_fresh": False}
+    for pos in positions if isinstance(positions, list) else []:
+        if not isinstance(pos, dict):
+            continue
+        symbol = str(pos.get("symbol") or "").upper()
+        if not symbol or "/" in symbol or str(pos.get("asset_class") or "").lower() == "crypto" or str(pos.get("exchange") or "").upper() == "CRYPTO":
+            continue
+        try:
+            qty = float(pos.get("qty") or 0)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if math.isfinite(qty) and qty > 0:
+            result["unknown_positions"].append(symbol)
+            result["unmanaged_positions"][symbol] = {"qty": qty, "protection_status": "BROKER_DATA_STALE",
+                                                      "open_stop_orders": None, "open_stop_qty": None}
+    return result
