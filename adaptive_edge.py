@@ -105,6 +105,7 @@ def dynamic_universe(
     *,
     top_n: int = 18,
     positions: Optional[Dict[str, Dict[str, Any]]] = None,
+    eligible_symbols: Optional[Iterable[str]] = None,
 ) -> Tuple[List[str], Dict[str, float]]:
     """Rank symbols by *opportunity*, not predicted direction.
 
@@ -112,6 +113,8 @@ def dynamic_universe(
     open positions in the active set. Direction is still decided later by the
     strategy + Intelligence + EV gates.
     """
+    symbols = list(symbols)
+    eligible = None if eligible_symbols is None else {str(s).upper() for s in eligible_symbols}
     now = datetime.now(UTC)
     scores: Dict[str, float] = {}
     for raw in symbols:
@@ -171,7 +174,10 @@ def dynamic_universe(
         n = min(n, 12)
     elif risk >= 75:
         n = min(n, 16)
-    ordered = sorted(scores, key=lambda s: scores[s], reverse=True)
+    # Unusable entry data must not occupy a scarce ranking slot. Scores remain
+    # visible for every symbol; existing positions are appended below.
+    ordered = sorted((s for s in scores if eligible is None or s in eligible),
+                     key=lambda s: scores[s], reverse=True)
     active = ordered[:n]
     posmap = positions or {}
     for sym in symbols:
