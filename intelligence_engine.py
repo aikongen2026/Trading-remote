@@ -829,7 +829,16 @@ class IntelligenceEngine:
                 "bid_size": safe_float(m.get("bs")), "ask_size": safe_float(m.get("as")),
                 "ts": str(m.get("t") or utc_now().isoformat()), "market": market,
             }
+            # An invalid/out-of-order packet must not displace a newer good quote.
+            if not (math.isfinite(snap["bid"]) and math.isfinite(snap["ask"]) and 0 < snap["bid"] <= snap["ask"]):
+                return
+            incoming_ts = parse_ts(snap["ts"])
+            if incoming_ts is None or incoming_ts > utc_now() + timedelta(seconds=2):
+                return
             with self.lock:
+                previous_ts = parse_ts((self.live_quotes.get(key) or {}).get("ts"))
+                if previous_ts is not None and incoming_ts < previous_ts:
+                    return
                 self.live_quotes[key] = snap
                 self.quote_history[key].append(dict(snap))
         elif typ in {"b", "u"}:  # minute bar / updated bar
@@ -1060,15 +1069,17 @@ class IntelligenceEngine:
             "query": query,
             "mode": "artlist",
             "format": "json",
-            "maxrecords": 75,
-            "timespan": "15min",
+            "maxrecords": 40,
+            "timespan": "30min",
             "sort": "datedesc",
         }
         try:
             r = self.session.get("https://api.gdeltproject.org/api/v2/doc/doc", params=params, timeout=(5, 20))
             r.raise_for_status()
             data = r.json()
-            arr = data.get("articles") or []
+            if not isinstance(data, dict) or not isinstance(data.get("articles"), list):
+                raise ValueError("gdelt_invalid_article_response")
+            arr = data["articles"]
             n = 0
             for a in arr if isinstance(arr, list) else []:
                 if not isinstance(a, dict):
