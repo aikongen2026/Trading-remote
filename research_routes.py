@@ -11,7 +11,8 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from paper_research import SYMBOLS, comparison, load_candles
+from paper_research import SYMBOLS, RESEARCH_BARS, comparison, load_candles, load_long_history, save_long_history, clean_bars
+from research_calibration import calibration_review
 from resource_policy import disk_budget
 
 
@@ -121,14 +122,37 @@ def register_research(app, state_dir, read_json, same_origin):
             if not is_paper():
                 raise ValueError('paper_only_required')
             candles = load_candles(root)
+            history = load_long_history(root)
             control = read_json(root / 'control.json', {})
             status = read_json(root / 'status.json', {})
+            # Bounded backfill only when authenticated PAPER is running and
+            # resource budgets allow it. Persist attempt before network calls.
+            backfill = app.extensions.get('paper_research_backfill')
+            usage = read_json(root / 'render_usage.json', {})
+            policy = str(usage.get('policy') or 'UNKNOWN').upper()
+            marker = root / 'paper_research_backfill_attempt.json'
+            previous = read_json(marker, {})
+            needs_history = any(len(history.get(s, [])) < RESEARCH_BARS - 720 for s in SYMBOLS)
+            if (backfill and needs_history and status.get('paper') is True and status.get('auth_ok') is True
+                    and policy in {'NORMAL', 'WARN', 'UNMETERED'} and disk_budget(root)['remaining_mb'] > 64
+                    and time.time() - float(previous.get('at', 0)) >= 86400):
+                marker.write_text(json.dumps({'at': time.time()}), encoding='utf-8')
+                try:
+                    received = backfill()
+                    for symbol in SYMBOLS:
+                        history[symbol] = clean_bars(history.get(symbol, []) + received.get(symbol, []), limit=RESEARCH_BARS)
+                except Exception as exc:
+                    print('PAPER_RESEARCH_BACKFILL degraded=' + type(exc).__name__, flush=True)
+            for symbol in SYMBOLS:
+                history[symbol] = clean_bars(history.get(symbol, []) + candles.get(symbol, []), limit=RESEARCH_BARS)
+            save_long_history(root, history)
+            candles = history
             symbols = status.get('symbols') or {}
             reports = {}
             for symbol in SYMBOLS:
                 spread = (symbols.get(symbol) or {}).get('debug', {}).get('spread_bps')
                 # A missing spread is an explicit assumption, not zero cost.
-                spread = max(0, float(spread)) if spread is not None else 10
+                spread = max(10, float(spread)) if spread is not None else 10
                 reports[symbol] = comparison(candles.get(symbol, []),
                     fee_bps=max(0, float(control.get('crypto_taker_fee_bps', 25))),
                     spread_bps=spread,
@@ -136,7 +160,8 @@ def register_research(app, state_dir, read_json, same_origin):
                 reports[symbol]['spread_assumption_bps'] = spread
             data = {'paper': True, 'mode': 'RESEARCH_ONLY', 'auto_promotion': False,
                     'updated_at': datetime.now(timezone.utc).isoformat(), 'symbols': reports,
-                    'edge_diagnostics': edge_diagnostics(root), 'storage_budget': disk_budget(root, refresh=True)}
+                    'edge_diagnostics': edge_diagnostics(root), 'calibration_review': calibration_review(root),
+                    'storage_budget': disk_budget(root, refresh=True)}
             raw = json.dumps(data, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
             if len(raw.encode()) > 256 * 1024:
                 raise ValueError('research_result_budget')
@@ -144,8 +169,10 @@ def register_research(app, state_dir, read_json, same_origin):
             tmp.write_text(raw, encoding='utf-8')
             os.replace(tmp, cache_path)
             state['error'] = ''
+            print('PAPER_RESEARCH_COMPLETE ' + json.dumps({s: {'bars': reports[s]['bars'], 'selection': reports[s]['selection']['state']} for s in SYMBOLS}), flush=True)
         except Exception as exc:
             state['error'] = type(exc).__name__
+            print('PAPER_RESEARCH_ERROR ' + type(exc).__name__, flush=True)
         finally:
             with lock:
                 state['busy'] = False
@@ -177,3 +204,23 @@ def register_research(app, state_dir, read_json, same_origin):
             state.update(busy=True, last_started=time.monotonic())
         threading.Thread(target=run, name='paper-research', daemon=True).start()
         return jsonify({'paper': True, 'busy': True}), 202
+
+
+    def automatic_tick():
+        # Runs only in cloud worker; never starts automatically from a request/import.
+        if not is_paper() or not disk_budget(root)['telemetry_allowed']:
+            return False
+        status = read_json(root / 'status.json', {})
+        usage = read_json(root / 'render_usage.json', {})
+        if status.get('paper') is not True or status.get('auth_ok') is not True:
+            return False
+        if str(usage.get('policy') or 'UNKNOWN').upper() not in {'NORMAL', 'WARN', 'UNMETERED'}:
+            return False
+        with lock:
+            if state['busy'] or state['last_started'] and time.monotonic() - state['last_started'] < 6*3600:
+                return False
+            state.update(busy=True, last_started=time.monotonic())
+        threading.Thread(target=run, name='paper-research-auto', daemon=True).start()
+        return True
+
+    app.extensions['paper_research_tick'] = automatic_tick

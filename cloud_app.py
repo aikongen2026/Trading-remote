@@ -243,6 +243,38 @@ def initialise_state() -> None:
         set_engine_status("STARTING", "Cloud service starter.")
 
 
+def research_worker():
+    from datetime import datetime, timedelta, timezone
+    from paper_research import SYMBOLS, RESEARCH_BARS
+
+    def backfill():
+        cfg = trading_bot.load_cfg()
+        if not cfg.paper or cfg.trading_base.rstrip('/') != 'https://paper-api.alpaca.markets':
+            raise RuntimeError('PAPER_ONLY_BLOCK')
+        # Read-only data methods; no order calls. One symbol per request group,
+        # at most 14 days, no more than once daily via persistent attempt marker.
+        api = trading_bot.AlpacaRest(cfg)
+        end = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        start = end - timedelta(days=14)
+        out = {}
+        for symbol in SYMBOLS:
+            from render_usage_guard import read_usage
+            policy = read_usage(os.path.join(trading_bot.STATE_DIR, 'render_usage.json')).get('policy')
+            if policy not in {'NORMAL', 'WARN', 'UNMETERED'}:
+                break
+            out[symbol] = api.crypto_bars([symbol], '1Min', RESEARCH_BARS, start.isoformat(), end.isoformat()).get(symbol, [])
+        return out
+
+    app.extensions['paper_research_backfill'] = backfill
+    while not STOP_EVENT.wait(30):
+        try:
+            app.extensions['paper_research_tick']()
+        except Exception as exc:
+            print('PAPER_RESEARCH_SCHEDULER ' + type(exc).__name__, flush=True)
+        if STOP_EVENT.wait(270):
+            return
+
+
 def main() -> None:
     from state_storage import StateBackup
 
@@ -268,6 +300,7 @@ def main() -> None:
     RENDER_USAGE_GUARD.start()
     SAXO_SIM.start()
     start_engine()
+    threading.Thread(target=research_worker, name="paper-research-scheduler", daemon=True).start()
     backup.start()
     ONEDRIVE_BACKUP.start()
     RCLONE_BACKUP.start()

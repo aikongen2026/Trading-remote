@@ -42,7 +42,7 @@ from runtime_audit import RuntimeAudit, EntryConfirmation, supervise_stocks, epo
 from broker_history import BrokerHistory
 from state_storage import resolve_state_dir, health as backup_health
 from render_usage_guard import read_usage, throttle_limits
-from trade_health import quote_health, bar_health, order_activity, stale_broker_supervision
+from trade_health import quote_health, bar_health, order_activity, stale_broker_supervision, canonical_bars
 
 try:
     import tkinter as tk
@@ -1530,6 +1530,42 @@ def recent_group_stop_count(orders: List[Dict[str, Any]], group: str, window_sec
 # ----------------------------
 # Data cache
 # ----------------------------
+def stock_signal_for_strategy(effective_strategy, closes, price, fast_sma, slow_sma,
+                              hype_mom_n, min_mom_pct, min_move_pct, min_slope_pct, min_abs_slope):
+    """Pure signal calculation shared by opportunity ranking and execution."""
+    debug = {}
+    sig = 0
+    if effective_strategy == "cross":
+        sig = crossover_signal(closes, fast_sma, slow_sma)
+    elif effective_strategy == "trend":
+        tsig = trend_state(closes, fast_sma, slow_sma)
+        sig = int(tsig or 0)
+    elif effective_strategy == "meanrev":
+        sig, dbg = mean_reversion_signal(closes, price)
+        debug.update(dbg)
+    elif effective_strategy == "scalp":
+        sig, dbg = scalp_signal(
+            closes, price, fast_sma, slow_sma, hype_mom_n,
+            min_mom_pct, min_move_pct, min_slope_pct,
+        )
+        debug.update(dbg)
+    else:  # event/hype route
+        tsig = trend_state(closes, fast_sma, slow_sma)
+        mom = momentum_score(closes, hype_mom_n)
+        slp = slope_of_sma(closes, fast_sma, lookback=3)
+        debug["mom"] = None if mom is None else round(mom, 6)
+        debug["slope_fast_sma"] = None if slp is None else round(slp, 6)
+        base = int(tsig or 0)
+        last_move = pct_change(closes[-2], closes[-1]) if len(closes) >= 2 else 0.0
+        debug["last_move_pct"] = round(last_move, 6)
+        if base > 0 and mom is not None and mom >= abs(min_mom_pct) and slp is not None and slp >= abs(min_abs_slope) and last_move >= abs(min_move_pct):
+            sig = 1
+        elif base < 0 and mom is not None and mom <= -abs(min_mom_pct) and slp is not None and slp <= -abs(min_abs_slope) and last_move <= -abs(min_move_pct):
+            sig = -1
+
+    return sig, debug
+
+
 class BarsCache:
     def __init__(self) -> None:
         self.data: Dict[str, List[Dict[str, Any]]] = {}
@@ -1558,24 +1594,12 @@ class BarsCache:
     def merge(self, symbol: str, incoming: List[Dict[str, Any]], limit: int) -> None:
         sym = symbol.upper()
         current = self.data.get(sym) or []
-        merged = current + list(incoming or [])
-        by_ts: Dict[str, Dict[str, Any]] = {}
-        for b in merged:
-            ts = str(b.get("t") or b.get("timestamp") or "")
-            if ts:
-                by_ts[ts] = b
-        ordered = sorted(by_ts.values(), key=lambda x: str(x.get("t") or x.get("timestamp") or ""))
-        if limit > 0 and len(ordered) > limit:
-            ordered = ordered[-limit:]
-        self.data[sym] = ordered
+        self.data[sym] = canonical_bars(current + list(incoming or []), limit)
         self.last_refresh_ts[sym] = time.time()
 
     def replace(self, symbol: str, incoming: List[Dict[str, Any]], limit: int) -> None:
         sym = symbol.upper()
-        ordered = sorted(list(incoming or []), key=lambda x: str(x.get("t") or x.get("timestamp") or ""))
-        if limit > 0 and len(ordered) > limit:
-            ordered = ordered[-limit:]
-        self.data[sym] = ordered
+        self.data[sym] = canonical_bars(incoming, limit)
         self.last_refresh_ts[sym] = time.time()
 
 
@@ -2097,7 +2121,8 @@ def main() -> None:
 
                 # Bars: backfill history only for cold symbols. Once warm, use the
                 # lightweight latest-bar endpoint instead of repeatedly downloading days of history.
-                merge_stream_bars(bars_cache, stocks, intelligence, limit)
+                if timeframe.strip().lower() in ('1min', '1t'):
+                    merge_stream_bars(bars_cache, stocks, intelligence, limit)
                 refresh_syms = [s for s in stocks if bars_cache.needs_refresh(s, refresh_bars_every_sec)]
                 cold_syms = [s for s in refresh_syms if not bars_cache.get_closes(s)]
                 warm_syms = [s for s in refresh_syms if bars_cache.get_closes(s)]
@@ -2149,6 +2174,7 @@ def main() -> None:
                 # the existing freshness checks. Never consume a slot with a stale
                 # quote or bar, and never remove existing positions from supervision.
                 eligible_stock_symbols = None
+                priority_stock_symbols = set()
                 if cfg.paper:
                     eligible_stock_symbols = set()
                     _rank_now = time.time()
@@ -2165,13 +2191,25 @@ def main() -> None:
                                     and -2 <= _rank_now - _dt.timestamp() <= quote_stale_sec
                                     and _last is not None and -2 <= _rank_now - _last <= _rank_bar_limit):
                                 eligible_stock_symbols.add(_sym)
+                                _price = (_bid + _ask) / 2.0
+                                _spread = _ask - _bid
+                                _bps = _spread / _price * 10000.0
+                                if (max_spread_usd > 0 and _spread > max_spread_usd) or (max_spread_bps > 0 and _bps > max_spread_bps):
+                                    continue
+                                _strategy = strategy_mode
+                                if adaptive_router_enabled and intelligence_enabled:
+                                    _strategy, _ = adaptive_router.route(_sym, strategy_mode)
+                                _sig, _ = stock_signal_for_strategy(_strategy, closes_map[_sym], _price,
+                                    fast_sma, slow_sma, hype_mom_n, min_mom_pct, min_move_pct, min_slope_pct, min_abs_slope)
+                                if _sig > 0:
+                                    priority_stock_symbols.add(_sym)
                         except (ValueError, TypeError, OverflowError, AttributeError):
                             continue
                 if dynamic_universe_enabled:
                     active_universe, universe_scores = dynamic_universe(
                         stocks, closes_map, quotes_by_sym, intelligence,
                         top_n=dynamic_universe_top_n, positions=positions_map,
-                        eligible_symbols=eligible_stock_symbols,
+                        eligible_symbols=eligible_stock_symbols, priority_symbols=priority_stock_symbols,
                     )
                 else:
                     active_universe, universe_scores = list(stocks), {ss: 50.0 for ss in stocks}
@@ -2277,35 +2315,9 @@ def main() -> None:
                         st["debug"]["universe_score"] = universe_scores.get(sym)
                         st["debug"]["universe_active"] = sym in active_universe_set
 
-                        sig = 0
-                        if effective_strategy == "cross":
-                            sig = crossover_signal(closes, fast_sma, slow_sma)
-                        elif effective_strategy == "trend":
-                            tsig = trend_state(closes, fast_sma, slow_sma)
-                            sig = int(tsig or 0)
-                        elif effective_strategy == "meanrev":
-                            sig, dbg = mean_reversion_signal(closes, st.get("price"))
-                            st["debug"].update(dbg)
-                        elif effective_strategy == "scalp":
-                            sig, dbg = scalp_signal(
-                                closes, st.get("price"), fast_sma, slow_sma, hype_mom_n,
-                                min_mom_pct, min_move_pct, min_slope_pct,
-                            )
-                            st["debug"].update(dbg)
-                        else:  # event/hype route
-                            tsig = trend_state(closes, fast_sma, slow_sma)
-                            mom = momentum_score(closes, hype_mom_n)
-                            slp = slope_of_sma(closes, fast_sma, lookback=3)
-                            st["debug"]["mom"] = None if mom is None else round(mom, 6)
-                            st["debug"]["slope_fast_sma"] = None if slp is None else round(slp, 6)
-                            base = int(tsig or 0)
-                            last_move = pct_change(closes[-2], closes[-1]) if len(closes) >= 2 else 0.0
-                            st["debug"]["last_move_pct"] = round(last_move, 6)
-                            if base > 0 and mom is not None and mom >= abs(min_mom_pct) and slp is not None and slp >= abs(min_abs_slope) and last_move >= abs(min_move_pct):
-                                sig = 1
-                            elif base < 0 and mom is not None and mom <= -abs(min_mom_pct) and slp is not None and slp <= -abs(min_abs_slope) and last_move <= -abs(min_move_pct):
-                                sig = -1
-
+                        sig, dbg = stock_signal_for_strategy(effective_strategy, closes, st.get("price"),
+                            fast_sma, slow_sma, hype_mom_n, min_mom_pct, min_move_pct, min_slope_pct, min_abs_slope)
+                        st["debug"].update(dbg)
                         st["signal"] = sig
 
                         intel = {"score": 50.0, "entry_allowed": bool(sig > 0), "exit_bias": False, "reason": "intelligence disabled"}
@@ -2856,7 +2868,8 @@ def main() -> None:
                     crypto_quotes = merge_fresh_stream_quotes(
                         crypto_quotes, crypto_symbols, intelligence, max(quote_stale_sec, 30),
                     )
-                    merge_stream_bars(crypto_bars_cache, crypto_symbols, intelligence, limit)
+                    if timeframe.strip().lower() in ('1min', '1t'):
+                        merge_stream_bars(crypto_bars_cache, crypto_symbols, intelligence, limit)
                     refresh_crypto = [s for s in crypto_symbols if crypto_bars_cache.needs_refresh(s, refresh_bars_every_sec)]
                     cold_crypto = [s for s in refresh_crypto if not crypto_bars_cache.get_closes(s)]
                     warm_crypto = [s for s in refresh_crypto if crypto_bars_cache.get_closes(s)]
@@ -3372,6 +3385,7 @@ def main() -> None:
                     "blocker_counts": dict(blocker_top),
                     "active_universe_size": len(active_universe_set) if trade_stocks and stock_ok else 0,
                     "configured_dynamic_top_n": dynamic_universe_top_n,
+                    "priority_stock_symbols": len(priority_stock_symbols) if trade_stocks and stock_ok else 0,
                     "eligible_stock_symbols": (len(eligible_stock_symbols) if eligible_stock_symbols is not None else None) if trade_stocks and stock_ok else None,
                     "universe_state": "DISABLED" if not trade_stocks else ("MARKET_CLOSED" if not stock_ok else "SCANNING"),
                     "global_risk": round(float(getattr(intelligence, "global_risk", 0.0) or 0.0), 2) if intelligence_enabled else None,

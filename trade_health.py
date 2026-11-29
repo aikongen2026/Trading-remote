@@ -72,3 +72,39 @@ def stale_broker_supervision(positions):
             result["unmanaged_positions"][symbol] = {"qty": qty, "protection_status": "BROKER_DATA_STALE",
                                                       "open_stop_orders": None, "open_stop_qty": None}
     return result
+
+
+def canonical_bar(row):
+    """One completed-price record per real UTC timestamp, independent of ISO spelling."""
+    if not isinstance(row, dict):
+        return None
+    t = stamp(row.get("t") or row.get("timestamp"))
+    try:
+        if t is None or t <= 0:
+            return None
+        prices = {k: float(row[k]) for k in ("o", "h", "l", "c")}
+        if not all(math.isfinite(v) and v > 0 for v in prices.values()):
+            return None
+        if prices["l"] > min(prices["o"], prices["c"]) or prices["h"] < max(prices["o"], prices["c"]):
+            return None
+        out = dict(row)
+        out.update(prices, t=datetime.fromtimestamp(t, timezone.utc).isoformat())
+        return out
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def canonical_bars(rows, limit=0):
+    by_time = {}
+    for row in rows or []:
+        bar = canonical_bar(row)
+        if bar is not None:
+            by_time[stamp(bar["t"])] = bar
+    ordered = [by_time[t] for t in sorted(by_time)]
+    return ordered[-limit:] if limit > 0 else ordered
+
+
+def same_bar_price(left, right):
+    if left is None or right is None:
+        return False
+    return all(left.get(k) == right.get(k) for k in ("o", "h", "l", "c", "v"))

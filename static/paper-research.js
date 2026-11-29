@@ -31,6 +31,10 @@ async function showResearch() {
       for (const text of [symbol, 'Samler historikk', String(report.bars) + ' minuttbarer', '—', '—', '—']) researchCell(tr, text);
       body.appendChild(tr); continue;
     }
+    const choice = report.selection || {};
+    const summary = document.createElement('tr');
+    for (const value of [symbol, choice.state === 'SHADOW_SHORTLIST_ONLY' ? 'Forskningskandidat: ' + choice.candidate.strategy : 'Ingen kvalifisert kandidat', String(report.bars) + ' minuttbarer', '—', '—', '—']) researchCell(summary, value);
+    body.appendChild(summary);
     for (const model of report.models || []) {
       const tr = document.createElement('tr'), h = model.holdout;
       const labels = {sma_reference:'SMA-referanse',trend_pullback:'Trend + tilbakefall',donchian_breakout:'Donchian-brudd',range_reversion:'Sideveis marked'};
@@ -41,7 +45,7 @@ async function showResearch() {
       body.appendChild(tr); shown++;
     }
   }
-  output.textContent = shown ? 'Resultater fra siste 30 % av perioden. Ingen automatisk strategibytte. ' + (results.updated_at || '') : 'Venter på nok sammenhengende historikk. Ingen ekstra markedsdata lastes ned.';
+  output.textContent = shown ? 'Automatisk sammenligning hver 6. time. Siste 30 % er holdout; ingen automatisk ordre eller strategibytte. ' + (results.updated_at || '') : 'Venter på nok sammenhengende historikk. Avgrenset historikkinnhenting følger lagrings- og trafikkbudsjettet.';
   const d = results.edge_diagnostics;
   if (d) output.textContent += ' Kryptovurderinger med positiv beregnet nettofordel: ' + d.crypto_positive_net_ev + '/' + d.crypto_observations + (d.sample_limited ? ' (siste 10 000 loggrader).' : '.');
 }

@@ -87,6 +87,7 @@ def merge_stream_bars(cache, symbols, intelligence, limit=160):
     No REST call and no invented timestamps. Forming bars are excluded.
     """
     from datetime import datetime, timezone
+    from trade_health import canonical_bar, same_bar_price, stamp
     now = datetime.now(timezone.utc).timestamp()
     lock = getattr(intelligence, 'lock', None)
     if lock is None:
@@ -100,19 +101,23 @@ def merge_stream_bars(cache, symbols, intelligence, limit=160):
         valid = []
         for b in bars:
             try:
-                stamp = datetime.fromisoformat(str(b['t']).replace('Z', '+00:00')).timestamp()
-                if stamp + 60 <= now:
-                    valid.append(b)
+                bar = canonical_bar(b)
+                if bar is not None and stamp(bar['t']) + 60 <= now:
+                    valid.append(bar)
             except (ValueError, KeyError, TypeError):
                 pass
         if valid:
             # merge() timestamps the refresh. Only merge when we actually got
             # a newer/revised bar so a dead stream cannot suppress REST recovery.
             old = cache.get_bars(symbol)
-            indexed = {str(b.get('t')): b for b in old}
-            if any(indexed.get(str(b.get('t'))) != b for b in valid):
-                cache.merge(symbol, valid, limit)
-                latest_end = max(datetime.fromisoformat(str(b['t']).replace('Z', '+00:00')).timestamp() + 60 for b in valid)
+            indexed = {stamp(b.get('t')): b for b in old}
+            newest = max(indexed) if indexed else 0
+            # Old cached stream fragments cannot repeatedly reset the REST timer.
+            # The most recent bar may still receive a legitimate update.
+            changed = [b for b in valid if stamp(b['t']) >= newest and not same_bar_price(indexed.get(stamp(b['t'])), b)]
+            if changed:
+                cache.merge(symbol, changed, limit)
+                latest_end = max(stamp(b['t']) + 60 for b in changed)
                 if now - latest_end > 120:
                     cache.last_refresh_ts[symbol.upper()] = 0
 
