@@ -19,6 +19,8 @@ from pathlib import Path
 
 SYMBOLS = ('BTC/USD', 'ETH/USD', 'SOL/USD')
 MAX_BARS = 4096
+RESEARCH_BARS = 14 * 1440
+RESEARCH_HISTORY_FILE = 'paper_research_history.json.gz'
 STRATEGIES = ('sma_reference', 'trend_pullback', 'donchian_breakout', 'range_reversion')
 _LAST_SAVE = {}
 
@@ -29,7 +31,7 @@ def timestamp(value):
     return datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp()
 
 
-def clean_bars(bars, now=None):
+def clean_bars(bars, now=None, *, limit=MAX_BARS):
     now = time.time() if now is None else timestamp(now)
     out = {}
     for raw in bars:
@@ -45,7 +47,7 @@ def clean_bars(bars, now=None):
             out[t] = {'t': t, **vals}
         except (ValueError, TypeError, KeyError, OverflowError):
             continue
-    return [out[t] for t in sorted(out)][-MAX_BARS:]
+    return [out[t] for t in sorted(out)][-limit:]
 
 
 def aggregate(bars, minutes):
@@ -157,7 +159,7 @@ def metrics(trades):
             'max_drawdown_pct': round(dd * 100, 3), 'total_net_bps': round(sum(values), 3)}
 
 
-def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, execution='market', exit_mode='fixed', split_at=None, timeframe_minutes=5):
+def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, execution='market', exit_mode='fixed', split_at=None, timeframe_minutes=5, diagnostics=None):
     five, hourly = aggregate(bars, timeframe_minutes), aggregate(bars, 60)
     hour_ends = [b['end'] for b in hourly]
     by_time = {b['t']: i for i, b in enumerate(bars)}
@@ -168,7 +170,7 @@ def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, executi
             continue
         # Slice ends at the decision: no later hourly candle can enter the filter.
         n_hour = bisect.bisect_right(hour_ends, signal_time)
-        candidate = setup(five[:i + 1], hourly[:n_hour], strategy)
+        candidate = setup(five[max(0, i-89):i + 1], hourly[max(0, n_hour-90):n_hour], strategy)
         if not candidate or signal_time not in by_time:
             continue
         n = by_time[signal_time]
@@ -210,9 +212,12 @@ def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, executi
             if exit_mode == 'atr_trail' and peak - entry >= risk:
                 stop = max(stop, peak - 2 * candidate['atr'])
         if exit_price is None:
-            # An unresolved position blocks further entries; never turn a
-            # missing path or a still-open position into a fictitious win.
-            busy_until = bars[-1]['t'] + 60
+            # Censor missing paths; do not fabricate a close or halt a whole
+            # historical run. Embargo the full configured holding window.
+            if diagnostics is not None:
+                key = 'gap_censored' if reason == 'DATA_GAP' else 'end_censored'
+                diagnostics[key] = diagnostics.get(key, 0) + 1
+            busy_until = signal_time + 240 * 60
             continue
         busy_until = exit_time
         if split_at and signal_time < split_at < exit_time:
@@ -225,7 +230,7 @@ def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, executi
 
 
 def comparison(bars, *, fee_bps=25, spread_bps=10, slippage_bps=4, now=None):
-    clean = clean_bars(bars, now)
+    clean = clean_bars(bars, now, limit=RESEARCH_BARS)
     result = {'paper': True, 'mode': 'RESEARCH_ONLY', 'auto_promotion': False, 'bars': len(clean),
               'source': 'existing_closed_candles_only', 'models': [],
               'limitations': ['Historical simulation; no broker orders.',
@@ -235,14 +240,16 @@ def comparison(bars, *, fee_bps=25, spread_bps=10, slippage_bps=4, now=None):
                              'Results use unit notional; drawdown is a strategy-path statistic, not account drawdown.']}
     if len(clean) < 300:
         result['state'] = 'WAIT_HISTORY'
+        result['selection'] = {'state': 'WAIT_HISTORY', 'candidate': None}
         return result
     split = clean[int(len(clean) * .7)]['t']
     completed_hours = len(aggregate(clean, 60))
     result['completed_hour_bars'] = completed_hours
     for strategy in STRATEGIES:
         for timeframe_minutes, execution, exit_mode in ((tf, ex, exit) for tf in (5, 15) for ex, exit in (('market', 'fixed'), ('resting_limit', 'fixed'), ('market', 'atr_trail'))):
+            diagnostics = {}
             trades, missed = replay(clean, strategy, fee_bps=fee_bps, spread_bps=spread_bps,
-                                     slippage_bps=slippage_bps, execution=execution, exit_mode=exit_mode, split_at=split, timeframe_minutes=timeframe_minutes)
+                                     slippage_bps=slippage_bps, execution=execution, exit_mode=exit_mode, split_at=split, timeframe_minutes=timeframe_minutes, diagnostics=diagnostics)
             development = [t for t in trades if t['entry_at'] < split]
             holdout = [t for t in trades if t['entry_at'] >= split]
             result['models'].append({'strategy': strategy, 'execution': execution, 'exit_mode': exit_mode, 'timeframe_minutes': timeframe_minutes,
@@ -251,8 +258,12 @@ def comparison(bars, *, fee_bps=25, spread_bps=10, slippage_bps=4, now=None):
                                      'completed_hour_bars': completed_hours,
                                      'required_hour_bars': 51 if strategy in {'trend_pullback', 'donchian_breakout'} else 0,
                                      'missed_limits': missed, 'sufficient_samples': len(holdout) >= 30,
+                                     'gap_censored': diagnostics.get('gap_censored', 0),
+                                     'end_censored': diagnostics.get('end_censored', 0),
+                                     'holdout_lower_mean_bps': lower_mean(holdout),
                                      'cost_bps': 2 * fee_bps + spread_bps + slippage_bps})
     result['state'] = 'EVALUATED'
+    result['selection'] = select_research_candidate(result['models'])
     result['split_at_utc'] = datetime.fromtimestamp(split, timezone.utc).isoformat()
     return result
 
@@ -295,3 +306,53 @@ def load_candles(state_dir):
         return {s: clean_bars(raw[s]) for s in SYMBOLS if raw.get(s)}
     except (OSError, ValueError, TypeError):
         return {}
+
+
+def lower_mean(trades):
+    vals = [t['net_bps'] for t in trades]
+    if len(vals) < 30:
+        return None
+    return round(statistics.mean(vals) - 1.96 * statistics.stdev(vals) / math.sqrt(len(vals)), 3)
+
+
+def select_research_candidate(models):
+    """Automatic, conservative research shortlist only; never an order signal."""
+    eligible = []
+    for m in models:
+        d, h = m['development'], m['holdout']
+        if (m['data_ready'] and not m['gap_censored'] and d['trades'] >= 30 and h['trades'] >= 30
+                and d['net_expectancy_bps'] > 0 and h['net_expectancy_bps'] > 0
+                and (d['profit_factor'] or 0) >= 1.2 and (h['profit_factor'] or 0) >= 1.2
+                and m['holdout_lower_mean_bps'] is not None and m['holdout_lower_mean_bps'] > 0):
+            eligible.append(m)
+    if not eligible:
+        return {'state': 'NO_VALIDATED_CANDIDATE', 'candidate': None, 'eligible_count': 0}
+    best = max(eligible, key=lambda m: m['holdout_lower_mean_bps'])
+    return {'state': 'SHADOW_SHORTLIST_ONLY', 'eligible_count': len(eligible),
+            'candidate': {k: best[k] for k in ('strategy', 'execution', 'exit_mode', 'timeframe_minutes', 'holdout_lower_mean_bps')},
+            'note': 'Research shortlist; repeated selection on a holdout is not independent live validation.'}
+
+
+def load_long_history(state_dir):
+    path = Path(state_dir) / RESEARCH_HISTORY_FILE
+    try:
+        with gzip.open(path, 'rt') as f:
+            raw = f.read(24 * 1024 * 1024 + 1)
+        if len(raw) > 24 * 1024 * 1024:
+            return {}
+        data = json.loads(raw)
+        return {s: clean_bars(data.get(s, []), limit=RESEARCH_BARS) for s in SYMBOLS}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def save_long_history(state_dir, data):
+    path = Path(state_dir) / RESEARCH_HISTORY_FILE
+    data = {s: clean_bars(data.get(s, []), limit=RESEARCH_BARS) for s in SYMBOLS}
+    raw = json.dumps(data, separators=(',', ':'), allow_nan=False).encode()
+    packed = gzip.compress(raw, compresslevel=1, mtime=0)
+    if len(raw) > 24 * 1024 * 1024 or len(packed) > 8 * 1024 * 1024:
+        raise ValueError('research_history_budget')
+    tmp = path.with_suffix('.tmp')
+    tmp.write_bytes(packed)
+    os.replace(tmp, path)
