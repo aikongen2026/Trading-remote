@@ -2082,23 +2082,6 @@ def main() -> None:
                         "action": "WAIT_MARKET", "error": "", "debug": {"session": stock_session},
                     }
             elif trade_stocks:
-                # quotes
-                quotes_by_sym: Dict[str, Dict[str, Any]] = {}
-                quote_parts = chunk(stocks, quotes_batch_size)
-                if quote_parts:
-                    with ThreadPoolExecutor(max_workers=min(8, len(quote_parts))) as pool:
-                        futs = [pool.submit(stream_quotes_first, part, intelligence, quote_stale_sec,
-                                            lambda missing: api.quotes_latest(missing, stock_live_feed)) for part in quote_parts]
-                        for fut in as_completed(futs):
-                            try:
-                                quotes_by_sym.update(fut.result() or {})
-                            except Exception as e:
-                                notes.append(f"Quotes feilet: {e}")
-
-                quotes_by_sym = merge_fresh_stream_quotes(
-                    quotes_by_sym, stocks, intelligence, quote_stale_sec,
-                )
-
                 # Bars: backfill history only for cold symbols. Once warm, use the
                 # lightweight latest-bar endpoint instead of repeatedly downloading days of history.
                 if timeframe.strip().lower() in ('1min', '1t'):
@@ -2148,55 +2131,29 @@ def main() -> None:
                         except Exception as e:
                             notes.append(f"Bars refresh failed: {e}")
 
-                # V4.5 dynamic opportunity universe. Existing positions are always kept active.
-                closes_map = {ss: bars_cache.get_closes(ss) for ss in stocks}
-                # In PAPER mode, rank entry candidates only if their data can pass
-                # the existing freshness checks. Never consume a slot with a stale
-                # quote or bar, and never remove existing positions from supervision.
-                eligible_stock_symbols = None
-                priority_stock_symbols = set()
-                if cfg.paper:
-                    eligible_stock_symbols = set()
-                    _rank_now = time.time()
-                    _rank_bar_limit = max(180, timeframe_to_seconds(timeframe)*5)
-                    for _sym in stocks:
-                        try:
-                            _q = quotes_by_sym.get(_sym.upper()) or {}
-                            _bid, _ask = float(_q.get("bp") or 0), float(_q.get("ap") or 0)
-                            _dt = parse_any_ts(_q.get("t") or _q.get("timestamp"))
-                            _bars = bars_cache.get_bars(_sym)
-                            _last = epoch((_bars[-1] if _bars else {}).get("t"))
-                            if (closes_map.get(_sym) and math.isfinite(_bid) and math.isfinite(_ask)
-                                    and 0 < _bid <= _ask and _dt is not None
-                                    and -2 <= _rank_now - _dt.timestamp() <= quote_stale_sec
-                                    and _last is not None and -2 <= _rank_now - _last <= _rank_bar_limit):
-                                eligible_stock_symbols.add(_sym)
-                                _price = (_bid + _ask) / 2.0
-                                _spread = _ask - _bid
-                                _bps = _spread / _price * 10000.0
-                                if (max_spread_usd > 0 and _spread > max_spread_usd) or (max_spread_bps > 0 and _bps > max_spread_bps):
-                                    continue
-                                _strategy = strategy_mode
-                                if adaptive_router_enabled and intelligence_enabled:
-                                    _strategy, _ = adaptive_router.route(_sym, strategy_mode)
-                                _sig, _ = stock_signal_for_strategy(_strategy, closes_map[_sym], _price,
-                                    fast_sma, slow_sma, hype_mom_n, min_mom_pct, min_move_pct, min_slope_pct, min_abs_slope)
-                                if _sig > 0:
-                                    priority_stock_symbols.add(_sym)
-                        except (ValueError, TypeError, OverflowError, AttributeError):
-                            continue
-                if dynamic_universe_enabled:
-                    active_universe, universe_scores = dynamic_universe(
-                        stocks, closes_map, quotes_by_sym, intelligence,
-                        top_n=dynamic_universe_top_n, positions=positions_map,
-                        eligible_symbols=eligible_stock_symbols, priority_symbols=priority_stock_symbols,
-                    )
-                else:
-                    active_universe, universe_scores = list(stocks), {ss: 50.0 for ss in stocks}
-                active_universe_set = set(active_universe)
-
-                now_ts = time.time()
                 runtime_audit.capture_bars({s: bars_cache.get_bars(s) for s in stocks}, cfg.stock_feed)
+                # Fetch quotes AFTER potentially slow history loads.
+                quotes_by_sym: Dict[str, Dict[str, Any]] = {}
+                quote_parts = chunk(stocks, quotes_batch_size)
+                if quote_parts:
+                    with ThreadPoolExecutor(max_workers=min(8, len(quote_parts))) as pool:
+                        futs = [pool.submit(stream_quotes_first, part, intelligence, quote_stale_sec,
+                                            lambda missing: api.quotes_latest(missing, stock_live_feed)) for part in quote_parts]
+                        for fut in as_completed(futs):
+                            try:
+                                quotes_by_sym.update(fut.result() or {})
+                            except Exception as e:
+                                notes.append(f"Quotes feilet: {e}")
+
+                quotes_by_sym = merge_fresh_stream_quotes(
+                    quotes_by_sym, stocks, intelligence, quote_stale_sec,
+                )
+
+                closes_map = {ss: bars_cache.get_closes(ss) for ss in stocks}
+                eligible_stock_symbols = set() if cfg.paper else None
+                priority_stock_symbols = set()
+                qualified_stock_symbols = set()
+                analysis_rows = {}
                 for sym in stocks:
                     st: Dict[str, Any] = {
                         "market": "STOCK",
@@ -2227,7 +2184,9 @@ def main() -> None:
                             symbols_state[sym] = st
                             continue
 
-                        q = quotes_by_sym.get(sym.upper())
+                        q = merge_fresh_stream_quotes(quotes_by_sym, [sym], intelligence, quote_stale_sec).get(sym.upper())
+                        if q is not None:
+                            quotes_by_sym[sym.upper()] = q
                         quote_age_ok = True
                         if isinstance(q, dict):
                             try:
@@ -2292,8 +2251,6 @@ def main() -> None:
                                 st["debug"]["router_error"] = str(e)
                         st["debug"]["router"] = router_debug
                         st["debug"]["effective_strategy"] = effective_strategy
-                        st["debug"]["universe_score"] = universe_scores.get(sym)
-                        st["debug"]["universe_active"] = sym in active_universe_set
 
                         sig, dbg = stock_signal_for_strategy(effective_strategy, closes, st.get("price"),
                             fast_sma, slow_sma, hype_mom_n, min_mom_pct, min_move_pct, min_slope_pct, min_abs_slope)
@@ -2363,25 +2320,57 @@ def main() -> None:
                             except Exception as e:
                                 st["debug"]["profit_engine_error"] = str(e)
 
-                        if champion_challenger_enabled and st.get("price") and not quote_is_stale_early and profit_plan is not None:
-                            try:
-                                _pd = profit_plan.to_dict()
-                                _sector = intel.get("sector_confirmation") or {"ok": True, "score": 0.0}
-                                shadow_lab.observe(
-                                    symbol=sym, price=float(st["price"]), signal=int(sig or 0), intel=intel, plan=_pd,
-                                    router_mode=str(effective_strategy), sector=_sector,
-                                    champion_allowed=bool(intel.get("entry_allowed")) and bool(_pd.get("allowed")),
-                                    bot_version=runtime_bot_version(), min_interval_sec=shadow_log_interval_sec,
-                                )
-                            except Exception as e:
-                                st["debug"]["shadow_error"] = str(e)
-                        # Never label a historical signal using an old/stale quote.
-                        try:
-                            if st.get("price") and not quote_is_stale_early:
-                                shadow_lab.update_outcomes(sym, float(st["price"]), bars=bars_cache.get_bars(sym))
-                        except Exception as e:
-                            st["debug"]["shadow_outcome_error"] = str(e)
+                        analysis_rows[sym] = (st, pos, closes, effective_strategy, sig, intel, profit_plan, quote_is_stale_early)
+                    except Exception as e:
+                        st["error"] = str(e)
+                        st["action"] = "ANALYSIS_ERROR"
+                        symbols_state[sym] = st
 
+                # Rank AFTER computing the existing signal, intelligence and cost-aware
+                # plan. The universe cap, risk caps, position management and all entry
+                # gates are unchanged. Unqualified names cannot crowd out qualified ones.
+                from trade_health import stock_rank_tier
+                _rank_now = time.time()
+                _rank_bar_limit = max(180, timeframe_to_seconds(timeframe)*5)
+                rank_tiers = {}
+                for sym, row in analysis_rows.items():
+                    st, pos, closes, strategy, sig, intel, plan, stale = row
+                    _bars = bars_cache.get_bars(sym)
+                    _last = epoch((_bars[-1] if _bars else {}).get("t"))
+                    _qh = quote_health(st.get("bid"), st.get("ask"), st.get("quote_time"), _rank_now, quote_stale_sec)
+                    fresh = bool(closes and _qh["fresh"] and _last is not None and -2 <= _rank_now-_last <= _rank_bar_limit)
+                    if fresh and eligible_stock_symbols is not None:
+                        eligible_stock_symbols.add(sym)
+                    spread_ok = (st.get("spread") is not None
+                                 and (max_spread_usd <= 0 or st["spread"] <= max_spread_usd)
+                                 and (max_spread_bps <= 0 or float(st["debug"].get("spread_bps", 1e9)) <= max_spread_bps))
+                    tier = stock_rank_tier(fresh, spread_ok, sig, intel.get("entry_allowed"),
+                                           not profit_engine_enabled or (plan is not None and plan.allowed))
+                    rank_tiers[sym] = tier
+                    if tier >= 1:
+                        priority_stock_symbols.add(sym)
+                    if tier == 2:
+                        qualified_stock_symbols.add(sym)
+                if dynamic_universe_enabled:
+                    active_universe, universe_scores = dynamic_universe(
+                        stocks, closes_map, quotes_by_sym, intelligence,
+                        top_n=dynamic_universe_top_n, positions=positions_map,
+                        eligible_symbols=eligible_stock_symbols, priority_symbols=priority_stock_symbols,
+                        qualified_symbols=qualified_stock_symbols,
+                    )
+                else:
+                    active_universe, universe_scores = list(stocks), {ss: 50.0 for ss in stocks}
+                active_universe_set = set(active_universe)
+                # Existing positions first, then qualified candidates within the cap.
+                decision_order = sorted(analysis_rows, key=lambda s: (
+                    bool(analysis_rows[s][1]), s in active_universe_set, rank_tiers.get(s, 0)), reverse=True)
+                for sym in decision_order:
+                    st, pos, closes, effective_strategy, sig, intel, profit_plan, quote_is_stale_early = analysis_rows[sym]
+                    now_ts = time.time()
+                    st["debug"]["universe_score"] = universe_scores.get(sym)
+                    st["debug"]["universe_active"] = sym in active_universe_set
+                    st["debug"]["rank_tier"] = rank_tiers.get(sym, 0)
+                    try:
                         if not armed or paused or kill:
                             st["action"] = "HOLD"
                             symbols_state[sym] = st
@@ -2837,25 +2826,42 @@ def main() -> None:
                     except Exception as e:
                         st["error"] = str(e)
 
-                    if intelligence_enabled and st.get("price") and not quote_is_stale_early:
-                        intelligence.update_learning_outcomes(sym, st.get("price"), bars=bars_cache.get_bars(sym))
                     symbols_state[sym] = st
+
+                # Evidence capture follows decision evaluation, so SQLite work for
+                # unrelated symbols does not age the quote before an order gate.
+                for sym, row in analysis_rows.items():
+                    st, pos, closes, effective_strategy, sig, intel, profit_plan, quote_is_stale_early = row
+                    try:
+                        if champion_challenger_enabled and st.get("price") and not quote_is_stale_early and profit_plan is not None:
+                            try:
+                                _pd = profit_plan.to_dict()
+                                _sector = intel.get("sector_confirmation") or {"ok": True, "score": 0.0}
+                                shadow_lab.observe(
+                                    symbol=sym, price=float(st["price"]), signal=int(sig or 0), intel=intel, plan=_pd,
+                                    router_mode=str(effective_strategy), sector=_sector,
+                                    champion_allowed=bool(intel.get("entry_allowed")) and bool(_pd.get("allowed")),
+                                    bot_version=runtime_bot_version(), min_interval_sec=shadow_log_interval_sec,
+                                )
+                            except Exception as e:
+                                st["debug"]["shadow_error"] = str(e)
+                        # Never label a historical signal using an old/stale quote.
+                        try:
+                            if st.get("price") and not quote_is_stale_early:
+                                shadow_lab.update_outcomes(sym, float(st["price"]), bars=bars_cache.get_bars(sym))
+                        except Exception as e:
+                            st["debug"]["shadow_outcome_error"] = str(e)
+
+                        if intelligence_enabled and st.get("price") and not quote_is_stale_early:
+                            intelligence.update_learning_outcomes(sym, st.get("price"), bars=bars_cache.get_bars(sym))
+                    except Exception as e:
+                        st["debug"]["post_decision_audit_error"] = str(e)
 
             # CRYPTO 24/7 -----------------------------------------------------
             if trade_crypto:
                 if not crypto_symbols:
                     notes.append("Ingen crypto_symbols i control.json.")
                 else:
-                    crypto_quotes: Dict[str, Dict[str, Any]] = {}
-                    for part in chunk(crypto_symbols, min(100, quotes_batch_size)):
-                        try:
-                            crypto_quotes.update(stream_quotes_first(part, intelligence, max(quote_stale_sec, 30), api.crypto_quotes_latest))
-                        except Exception as e:
-                            notes.append(f"Crypto quotes feilet: {e}")
-
-                    crypto_quotes = merge_fresh_stream_quotes(
-                        crypto_quotes, crypto_symbols, intelligence, max(quote_stale_sec, 30),
-                    )
                     if timeframe.strip().lower() in ('1min', '1t'):
                         merge_stream_bars(crypto_bars_cache, crypto_symbols, intelligence, limit)
                     refresh_crypto = [s for s in crypto_symbols if crypto_bars_cache.needs_refresh(s, refresh_bars_every_sec)]
@@ -2893,6 +2899,16 @@ def main() -> None:
                             except Exception as e:
                                 notes.append(f"Crypto bars refresh feilet: {e}")
 
+                    crypto_quotes: Dict[str, Dict[str, Any]] = {}
+                    for part in chunk(crypto_symbols, min(100, quotes_batch_size)):
+                        try:
+                            crypto_quotes.update(stream_quotes_first(part, intelligence, max(quote_stale_sec, 30), api.crypto_quotes_latest))
+                        except Exception as e:
+                            notes.append(f"Crypto quotes feilet: {e}")
+
+                    crypto_quotes = merge_fresh_stream_quotes(
+                        crypto_quotes, crypto_symbols, intelligence, max(quote_stale_sec, 30),
+                    )
                     now_crypto_ts = time.time()
                     crypto_position_count = sum(
                         1 for p in (pos_raw if isinstance(pos_raw, list) else [])
@@ -3389,6 +3405,7 @@ def main() -> None:
                     "active_universe_size": len(active_universe_set) if trade_stocks and stock_ok else 0,
                     "configured_dynamic_top_n": dynamic_universe_top_n,
                     "priority_stock_symbols": len(priority_stock_symbols) if trade_stocks and stock_ok else 0,
+                    "qualified_stock_symbols": len(qualified_stock_symbols) if trade_stocks and stock_ok else 0,
                     "eligible_stock_symbols": (len(eligible_stock_symbols) if eligible_stock_symbols is not None else None) if trade_stocks and stock_ok else None,
                     "universe_state": "DISABLED" if not trade_stocks else ("MARKET_CLOSED" if not stock_ok else "SCANNING"),
                     "global_risk": round(float(getattr(intelligence, "global_risk", 0.0) or 0.0), 2) if intelligence_enabled else None,
@@ -3447,7 +3464,7 @@ def main() -> None:
                     f"armed={armed} paused={paused} TEST={test_mode} orders={len(orders)} "
                     f"poll={poll_sec}s bars_refresh={refresh_bars_every_sec}s "
                     f"disk_used_mb={state_disk['used_mb']} disk_remaining_mb={state_disk['remaining_mb']} disk_blocked={state_disk['new_entries_blocked']} "
-                    f"positive_signals={positive_signal_count} blockers={dict(blocker_top[:8])} "
+                    f"positive_signals={positive_signal_count} qualified_stock={out['entry_diagnostics']['qualified_stock_symbols']} blockers={dict(blocker_top[:8])} "
                     f"filled_24h={trade_activity['filled_orders_24h']} cycle_sec={out['cycle_duration_sec']} "
                     f"order_audit={out['order_audit']} notes={out['notes']}"
                 )
