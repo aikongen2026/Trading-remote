@@ -12,6 +12,8 @@ DASHBOARD_PASSWORD and DASHBOARD_SECRET_KEY as environment secrets.
 from __future__ import annotations
 
 import hmac
+import math
+import re
 import json
 import os
 import secrets
@@ -48,7 +50,6 @@ if AUTH_REQUIRED and not DASHBOARD_PASSWORD:
     # Fail closed. A public dashboard without a password is not allowed.
     DASHBOARD_PASSWORD = secrets.token_urlsafe(32)
     print("WARNING: DASHBOARD_PASSWORD missing in public mode; generated temporary password for this boot:")
-    print(DASHBOARD_PASSWORD)
 
 app.secret_key = os.getenv("DASHBOARD_SECRET_KEY") or secrets.token_urlsafe(48)
 app.config.update(
@@ -92,6 +93,7 @@ def patch_control(patch: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(control, dict):
             control = {}
         control.update(patch)
+        control['control_revision'] = secrets.token_hex(12)
         safe_write_json(CONTROL_PATH, control)
         return control
 
@@ -2814,7 +2816,11 @@ def api_control_get():
 
 @app.post("/api/control")
 def api_control_post():
-    patch = request.get_json(force=True, silent=True) or {}
+    if not _aep_same_origin_request():
+        return jsonify(ok=False,error='origin_denied'),403
+    patch = request.get_json(silent=True)
+    if not isinstance(patch, dict) or not patch:
+        return jsonify(ok=False,error='invalid_control'),400
     allowed = {
         "paused","kill","armed","extended_hours","test_mode","strategy_mode","crypto_strategy_mode","market_mode",
         "fast_sma","slow_sma","hype_mom_n","min_mom_pct","min_move_pct","min_slope_pct","cooldown_sec",
@@ -2825,8 +2831,23 @@ def api_control_post():
         "soft_exit_min_hold_sec","soft_exit_confirm_sec","entry_require_signal_reset","stock_entry_cutoff_min","stock_flatten_before_close_min","stock_loss_streak_window_sec","stock_loss_streak_count","stock_loss_streak_cooldown_sec","decision_log_interval_sec",
         "adaptive_router_enabled","dynamic_universe_enabled","dynamic_universe_top_n","sector_confirmation_enabled","champion_challenger_enabled","shadow_log_interval_sec"
     }
-    clean = {k:v for k,v in patch.items() if k in allowed}
-    return jsonify(patch_control(clean))
+    enums = {'market_mode': {'auto','stocks','crypto'}, 'activity_profile': {'active','balanced'}, 'strategy_mode': {'scalp','hype','trend','cross'}, 'crypto_strategy_mode': {'scalp','trend','cross'}}
+    bools = {'paused','kill','armed','extended_hours','test_mode','intelligence_enabled','entry_require_signal_reset','adaptive_router_enabled','dynamic_universe_enabled','sector_confirmation_enabled','champion_challenger_enabled'}
+    if set(patch)-allowed:
+        return jsonify(ok=False,error='unknown_control'),400
+    for key,value in patch.items():
+        valid = (isinstance(value,str) and value in enums[key]) if key in enums else type(value) is bool if key in bools else (type(value) in (int,float) and math.isfinite(value) and value >= 0)
+        if not valid:
+            return jsonify(ok=False,error='invalid_'+key),400
+    with _CONTROL_LOCK:
+        current = safe_read_json(CONTROL_PATH,{})
+        if not isinstance(current,dict):
+            return jsonify(ok=False,error='control_unavailable'),503
+        if current.get('kill') and patch.get('armed') and not patch.get('paused',False):
+            return jsonify(ok=False,error='reset_emergency_stop_first'),409
+        if patch.get('kill') is True:
+            patch.update(armed=False,paused=True)
+        return jsonify(patch_control(patch))
 
 
 @app.get("/api/status")
@@ -2845,6 +2866,7 @@ def api_status():
     # preference saved in control.json. Keep the selector on the saved value.
     saved_control = safe_read_json(CONTROL_PATH, {})
     if isinstance(saved_control, dict):
+        defaults['selected_control'] = {k: saved_control[k] for k in ('market_mode','activity_profile','armed','paused','kill','extended_hours','test_mode','control_revision') if k in saved_control}
         selected = saved_control.get("strategy_mode")
         selected_crypto = saved_control.get("crypto_strategy_mode")
         if selected in {"scalp", "hype", "trend", "cross"}:
@@ -2970,18 +2992,37 @@ def api_evidence_backup():
         return jsonify({"ok": False, "error": "backup_download_failed"}), 500
 
 
+def order_check(side):
+    if not _aep_same_origin_request():
+        return jsonify(ok=False,error='origin_denied'),403
+    data=request.get_json(silent=True)
+    if not isinstance(data,dict) or data.get('dry_run') is not True:
+        return jsonify(ok=False,error='dry_run_required_no_order_sent'),409
+    sym=str(data.get('symbol') or '').strip().upper()
+    if not re.fullmatch(r'[A-Z0-9./-]{1,16}',sym):
+        return jsonify(ok=False,error='invalid_symbol'),400
+    qty=data.get('qty',1)
+    if type(qty) not in (float,int) or not math.isfinite(qty) or qty<=0:
+        return jsonify(ok=False,error='invalid_qty'),400
+    st=safe_read_json(STATUS_PATH,{})
+    if st.get('paper') is not True or st.get('auth_ok') is not True:
+        return jsonify(ok=False,error='PAPER_status_unverified'),409
+    state=(st.get('symbols') or {}).get(sym)
+    if not isinstance(state,dict):
+        return jsonify(ok=False,error='symbol_not_in_current_scan'),404
+    if side=='sell':
+        detail=f"Registrert posisjon: {state.get('pos_qty',0)} stk"
+    else:
+        detail=f"Kontroll av {qty} stk; motorstatus: {state.get('action','ukjent')}"
+    return jsonify(ok=True,dry_run=True,order_sent=False,message=f"{sym}: {detail}. Bufret motorstatus {st.get('last_update','ukjent')}; ingen ordre sendt.")
+
 @app.post("/api/test_buy")
 def api_test_buy():
-    body=request.get_json(force=True,silent=True) or {}; sym=(body.get("symbol") or "AAPL").strip().upper(); qty=float(body.get("qty") or 1)
-    c=safe_read_json(CONTROL_PATH,{}); c=c if isinstance(c,dict) else {}; c["test_buy"]={"symbol":sym,"qty":qty,"go":True}; safe_write_json(CONTROL_PATH,c)
-    return jsonify({"ok":True,"symbol":sym,"qty":qty})
-
+    return order_check('buy')
 
 @app.post("/api/test_sell_all")
 def api_test_sell_all():
-    body=request.get_json(force=True,silent=True) or {}; sym=(body.get("symbol") or "AAPL").strip().upper()
-    c=safe_read_json(CONTROL_PATH,{}); c=c if isinstance(c,dict) else {}; c["test_sell_all"]={"symbol":sym,"go":True}; safe_write_json(CONTROL_PATH,c)
-    return jsonify({"ok":True,"symbol":sym})
+    return order_check('sell')
 
 
 # These routes use the same authentication middleware and origin validation.
