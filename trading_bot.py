@@ -33,6 +33,7 @@ from urllib.parse import quote as url_quote
 
 import requests
 from intelligence_engine import IntelligenceEngine, group_for_symbol
+from research_worker import ResearchWorker
 from profit_engine import ProfitEngine
 from resource_policy import disk_budget, merge_stream_bars, stream_quotes_first
 from paper_research import persist_candles, SYMBOLS as RESEARCH_SYMBOLS
@@ -1699,9 +1700,19 @@ def main() -> None:
     soft_exit_since: Dict[str, Tuple[str, float]] = {}
     last_decision_snapshot_ts = 0.0
     last_heartbeat_ts = 0.0
+    research = ResearchWorker(capacity=256)
+    cycle_id = 0
 
     while True:
         loop_start = time.time()
+        cycle_id += 1
+        phase_start = time.monotonic()
+        phases = {}
+        def mark_phase(name):
+            nonlocal phase_start
+            now = time.monotonic()
+            phases[name] = round(now - phase_start, 3)
+            phase_start = now
         notes: List[str] = []
 
         try:
@@ -1885,6 +1896,7 @@ def main() -> None:
             positions_map: Dict[str, Dict[str, Any]] = {}
             orders: List[Dict[str, Any]] = []
             stock_ok = False
+            mark_phase('control')
             now_api = time.time()
 
             future_map: Dict[Any, str] = {}
@@ -1952,6 +1964,7 @@ def main() -> None:
                 cached_corporate_actions["value"] = results["corporate_actions"]
                 cached_corporate_actions["ts"] = time.time()
 
+            mark_phase('broker_reads')
             # Flatten Alpaca's type-specific corporate-action arrays into a symbol map.
             corporate_action_blocked: Dict[str, List[str]] = {}
             if corporate_actions_enabled:
@@ -2069,6 +2082,7 @@ def main() -> None:
                              json.dumps(supervision["unmanaged_positions"]))
             if runtime_audit.summary().get("warning"):
                 notes.append(runtime_audit.summary()["warning"])
+            mark_phase('risk_supervision')
             if trade_stocks and not stocks:
                 notes.append("Ingen aksjesymboler i control.json['symbols'].")
             elif trade_stocks and not stock_ok:
@@ -2131,7 +2145,8 @@ def main() -> None:
                         except Exception as e:
                             notes.append(f"Bars refresh failed: {e}")
 
-                runtime_audit.capture_bars({s: bars_cache.get_bars(s) for s in stocks}, cfg.stock_feed)
+                mark_phase('stock_bars')
+                research.submit('capture_bars', runtime_audit.capture_bars, {s: bars_cache.get_bars(s) for s in stocks}, cfg.stock_feed)
                 # Fetch quotes AFTER potentially slow history loads.
                 quotes_by_sym: Dict[str, Dict[str, Any]] = {}
                 quote_parts = chunk(stocks, quotes_batch_size)
@@ -2153,6 +2168,7 @@ def main() -> None:
                 eligible_stock_symbols = set() if cfg.paper else None
                 priority_stock_symbols = set()
                 qualified_stock_symbols = set()
+                mark_phase('stock_quotes')
                 analysis_rows = {}
                 for sym in stocks:
                     st: Dict[str, Any] = {
@@ -2326,6 +2342,7 @@ def main() -> None:
                         st["action"] = "ANALYSIS_ERROR"
                         symbols_state[sym] = st
 
+                mark_phase('stock_analysis')
                 # Rank AFTER computing the existing signal, intelligence and cost-aware
                 # plan. The universe cap, risk caps, position management and all entry
                 # gates are unchanged. Unqualified names cannot crowd out qualified ones.
@@ -2361,6 +2378,7 @@ def main() -> None:
                 else:
                     active_universe, universe_scores = list(stocks), {ss: 50.0 for ss in stocks}
                 active_universe_set = set(active_universe)
+                mark_phase('stock_ranking')
                 # Existing positions first, then qualified candidates within the cap.
                 decision_order = sorted(analysis_rows, key=lambda s: (
                     bool(analysis_rows[s][1]), s in active_universe_set, rank_tiers.get(s, 0)), reverse=True)
@@ -2828,6 +2846,7 @@ def main() -> None:
 
                     symbols_state[sym] = st
 
+                mark_phase('stock_execution')
                 # Evidence capture follows decision evaluation, so SQLite work for
                 # unrelated symbols does not age the quote before an order gate.
                 for sym, row in analysis_rows.items():
@@ -2837,8 +2856,8 @@ def main() -> None:
                             try:
                                 _pd = profit_plan.to_dict()
                                 _sector = intel.get("sector_confirmation") or {"ok": True, "score": 0.0}
-                                shadow_lab.observe(
-                                    symbol=sym, price=float(st["price"]), signal=int(sig or 0), intel=intel, plan=_pd,
+                                research.submit(("shadow", "STOCK", sym), shadow_lab.observe,
+                                    observed_at=utc_now_iso(), symbol=sym, price=float(st["price"]), signal=int(sig or 0), intel=intel, plan=_pd,
                                     router_mode=str(effective_strategy), sector=_sector,
                                     champion_allowed=bool(intel.get("entry_allowed")) and bool(_pd.get("allowed")),
                                     bot_version=runtime_bot_version(), min_interval_sec=shadow_log_interval_sec,
@@ -2848,15 +2867,16 @@ def main() -> None:
                         # Never label a historical signal using an old/stale quote.
                         try:
                             if st.get("price") and not quote_is_stale_early:
-                                shadow_lab.update_outcomes(sym, float(st["price"]), bars=bars_cache.get_bars(sym))
+                                research.submit(("shadow_outcome", "STOCK", sym), shadow_lab.update_outcomes, sym, float(st["price"]), bars=bars_cache.get_bars(sym))
                         except Exception as e:
                             st["debug"]["shadow_outcome_error"] = str(e)
 
                         if intelligence_enabled and st.get("price") and not quote_is_stale_early:
-                            intelligence.update_learning_outcomes(sym, st.get("price"), bars=bars_cache.get_bars(sym))
+                            research.submit(("learning", "STOCK", sym), intelligence.update_learning_outcomes, sym, st.get("price"), bars=bars_cache.get_bars(sym))
                     except Exception as e:
                         st["debug"]["post_decision_audit_error"] = str(e)
 
+            mark_phase('stock_telemetry_enqueue')
             # CRYPTO 24/7 -----------------------------------------------------
             if trade_crypto:
                 if not crypto_symbols:
@@ -2909,6 +2929,7 @@ def main() -> None:
                     crypto_quotes = merge_fresh_stream_quotes(
                         crypto_quotes, crypto_symbols, intelligence, max(quote_stale_sec, 30),
                     )
+                    mark_phase('crypto_data')
                     now_crypto_ts = time.time()
                     crypto_position_count = sum(
                         1 for p in (pos_raw if isinstance(pos_raw, list) else [])
@@ -3076,8 +3097,8 @@ def main() -> None:
                             if champion_challenger_enabled and st.get("price") and not quote_is_stale:
                                 try:
                                     if profit_plan is not None:
-                                        shadow_lab.observe(
-                                            symbol=sym, price=float(st["price"]), signal=int(sig or 0),
+                                        research.submit(("shadow", "CRYPTO", sym), shadow_lab.observe,
+                                            observed_at=utc_now_iso(), symbol=sym, price=float(st["price"]), signal=int(sig or 0),
                                             intel=intel, plan=profit_plan.to_dict(),
                                             router_mode=str(crypto_strategy_mode),
                                             sector={"ok": True, "score": 0.0},
@@ -3085,7 +3106,7 @@ def main() -> None:
                                             bot_version=runtime_bot_version(),
                                             min_interval_sec=shadow_log_interval_sec,
                                         )
-                                    shadow_lab.update_outcomes(sym, float(st["price"]), bars=crypto_bars_cache.get_bars(sym))
+                                    research.submit(("shadow_outcome", "CRYPTO", sym), shadow_lab.update_outcomes, sym, float(st["price"]), bars=crypto_bars_cache.get_bars(sym))
                                 except Exception as e:
                                     st["debug"]["shadow_crypto_error"] = str(e)
                             k = trade_plan_key("CRYPTO", sym)
@@ -3317,11 +3338,12 @@ def main() -> None:
                         except Exception as e:
                             st["error"] = str(e)
                         if intelligence_enabled and st.get("price") and not quote_is_stale:
-                            intelligence.update_learning_outcomes(sym, st.get("price"), bars=crypto_bars_cache.get_bars(sym))
+                            research.submit(("learning", "CRYPTO", sym), intelligence.update_learning_outcomes, sym, st.get("price"), bars=crypto_bars_cache.get_bars(sym))
                         symbols_state[sym] = st
 
+            mark_phase("crypto_execution")
             try:
-                persist_candles(STATE_DIR, {ss: crypto_bars_cache.get_bars(ss) for ss in RESEARCH_SYMBOLS})
+                research.submit("persist_candles", persist_candles, STATE_DIR, {ss: crypto_bars_cache.get_bars(ss) for ss in RESEARCH_SYMBOLS})
             except (OSError, ValueError):
                 pass
 
@@ -3335,7 +3357,7 @@ def main() -> None:
                         _posq = float(_st.get("pos_qty") or 0)
                         actionable = (_sig not in (None, 0, "0")) or _posq > 0 or (_action and _action not in {"NONE", "HOLD", "WAIT_MARKET", "QUOTE_STALE", "QUOTE_STALE_HOLD"})
                         if actionable and _st.get("price"):
-                            intelligence.record_decision(_sym, str(_st.get("market") or "STOCK"), _st.get("price"), int(_sig or 0), _action or "OBSERVE", intelligence_from_status(_st), force=True)
+                            research.submit(("snapshot", _sym), intelligence.record_decision, _sym, str(_st.get("market") or "STOCK"), _st.get("price"), int(_sig or 0), _action or "OBSERVE", intelligence_from_status(_st), force=True, observed_at=utc_now_iso())
                     except Exception:
                         pass
                 last_decision_snapshot_ts = time.time()
@@ -3364,7 +3386,11 @@ def main() -> None:
             trade_activity = order_activity(flatten_orders(orders), time.time(), broker_fresh,
                                             history_may_be_capped=len(orders) >= 500)
 
+            mark_phase("telemetry_enqueue")
             out = {
+                "cycle_id": cycle_id,
+                "phase_seconds": phases,
+                "research_worker": research.summary(),
                 "version": runtime_bot_version(),
                 "build_id": os.getenv("RENDER_GIT_COMMIT", "local")[:12],
                 "paper": cfg.paper,
@@ -3454,6 +3480,8 @@ def main() -> None:
                 "symbols": symbols_state,
                 "orders": orders[:30],
             }
+            mark_phase("status_aggregation")
+            out["cycle_duration_sec"] = round(time.time()-loop_start, 2)
             safe_write_json(STATUS_PATH, out)
 
             # Disk status stays current each loop; emit a log summary once/minute.
@@ -3466,6 +3494,7 @@ def main() -> None:
                     f"disk_used_mb={state_disk['used_mb']} disk_remaining_mb={state_disk['remaining_mb']} disk_blocked={state_disk['new_entries_blocked']} "
                     f"positive_signals={positive_signal_count} qualified_stock={out['entry_diagnostics']['qualified_stock_symbols']} blockers={dict(blocker_top[:8])} "
                     f"filled_24h={trade_activity['filled_orders_24h']} cycle_sec={out['cycle_duration_sec']} "
+                    f"cycle_id={cycle_id} phases={phases} research={research.summary()} "
                     f"order_audit={out['order_audit']} notes={out['notes']}"
                 )
 
