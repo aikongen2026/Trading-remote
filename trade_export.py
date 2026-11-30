@@ -14,6 +14,7 @@ import io
 import json
 import re
 import sqlite3
+from statistics import median
 from contextlib import closing
 from runtime_audit import read_evidence, storage_health
 from broker_history import archived_evidence
@@ -122,7 +123,9 @@ def _fetch_orders(api: Any, since: datetime, max_records: int = 50000, until: da
             "after": _iso(since), "until": _iso(cursor_until),
         }
         page = api._req("GET", f"{api.cfg.trading_base}/v2/orders", params=params)
-        if not isinstance(page, list) or not page:
+        if not isinstance(page, list):
+            raise RuntimeError("Order history incomplete: unexpected response type")
+        if not page:
             break
         oldest = None
         added = 0
@@ -166,7 +169,9 @@ def _fetch_activities(api: Any, since: datetime, until: datetime, max_records: i
         if token:
             params["page_token"] = token
         page = api._req("GET", f"{api.cfg.trading_base}/v2/account/activities", params=params)
-        if not isinstance(page, list) or not page:
+        if not isinstance(page, list):
+            raise RuntimeError("Activity history incomplete: unexpected response type")
+        if not page:
             break
         for row in page:
             if not isinstance(row, dict):
@@ -650,14 +655,24 @@ def _decision_window(decisions: List[Dict[str, Any]], symbol: str, when: Optiona
         dt = _parse_dt_any(d.get("ts"))
         if dt is None:
             continue
-        delta = abs((dt - when).total_seconds())
-        if delta <= seconds and (best_abs is None or delta < best_abs):
+        # Only information available at or before the fill can explain the decision.
+        delta = (when - dt).total_seconds()
+        if 0 <= delta <= seconds and (best_abs is None or delta < best_abs):
             best, best_abs = d, delta
     if best is None:
         return None
     x = dict(best)
     x["distance_sec"] = round(float(best_abs or 0.0), 3)
     return x
+
+def _pre_fill_decision_price(decision: Optional[Dict[str, Any]], fill_time: Optional[datetime]) -> float:
+    if not decision or fill_time is None:
+        return 0.0
+    stamp = _parse_dt_any(decision.get("ts"))
+    if stamp is None or stamp > fill_time:
+        return 0.0
+    return _num(decision.get("price"), 0.0)
+
 
 def _metric_block(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     pnls = [_num(r.get("gross_pnl_usd")) for r in rows]
@@ -666,8 +681,8 @@ def _metric_block(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     gross_profit = sum(wins)
     gross_loss = sum(losses)
     pf = (gross_profit / abs(gross_loss)) if gross_loss < 0 else (999.0 if gross_profit > 0 else None)
-    holds = sorted(_num(r.get("hold_sec")) for r in rows if _num(r.get("hold_sec")) >= 0)
-    med_hold = holds[len(holds)//2] if holds else None
+    holds = [_num(r.get("hold_sec"), -1) for r in rows if _num(r.get("hold_sec"), -1) >= 0]
+    med_hold = median(holds) if holds else None
     return {
         "trades": len(rows), "winners": len(wins), "losers": len(losses),
         "win_rate_pct": round((len(wins)/len(rows)*100.0), 2) if rows else None,
@@ -878,11 +893,18 @@ def build_ai_analysis_export(days: int, state_dir: str | Path, bot_version: str,
         tp_leg = next((x for x in legs if str(x.get("order_type") or x.get("type") or "").lower()=="limit" and str(x.get("side") or "").lower()=="sell"), {}) if isinstance(legs,list) else {}
         sl_leg = next((x for x in legs if str(x.get("order_type") or x.get("type") or "").lower()=="stop" and str(x.get("side") or "").lower()=="sell"), {}) if isinstance(legs,list) else {}
         exit_type = str(xo.get("order_type") or xo.get("type") or "unknown").lower()
-        inferred = "BROKER_STOP" if exit_type=="stop" else ("BROKER_TAKE_PROFIT" if exit_type=="limit" else "BOT_MARKET_EXIT")
+        # Missing order metadata must not be classified as a bot market exit.
+        inferred = {"stop": "BROKER_STOP", "limit": "BROKER_LIMIT_EXIT",
+                    "market": "MARKET_EXIT_UNVERIFIED"}.get(exit_type, "UNKNOWN_EXIT")
+        if exit_type == "limit" and tp_leg.get("id") and tp_leg.get("id") == xo.get("id"):
+            inferred = "BROKER_TAKE_PROFIT"
         if exit_exact and exit_exact.get("exit_reason"):
             inferred = str(exit_exact.get("exit_reason"))
-        edp = _num((entry_dec or {}).get("price"), 0.0)
-        xdp = _num((exit_dec or {}).get("price"), 0.0)
+        # Exact IDs identify the order, but a post-fill journal row is not a
+        # valid pre-execution reference price. Context-only matches are also
+        # not proof of a decision price; keep the original evidence separately.
+        edp = _pre_fill_decision_price(entry_exact, et)
+        xdp = _pre_fill_decision_price(exit_exact, xt)
         ep = _num(row.get("entry_price"), 0.0); xp = _num(row.get("exit_price"), 0.0)
         row.update({
             "entry_order_type": eo.get("order_type") or eo.get("type"),
@@ -963,7 +985,7 @@ def build_ai_analysis_export(days: int, state_dir: str | Path, bot_version: str,
             coverage_warning,
             "Portfolio equity includes unrealized P/L and cash/account movements; matched fills are used for execution P/L.",
             "Fees are included only when Alpaca exposes them as account activities; gross trade P/L is kept separate.",
-            "A nearest decision is contextual evidence, not guaranteed to be the exact entry/exit trigger unless event_type/client_order_id matches.",
+            "Nearest decisions are pre-fill contextual evidence only. Slippage versus decision is reported only for an exact order-linked decision timestamped at or before the fill.",
             ("Historical 1-minute path data had fetch errors: " + "; ".join(bar_errors)) if bar_errors else None
         ] if x],
         "completed_trades": enriched,
