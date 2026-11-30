@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 import os
 import sqlite3
+import time
 from contextlib import closing
 import statistics
 from dataclasses import dataclass, asdict
@@ -157,15 +158,21 @@ class OutcomeCalibrator:
 
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
+        self._cache = {}
 
     def _query(self, market: str, outcome_col: str, limit: int = 1200) -> List[Tuple[Any, ...]]:
         if not os.path.exists(self.db_path):
             return []
         if outcome_col not in {"outcome_5m", "outcome_15m", "outcome_60m"}:
             outcome_col = "outcome_15m"
+        key = (market, outcome_col, int(limit))
+        cached = self._cache.get(key)
+        now = time.monotonic()
+        if cached and now - cached[0] < 60:
+            return cached[1]
         try:
             with closing(sqlite3.connect(self.db_path, timeout=2)) as db, db:
-                return db.execute(
+                rows = db.execute(
                     f"""SELECT ts,symbol,composite,probability_up,{outcome_col},action
                         FROM decisions
                         WHERE market=? AND {outcome_col} IS NOT NULL
@@ -173,6 +180,8 @@ class OutcomeCalibrator:
                         ORDER BY id DESC LIMIT ?""",
                     (market, int(limit)),
                 ).fetchall()
+            self._cache[key] = (now, rows)
+            return rows
         except Exception:
             return []
 
