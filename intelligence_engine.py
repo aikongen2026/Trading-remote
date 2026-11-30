@@ -30,7 +30,7 @@ from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any, Deque, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import urlencode
 
 import requests
 
@@ -447,8 +447,10 @@ class IntelligenceEngine:
         self._refresh_lock = threading.Lock()
         self._external_lock = threading.Lock()
         self._external_running = set()
+        self._news_score_lock = threading.Lock()
         self.news_source_last_success = {}
         self.context_news = {}
+        self._provider_local = threading.local()
         self.rest_news_interval = 45.0
         self.gdelt_interval = 15.0 * 60.0  # GDELT 2.0 core data updates every 15 minutes.
         self.official_interval = 4.0 * 60.0
@@ -598,7 +600,8 @@ class IntelligenceEngine:
             # trim dedupe table
             if len(self.seen) > 4000:
                 cutoff = now - 24 * 3600
-                self.seen = {k: v for k, v in self.seen.items() if v >= cutoff}
+                recent = [(k, v) for k, v in self.seen.items() if v >= cutoff]
+                self.seen = dict(recent[-4000:])
 
             base, risk, category, importance = self._classify_text(headline, summary, source)
             item = NewsItem(
@@ -665,6 +668,11 @@ class IntelligenceEngine:
         return adj
 
     def _recompute_news_scores(self) -> None:
+        # Serialize calculations: an older snapshot must not overwrite a newer score.
+        with self._news_score_lock:
+            self._compute_news_scores()
+
+    def _compute_news_scores(self) -> None:
         now = utc_now()
         sym_score: Dict[str, float] = defaultdict(float)
         sym_count: Dict[str, int] = defaultdict(int)
@@ -1079,6 +1087,13 @@ class IntelligenceEngine:
         }
 
     # -------------------- GDELT world radar --------------------
+    def _provider_get(self, url, **kwargs):
+        # Separate HTTP sessions for parallel external providers.
+        session = getattr(self._provider_local, 'session', None)
+        if session is None:
+            return self.session.get(url, **kwargs)
+        return session.get(url, **kwargs)
+
     def _poll_gdelt(self) -> None:
         query = '("Federal Reserve" OR OPEC OR sanctions OR tariffs OR "Strait of Hormuz" OR airstrike)'
         params = {
@@ -1090,7 +1105,7 @@ class IntelligenceEngine:
             "sort": "datedesc",
         }
         try:
-            r = self.session.get("https://api.gdeltproject.org/api/v2/doc/doc", params=params, timeout=(5, 20))
+            r = self._provider_get("https://api.gdeltproject.org/api/v2/doc/doc", params=params, timeout=(5, 20))
             r.raise_for_status()
             data = r.json()
             if not isinstance(data, dict) or not isinstance(data.get("articles"), list):
@@ -1120,7 +1135,7 @@ class IntelligenceEngine:
 
     # -------------------- official sources --------------------
     def _poll_rss(self, source: str, url: str) -> int:
-        r = self.session.get(url, timeout=(5, 18))
+        r = self._provider_get(url, timeout=(5, 18))
         r.raise_for_status()
         if len(r.content) > 1024 * 1024:
             raise ValueError("rss_response_budget")
@@ -1233,7 +1248,7 @@ class IntelligenceEngine:
         if self.sec_company_names and (time.time() - self.sec_map_loaded_ts) < 12 * 3600:
             return
         headers = {"User-Agent": os.getenv("SEC_USER_AGENT", "TradingBot-Intelligence-V4 github.com/aikongen2026/Trading-remote")}
-        r = self.session.get("https://www.sec.gov/files/company_tickers.json", headers=headers, timeout=(5, 20))
+        r = self._provider_get("https://www.sec.gov/files/company_tickers.json", headers=headers, timeout=(5, 20))
         r.raise_for_status()
         data = r.json()
         wanted = {normalize_symbol(x) for x in self.stock_symbols}
@@ -1262,7 +1277,7 @@ class IntelligenceEngine:
             for form in ("8-k", "10-q", "10-k"):
                 url = "https://www.sec.gov/cgi-bin/browse-edgar"
                 params = {"action": "getcurrent", "type": form, "company": "", "dateb": "", "owner": "include", "start": 0, "count": 100, "output": "atom"}
-                r = self.session.get(url, params=params, headers=headers, timeout=(5, 20))
+                r = self._provider_get(url, params=params, headers=headers, timeout=(5, 20))
                 r.raise_for_status()
                 root = ET.fromstring(r.content)
                 ns = {"a": "http://www.w3.org/2005/Atom"}
@@ -1456,6 +1471,8 @@ class IntelligenceEngine:
                 ("sec", self.sec_interval, self._poll_sec),
                 ("context", 900, self._poll_context_news))
         for key, interval, fn in jobs:
+            if self._stop.is_set():
+                return
             with self._external_lock:
                 if key in self._external_running or now-self.last_run[key] < interval or now < self.external_retry_after.get(key,0):
                     continue
@@ -1463,8 +1480,15 @@ class IntelligenceEngine:
                 self.last_run[key] = now
             def worker(k=key, task=fn):
                 try:
-                    task()
+                    with requests.Session() as session:
+                        session.headers.update({'User-Agent':'TradingBot-Intelligence-V4/1.0'})
+                        self._provider_local.session = session
+                        task()
+                    print('NEWS_SOURCE_REFRESH '+k+' '+json.dumps({s:self.source_health.get(s) for s in ({'gdelt':['gdelt'],'sec':['sec'],'official':['fed','bls','eia'],'context':['ecb','norges_bank']}[k])}),flush=True)
+                except Exception as exc:
+                    print('NEWS_SOURCE_ERROR '+k+' '+type(exc).__name__,flush=True)
                 finally:
+                    self._provider_local.session = None
                     with self._external_lock:
                         self._external_running.discard(k)
             threading.Thread(target=worker, name="intel-"+key, daemon=True).start()
