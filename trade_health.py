@@ -138,3 +138,10 @@ def entry_control_allows(control, market, expected_mode):
             and not control.get("paused") and not control.get("kill") and not control.get("test_mode")
             and control.get("market_mode", "auto") == expected_mode
             and expected_mode in (("auto", "stocks") if market == "STOCK" else ("auto", "crypto")))
+
+
+def stock_rank_tier(fresh, spread_ok, signal, intelligence_allowed, plan_allowed):
+    """Prioritize existing qualified signals without changing any entry gate."""
+    if not fresh or not spread_ok or signal <= 0:
+        return 0
+    return 2 if intelligence_allowed and plan_allowed else 1
