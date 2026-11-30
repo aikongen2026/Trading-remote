@@ -2146,7 +2146,7 @@ def main() -> None:
                             notes.append(f"Bars refresh failed: {e}")
 
                 mark_phase('stock_bars')
-                research.submit('capture_bars', runtime_audit.capture_bars, {s: bars_cache.get_bars(s) for s in stocks}, cfg.stock_feed)
+                research.submit_periodic('capture_bars', 60, runtime_audit.capture_bars, {s: bars_cache.get_bars(s) for s in stocks}, cfg.stock_feed)
                 # Fetch quotes AFTER potentially slow history loads.
                 quotes_by_sym: Dict[str, Dict[str, Any]] = {}
                 quote_parts = chunk(stocks, quotes_batch_size)
@@ -2364,6 +2364,7 @@ def main() -> None:
                     tier = stock_rank_tier(fresh, spread_ok, sig, intel.get("entry_allowed"),
                                            not profit_engine_enabled or (plan is not None and plan.allowed))
                     rank_tiers[sym] = tier
+                    st["debug"]["rank_gate_trace"] = {"fresh": fresh, "spread_ok": spread_ok, "positive": sig > 0, "score_ok": float(intel.get("score", 0)) >= intelligence_entry_score, "intel_ok": bool(intel.get("entry_allowed")), "edge_ok": not profit_engine_enabled or (plan is not None and plan.allowed), "threshold": intelligence_entry_score, "score": intel.get("score"), "edge_reason": getattr(plan, "reason", "NO_PLAN"), "ev_bps": getattr(plan, "expected_value_bps", None), "min_ev_bps": getattr(plan, "minimum_net_edge_bps", None)}
                     if tier >= 1:
                         priority_stock_symbols.add(sym)
                     if tier == 2:
@@ -2852,11 +2853,11 @@ def main() -> None:
                 for sym, row in analysis_rows.items():
                     st, pos, closes, effective_strategy, sig, intel, profit_plan, quote_is_stale_early = row
                     try:
-                        if champion_challenger_enabled and st.get("price") and not quote_is_stale_early and profit_plan is not None:
+                        if champion_challenger_enabled and sig > 0 and st.get("price") and not quote_is_stale_early and profit_plan is not None:
                             try:
                                 _pd = profit_plan.to_dict()
                                 _sector = intel.get("sector_confirmation") or {"ok": True, "score": 0.0}
-                                research.submit(("shadow", "STOCK", sym), shadow_lab.observe,
+                                research.submit_periodic(("shadow", "STOCK", sym), shadow_log_interval_sec, shadow_lab.observe,
                                     observed_at=utc_now_iso(), symbol=sym, price=float(st["price"]), signal=int(sig or 0), intel=intel, plan=_pd,
                                     router_mode=str(effective_strategy), sector=_sector,
                                     champion_allowed=bool(intel.get("entry_allowed")) and bool(_pd.get("allowed")),
@@ -2867,12 +2868,12 @@ def main() -> None:
                         # Never label a historical signal using an old/stale quote.
                         try:
                             if st.get("price") and not quote_is_stale_early:
-                                research.submit(("shadow_outcome", "STOCK", sym), shadow_lab.update_outcomes, sym, float(st["price"]), bars=bars_cache.get_bars(sym))
+                                research.submit_periodic(("shadow_outcome", "STOCK", sym), 30, shadow_lab.update_outcomes, sym, float(st["price"]), bars=bars_cache.get_bars(sym))
                         except Exception as e:
                             st["debug"]["shadow_outcome_error"] = str(e)
 
                         if intelligence_enabled and st.get("price") and not quote_is_stale_early:
-                            research.submit(("learning", "STOCK", sym), intelligence.update_learning_outcomes, sym, st.get("price"), bars=bars_cache.get_bars(sym))
+                            research.submit_periodic(("learning", "STOCK", sym), 30, intelligence.update_learning_outcomes, sym, st.get("price"), bars=bars_cache.get_bars(sym))
                     except Exception as e:
                         st["debug"]["post_decision_audit_error"] = str(e)
 
@@ -3096,8 +3097,8 @@ def main() -> None:
                             # Challengers only write observations; they cannot submit orders.
                             if champion_challenger_enabled and st.get("price") and not quote_is_stale:
                                 try:
-                                    if profit_plan is not None:
-                                        research.submit(("shadow", "CRYPTO", sym), shadow_lab.observe,
+                                    if sig > 0 and profit_plan is not None:
+                                        research.submit_periodic(("shadow", "CRYPTO", sym), shadow_log_interval_sec, shadow_lab.observe,
                                             observed_at=utc_now_iso(), symbol=sym, price=float(st["price"]), signal=int(sig or 0),
                                             intel=intel, plan=profit_plan.to_dict(),
                                             router_mode=str(crypto_strategy_mode),
@@ -3106,7 +3107,7 @@ def main() -> None:
                                             bot_version=runtime_bot_version(),
                                             min_interval_sec=shadow_log_interval_sec,
                                         )
-                                    research.submit(("shadow_outcome", "CRYPTO", sym), shadow_lab.update_outcomes, sym, float(st["price"]), bars=crypto_bars_cache.get_bars(sym))
+                                    research.submit_periodic(("shadow_outcome", "CRYPTO", sym), 30, shadow_lab.update_outcomes, sym, float(st["price"]), bars=crypto_bars_cache.get_bars(sym))
                                 except Exception as e:
                                     st["debug"]["shadow_crypto_error"] = str(e)
                             k = trade_plan_key("CRYPTO", sym)
@@ -3338,12 +3339,12 @@ def main() -> None:
                         except Exception as e:
                             st["error"] = str(e)
                         if intelligence_enabled and st.get("price") and not quote_is_stale:
-                            research.submit(("learning", "CRYPTO", sym), intelligence.update_learning_outcomes, sym, st.get("price"), bars=crypto_bars_cache.get_bars(sym))
+                            research.submit_periodic(("learning", "CRYPTO", sym), 30, intelligence.update_learning_outcomes, sym, st.get("price"), bars=crypto_bars_cache.get_bars(sym))
                         symbols_state[sym] = st
 
             mark_phase("crypto_execution")
             try:
-                research.submit("persist_candles", persist_candles, STATE_DIR, {ss: crypto_bars_cache.get_bars(ss) for ss in RESEARCH_SYMBOLS})
+                research.submit_periodic("persist_candles", 300, persist_candles, STATE_DIR, {ss: crypto_bars_cache.get_bars(ss) for ss in RESEARCH_SYMBOLS})
             except (OSError, ValueError):
                 pass
 
@@ -3383,6 +3384,8 @@ def main() -> None:
                 except Exception:
                     pass
             blocker_top = sorted(blocker_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            from trade_health import rank_gate_summary
+            rank_audit = rank_gate_summary(symbols_state)
             trade_activity = order_activity(flatten_orders(orders), time.time(), broker_fresh,
                                             history_may_be_capped=len(orders) >= 500)
 
@@ -3391,6 +3394,7 @@ def main() -> None:
                 "cycle_id": cycle_id,
                 "phase_seconds": phases,
                 "research_worker": research.summary(),
+                "research_worker_details": research.details(),
                 "version": runtime_bot_version(),
                 "build_id": os.getenv("RENDER_GIT_COMMIT", "local")[:12],
                 "paper": cfg.paper,
@@ -3427,6 +3431,8 @@ def main() -> None:
                 "cycle_duration_sec": round(time.time()-loop_start, 2),
                 "entry_diagnostics": {
                     "positive_signals": positive_signal_count,
+                    "rank_audit": rank_audit,
+                    "effective_config": {"profile": activity_profile, "entry_score": intelligence_entry_score, "exit_score": intelligence_exit_score, "universe_top_n": dynamic_universe_top_n, "spread_bps": max_spread_bps, "spread_usd": max_spread_usd, "quote_age_limit": quote_stale_sec, "profit_engine": profit_engine_enabled, "intelligence": intelligence_enabled, "sector_confirmation": sector_confirmation_enabled, "paper": cfg.paper},
                     "blocker_counts": dict(blocker_top),
                     "active_universe_size": len(active_universe_set) if trade_stocks and stock_ok else 0,
                     "configured_dynamic_top_n": dynamic_universe_top_n,
@@ -3495,6 +3501,7 @@ def main() -> None:
                     f"positive_signals={positive_signal_count} qualified_stock={out['entry_diagnostics']['qualified_stock_symbols']} blockers={dict(blocker_top[:8])} "
                     f"filled_24h={trade_activity['filled_orders_24h']} cycle_sec={out['cycle_duration_sec']} "
                     f"cycle_id={cycle_id} phases={phases} research={research.summary()} "
+                    f"rank_audit={rank_audit} config={out['entry_diagnostics']['effective_config']} "
                     f"order_audit={out['order_audit']} notes={out['notes']}"
                 )
 
