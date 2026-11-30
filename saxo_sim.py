@@ -174,6 +174,7 @@ class SaxoSimEngine:
         self.instrument_cache: Dict[str, Dict[str, Any]] = {}
         self.chart_cache: Dict[str, Dict[str, Any]] = {}
         self.last_chart_refresh: Dict[str, float] = {}
+        self.chart_denied_until = 0.0
         self.positions: Dict[int, Dict[str, Any]] = {}
         self.bytes_day = 0
         self.bytes_month = 0
@@ -455,6 +456,9 @@ class SaxoSimEngine:
         return out
 
     def _chart(self, uic: int) -> List[float]:
+        # Do not reuse cached charts or repeat a denied request during backoff.
+        if time.monotonic() < self.chart_denied_until:
+            raise SaxoHttpError(403, "/chart/v3/charts")
         key = str(uic)
         now = time.time()
         cached = self.chart_cache.get(key, {})
@@ -470,7 +474,15 @@ class SaxoSimEngine:
         }
         if self.account_key:
             params["AccountKey"] = self.account_key
-        data = self._request("GET", "/chart/v3/charts", params=params)
+        try:
+            data = self._request("GET", "/chart/v3/charts", params=params)
+        except SaxoHttpError as exc:
+            if exc.status == 403:
+                self.chart_denied_until = time.monotonic() + 1800
+                self.chart_cache.clear()
+                self.last_chart_refresh.clear()
+            raise
+        self.chart_denied_until = 0.0
         rows = data.get("Data") if isinstance(data, dict) else None
         closes = []
         for row in rows or []:
@@ -575,6 +587,7 @@ class SaxoSimEngine:
             "symbols_resolved": len(self.instrument_cache),
             "poll_sec": self.poll_sec,
             "chart_refresh_sec": self.chart_refresh_sec,
+            "chart_retry_after_sec": max(0, int(self.chart_denied_until-time.monotonic())),
             "daily_budget_mb": self.daily_budget_mb,
             "monthly_budget_mb": self.monthly_budget_mb,
             "traffic_day_mb": round(self.bytes_day / (1024 * 1024), 4),
