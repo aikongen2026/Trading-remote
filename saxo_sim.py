@@ -98,6 +98,12 @@ class SaxoSimError(RuntimeError):
     pass
 
 
+class SaxoHttpError(SaxoSimError):
+    def __init__(self, status, path):
+        self.status, self.path = int(status), path
+        super().__init__(f"SAXO_SIM_HTTP_{status}: {path}")
+
+
 class SaxoSimEngine:
     def __init__(self, state_dir: str | os.PathLike[str]) -> None:
         self.state_dir = Path(state_dir)
@@ -138,6 +144,9 @@ class SaxoSimEngine:
         self.auth_error = None
         self._tokens_dirty = False
         self.account_connected = False
+        self.last_account_poll = None
+        self.poll_phase = 'STARTING'
+        self.wake_event = threading.Event()
         self.last_successful_poll = None
         self._last_log = None
         self.cooldown_until = 0.0
@@ -352,7 +361,7 @@ class SaxoSimEngine:
         r = self.session.request(method, url, params=params, json=body, headers=headers, timeout=25, allow_redirects=False)
         req_size = len(json.dumps(body, ensure_ascii=False).encode("utf-8")) if body is not None else 0
         self._record_bytes(req_size, len(r.content or b""))
-        if r.status_code == 401 and retry_auth:
+        if r.status_code == 401 and retry_auth and method.upper() == 'GET':
             if self.refresh_token and self.app_key and self.app_secret:
                 if self._refresh_access_token():
                     return self._request(method, path, params=params, body=body, retry_auth=False)
@@ -364,12 +373,9 @@ class SaxoSimEngine:
             from corporate_backoff import retry_seconds
             self.cooldown_until = time.monotonic() + max(300, retry_seconds(r.headers.get("Retry-After")))
         if r.status_code >= 300:
-            detail = ""
-            try:
-                detail = json.dumps(r.json(), ensure_ascii=False)[:500]
-            except Exception:
-                detail = (r.text or "")[:500]
-            raise SaxoSimError(f"Saxo SIM {r.status_code}: {detail}")
+            # Redact response bodies, tokens and account identifiers. A 403
+            # on a quote endpoint is not a failed OAuth exchange.
+            raise SaxoHttpError(r.status_code, path)
         return r.json() if r.content else {}
 
     def _discover_account(self) -> None:
@@ -382,6 +388,7 @@ class SaxoSimEngine:
                     continue
                 self.account_key = str(row["AccountKey"])
                 self.account_connected = True
+                self.last_account_poll = _now_iso()
                 return
         raise SaxoSimError("SAXO_SIM_ACCOUNT_NOT_FOUND: configured account missing or inactive")
 
@@ -544,11 +551,15 @@ class SaxoSimEngine:
         control = _read_json(self.control_path, {})
         if not isinstance(control, dict):
             return False
-        return bool(control.get("armed")) and not bool(control.get("paused")) and not bool(control.get("kill"))
+        return (bool(control.get("armed")) and not bool(control.get("paused"))
+                and not bool(control.get("kill")) and not bool(control.get("test_mode"))
+                and control.get("market_mode", "auto") in {"auto", "stocks"})
 
     def _status(self, **extra: Any) -> Dict[str, Any]:
         base = {
             "account_connected": self.account_connected,
+            "last_account_poll": self.last_account_poll,
+            "poll_phase": self.poll_phase,
             "positions": len(self.positions),
             "last_successful_poll": self.last_successful_poll,
             "enabled": self.enabled,
@@ -600,10 +611,14 @@ class SaxoSimEngine:
             _write_json(self.state_path, state)
             return state
 
+        self.poll_phase = "ACCOUNT"
         self._discover_account()
+        self.poll_phase = "INSTRUMENTS"
         self._discover_instruments()
-        prices = self._prices() if self._oslo_open() else {}
+        self.poll_phase = "POSITIONS"
         positions = self._load_positions()
+        self.poll_phase = "PRICES"
+        prices = self._prices() if self._oslo_open() else {}
         log.info("SAXO_SIM account_confirmed=true symbols_resolved=%s positions=%s", len(self.instrument_cache), len(positions))
         rows: Dict[str, Any] = {}
 
@@ -626,6 +641,7 @@ class SaxoSimEngine:
             signal = 0
             momentum = 0.0
             if self._oslo_open():
+                self.poll_phase = "CHART"
                 closes = self._chart(uic)
                 fast = _sma(closes, 6)
                 slow = _sma(closes, 18)
@@ -639,7 +655,7 @@ class SaxoSimEngine:
             if pos and price:
                 avg = float(pos.get("avg") or 0)
                 pnl_pct = _pct(avg, price) if avg > 0 else 0.0
-                if self._oslo_open() and self._control_allows_orders() and (
+                if self._oslo_open() and closes and delayed <= 15 and self._control_allows_orders() and (
                     pnl_pct >= self.take_profit_pct or pnl_pct <= -self.stop_loss_pct or signal <= 0
                 ):
                     try:
@@ -648,7 +664,7 @@ class SaxoSimEngine:
                     except Exception as exc:
                         action = f"EXIT_ERROR:{type(exc).__name__}"
             elif (
-                signal > 0 and self._oslo_open() and self._control_allows_orders()
+                signal > 0 and price is not None and closes and self._oslo_open() and self._control_allows_orders()
                 and len(positions) < self.max_positions and delayed <= 15
             ):
                 try:
@@ -672,6 +688,7 @@ class SaxoSimEngine:
                 "action": action,
             }
 
+        self.poll_phase = "COMPLETE"
         self.last_successful_poll = _now_iso()
         state = self._status(
             state="RUNNING_SIM" if self.instrument_cache else "NO_RESOLVED_SYMBOLS",
@@ -699,19 +716,29 @@ class SaxoSimEngine:
             try:
                 state = self.refresh_once()
             except Exception as exc:
-                self.account_connected = False
-                state = self._status(
-                    state="ERROR",
-                    error=f"{type(exc).__name__}: {str(exc)[:400]}",
-                    note="Saxo SIM side engine failed closed; Alpaca PAPER engine is unaffected.",
-                )
+                state = self.failure_status(exc)
                 _write_json(self.state_path, state)
             self._log_status(state)
-            self.stop_event.wait(self.poll_sec)
+            self.wake_event.wait(self.poll_sec)
+            self.wake_event.clear()
+
+    def failure_status(self, exc):
+        # Preserve only a freshly verified account state for downstream
+        # failures. The worker never places further orders on a failed poll.
+        if self.poll_phase == "ACCOUNT" or self.auth_error or self.token_store_error:
+            self.account_connected = False
+        status = "REAUTH_REQUIRED" if self.auth_error or self.token_store_error else (
+            "DATA_ACCESS_DENIED" if isinstance(exc, SaxoHttpError) and exc.status == 403 and self.account_connected
+            else "ACCOUNT_ACCESS_DENIED" if isinstance(exc, SaxoHttpError) and exc.status == 403 else "ERROR")
+        return self._status(state=status, error=str(exc) if isinstance(exc, SaxoHttpError) else type(exc).__name__,
+                            http_status=exc.status if isinstance(exc, SaxoHttpError) else None,
+                            failed_endpoint=exc.path if isinstance(exc, SaxoHttpError) else None,
+                            note="SIM-poll avbrutt; Alpaca PAPER er uavhengig.")
 
     def start(self) -> None:
         threading.Thread(target=self.run, name="saxo-sim-norway", daemon=True).start()
 
     def stop(self) -> None:
         self.stop_event.set()
+        self.wake_event.set()
 
