@@ -42,7 +42,7 @@ from runtime_audit import RuntimeAudit, EntryConfirmation, supervise_stocks, epo
 from broker_history import BrokerHistory
 from state_storage import resolve_state_dir, health as backup_health
 from render_usage_guard import read_usage, throttle_limits
-from trade_health import quote_health, bar_health, order_activity, stale_broker_supervision, canonical_bars
+from trade_health import quote_health, bar_health, order_activity, stale_broker_supervision, canonical_bars, order_audit, entry_control_allows
 
 try:
     import tkinter as tk
@@ -1420,31 +1420,11 @@ def intelligence_from_status(st: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def maybe_handle_test_orders(api: AlpacaRest, control: Dict[str, Any], notes: List[str]) -> None:
-    tb = control.get("test_buy") or {}
-    if isinstance(tb, dict) and tb.get("go"):
-        sym = str(tb.get("symbol", "")).strip().upper()
-        qty = float(tb.get("qty", 1) or 1)
-        try:
-            api.submit_order(sym, "buy", qty, tif="gtc" if "/" in sym else "day")
-            popup_trade(f"TEST BUY {sym} x{qty}")
-            notes.append(f"TEST BUY ok: {sym} x{qty}")
-        except Exception as e:
-            notes.append(f"TEST BUY FEIL: {sym} -> {e}")
-        tb["go"] = False
-        control["test_buy"] = tb
-
-    ts = control.get("test_sell_all") or {}
-    if isinstance(ts, dict) and ts.get("go"):
-        sym = str(ts.get("symbol", "")).strip().upper()
-        try:
-            api.close_position(sym)
-            popup_trade(f"TEST SELL ALL {sym}")
-            notes.append(f"TEST SELL ALL ok: {sym}")
-        except Exception as e:
-            notes.append(f"TEST SELL ALL FEIL: {sym} -> {e}")
-        ts["go"] = False
-        control["test_sell_all"] = ts
+def maybe_handle_test_orders(api, control, notes):
+    # Legacy requests were persistent and could be executed repeatedly.
+    # New dashboard test buttons validate only, without any broker order.
+    if any(isinstance(control.get(k), dict) and control[k].get("go") for k in ("test_buy", "test_sell_all")):
+        notes.append("Legacy test order ignored; use read-only dashboard order check.")
 
 
 def chunk(lst: List[str], n: int) -> List[List[str]]:
@@ -2762,6 +2742,14 @@ def main() -> None:
                             elif qty < 1:
                                 st["action"] = "SIZE_TOO_SMALL"
                             else:
+                                if not entry_control_allows(safe_read_json(CONTROL_PATH, {}), "STOCK", market_mode):
+                                    st["action"] = "WAIT_CONTROL_CHANGED"
+                                    symbols_state[sym] = st
+                                    continue
+                                if not quote_health(st.get("bid"), st.get("ask"), st.get("quote_time"), time.time(), quote_stale_sec)["fresh"]:
+                                    st["action"] = "QUOTE_STALE"
+                                    symbols_state[sym] = st
+                                    continue
                                 plan_to_save = profit_plan.to_dict() if profit_plan is not None else {
                                     "take_profit_pct": take_profit_pct, "stop_loss_pct": stop_loss_pct,
                                     "trailing_activate_pct": trailing_activate_pct, "trailing_stop_pct": trailing_stop_pct,
@@ -2928,7 +2916,10 @@ def main() -> None:
                                 st["pos_qty"] = float(pos.get("qty", 0) or 0)
                                 st["avg_entry"] = float(pos.get("avg_entry_price", 0) or 0)
 
-                            q = crypto_quotes.get(sym) or crypto_quotes.get(sym.upper())
+                            # Bars and previous symbols can take longer than quote TTL.
+                            # Re-read the existing streaming cache at decision time.
+                            current_quotes = merge_fresh_stream_quotes(crypto_quotes, [sym], intelligence, max(quote_stale_sec, 30))
+                            q = current_quotes.get(sym) or current_quotes.get(sym.upper())
                             quote_age_ok = True
                             if isinstance(q, dict):
                                 bp, ap = q.get("bp"), q.get("ap")
@@ -3265,6 +3256,14 @@ def main() -> None:
                                 elif crypto_position_count >= crypto_max_positions:
                                     st["action"] = "MAX_CRYPTO_POSITIONS"
                                 else:
+                                    if not entry_control_allows(safe_read_json(CONTROL_PATH, {}), "CRYPTO", market_mode):
+                                        st["action"] = "WAIT_CONTROL_CHANGED"
+                                        symbols_state[sym] = st
+                                        continue
+                                    if not quote_health(st.get("bid"), st.get("ask"), st.get("quote_time"), time.time(), max(quote_stale_sec, 30))["fresh"]:
+                                        st["action"] = "QUOTE_STALE"
+                                        symbols_state[sym] = st
+                                        continue
                                     notional = float(profit_plan.notional_usd) if profit_engine_enabled and profit_plan is not None else crypto_notional_usd
                                     if crypto_tier == 2:
                                         notional *= crypto_tier2_notional_factor
@@ -3361,6 +3360,7 @@ def main() -> None:
                 "extended_hours": extended,
                 "auto_extended": bool(extended),
                 "market_mode": market_mode,
+                "activity_profile": activity_profile,
                 "stock_session": stock_session,
                 "crypto_24_7": bool(trade_crypto),
                 "test_mode": test_mode,
@@ -3380,6 +3380,8 @@ def main() -> None:
                     "crypto_calibration": profit_engine.calibration_summary("CRYPTO"),
                 },
                 "trade_activity": trade_activity,
+                "order_audit": order_audit(flatten_orders(orders), pos_raw, time.time(), broker_fresh),
+                "cycle_duration_sec": round(time.time()-loop_start, 2),
                 "entry_diagnostics": {
                     "positive_signals": positive_signal_count,
                     "blocker_counts": dict(blocker_top),
@@ -3445,7 +3447,8 @@ def main() -> None:
                     f"poll={poll_sec}s bars_refresh={refresh_bars_every_sec}s "
                     f"disk_used_mb={state_disk['used_mb']} disk_remaining_mb={state_disk['remaining_mb']} disk_blocked={state_disk['new_entries_blocked']} "
                     f"positive_signals={positive_signal_count} blockers={dict(blocker_top[:8])} "
-                    f"filled_24h={trade_activity['filled_orders_24h']} notes={out['notes']}"
+                    f"filled_24h={trade_activity['filled_orders_24h']} cycle_sec={out['cycle_duration_sec']} "
+                    f"order_audit={out['order_audit']} notes={out['notes']}"
                 )
 
         except Exception as e:
