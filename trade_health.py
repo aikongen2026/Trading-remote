@@ -145,3 +145,31 @@ def stock_rank_tier(fresh, spread_ok, signal, intelligence_allowed, plan_allowed
     if not fresh or not spread_ok or signal <= 0:
         return 0
     return 2 if intelligence_allowed and plan_allowed else 1
+
+
+def rank_gate_summary(symbols_state):
+    """Independent diagnostics; never feeds order decisions."""
+    from collections import Counter
+    failures, first, strategies = Counter(), Counter(), {}
+    positive = 0
+    for symbol, state in symbols_state.items():
+        debug = state.get("debug") or {}
+        trace = debug.get("rank_gate_trace")
+        if not trace or not trace.get("positive") or (state.get("pos_qty") or 0) > 0:
+            continue
+        positive += 1
+        strategy = str(debug.get("effective_strategy") or "unknown")
+        group = strategies.setdefault(strategy, Counter())
+        group["positive"] += 1
+        first[str(state.get("action") or "NONE").split(":")[0]] += 1
+        for gate in ("fresh", "spread_ok", "score_ok", "intel_ok", "edge_ok"):
+            if not trace.get(gate):
+                failures[gate] += 1
+                group["fail_"+gate] += 1
+        if not debug.get("universe_active"):
+            failures["universe"] += 1
+            group["fail_universe"] += 1
+        if all(trace.get(k) for k in ("fresh", "spread_ok", "intel_ok", "edge_ok")):
+            group["rank_qualified"] += 1
+    return {"positive_flat_stocks": positive, "independent_failures": dict(failures),
+            "first_actions": dict(first), "by_strategy": {k:dict(v) for k,v in strategies.items()}}
