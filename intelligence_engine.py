@@ -309,6 +309,9 @@ class SignalJournal:
                 for col in text_cols:
                     if col not in cols:
                         db.execute(f"ALTER TABLE decisions ADD COLUMN {col} TEXT")
+                # The calibration queries select a tiny subset of real entry
+                # events from a much larger decision journal. Avoid full scans.
+                db.execute("CREATE INDEX IF NOT EXISTS idx_entry_calibration ON decisions(market,id DESC) WHERE signal>0 AND event_type='ENTRY'")
                 db.commit()
         except Exception as exc:
             self._enabled = False
@@ -1677,13 +1680,13 @@ class IntelligenceEngine:
     def update_learning_outcomes(self, symbol: str, price: Any, bars=None) -> None:
         self.journal.update_outcomes(symbol, safe_float(price, 0.0), bars=bars)
 
-    def record_decision(self, symbol: str, market: str, price: Any, signal: int, action: str, intelligence: Dict[str, Any], force: bool = False) -> None:
+    def record_decision(self, symbol: str, market: str, price: Any, signal: int, action: str, intelligence: Dict[str, Any], force: bool = False, observed_at: Optional[str] = None) -> None:
         # Normal trade-event calls remain sparse. V4.4 can force periodic candidate
         # snapshots so WAIT/blocked states become trainable data too.
         if not force and (not action or action in {"NONE", "HOLD"} and signal == 0):
             return
         self.journal.log({
-            "ts": utc_now().isoformat(), "symbol": symbol, "market": market,
+            "ts": observed_at or utc_now().isoformat(), "symbol": symbol, "market": market,
             "price": safe_float(price, 0.0), "technical": intelligence.get("technical"),
             "mtf": intelligence.get("mtf"), "relative": intelligence.get("relative"),
             "news": intelligence.get("news"), "regime": intelligence.get("regime"),
