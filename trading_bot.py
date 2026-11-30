@@ -3361,6 +3361,7 @@ def main() -> None:
                 "auto_extended": bool(extended),
                 "market_mode": market_mode,
                 "activity_profile": activity_profile,
+                "control_revision": control.get("control_revision"),
                 "stock_session": stock_session,
                 "crypto_24_7": bool(trade_crypto),
                 "test_mode": test_mode,
