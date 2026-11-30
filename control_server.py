@@ -12,6 +12,8 @@ DASHBOARD_PASSWORD and DASHBOARD_SECRET_KEY as environment secrets.
 from __future__ import annotations
 
 import hmac
+import math
+import re
 import json
 import os
 import secrets
@@ -48,7 +50,6 @@ if AUTH_REQUIRED and not DASHBOARD_PASSWORD:
     # Fail closed. A public dashboard without a password is not allowed.
     DASHBOARD_PASSWORD = secrets.token_urlsafe(32)
     print("WARNING: DASHBOARD_PASSWORD missing in public mode; generated temporary password for this boot:")
-    print(DASHBOARD_PASSWORD)
 
 app.secret_key = os.getenv("DASHBOARD_SECRET_KEY") or secrets.token_urlsafe(48)
 app.config.update(
@@ -92,6 +93,7 @@ def patch_control(patch: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(control, dict):
             control = {}
         control.update(patch)
+        control['control_revision'] = secrets.token_hex(12)
         safe_write_json(CONTROL_PATH, control)
         return control
 
@@ -2421,8 +2423,8 @@ HTML = r"""\n<!doctype html>
 
   <main class="mainGrid">
     <section class="card controlCard">
-      <div class="cardHead"><div class="cardTitle"><span class="titleIcon">▶</span><h2>Kontroll</h2></div><span class="revBadge">⚡ AUTO</span></div>
-      <div class="cardHint">Start, stopp og konfigurer tradingmotoren</div>
+      <div class="cardHead"><div class="cardTitle"><button type="button" class="titleIcon" aria-label="Avanserte kontroller" aria-expanded="false" id="controlToggle" onclick="toggleControlDetails()">▶</button><h2>Kontroll</h2></div><span class="revBadge">⚡ AUTO</span></div>
+      <div class="cardHint">Start, stopp og konfigurer tradingmotoren</div><p id="controlFeedback" role="status" aria-live="polite"></p>
       <div class="heroControls">
         <button class="btn start" onclick="startTrading()">▶ START TRADING<span class="heroSub">Armed + resume</span></button>
         <button class="btn stop" onclick="stopTrading()">■ STOPP TRADING<span class="heroSub">Disarm + pause</span></button>
@@ -2438,11 +2440,11 @@ HTML = r"""\n<!doctype html>
         <div class="strategyRow"><select id="strategySel" onchange="strategyChoiceDirty=true"><option value="scalp">scalp</option><option value="hype">hype</option><option value="trend">trend</option><option value="cross">cross</option></select><button class="btn" onclick="setStrategy()">◎ Bruk strategi</button></div>
       </div>
 
-      <details class="utility">
-        <summary>Avansert og testordre</summary>
+      <details class="utility" id="controlDetails" ontoggle="document.getElementById('controlToggle').setAttribute('aria-expanded',String(this.open))">
+        <summary>Avansert og ordrekontroll</summary>
         <div class="utilityBody">
           <div class="row"><button class="btn ghost" onclick="toggleBool('extended_hours')">Extended av/på</button><button class="btn ghost" onclick="toggleBool('test_mode')">TestMode av/på</button><button class="btn ghost" onclick="postControl('/api/control',{kill:false})">Nullstill nødstop</button></div>
-          <div id="paperTests"><h3>Testordre – kun paper</h3><div class="row"><input id="buySym" value="AAPL" style="width:110px"><input id="buyQty" type="number" value="1" step="0.001" style="width:90px"><button class="btn good" onclick="testBuy()">↑ TEST BUY</button><input id="sellSym" value="AAPL" style="width:110px"><button class="btn danger" onclick="testSellAll()">↓ TEST SELL ALL</button></div></div>
+          <div id="paperTests"><h3>Ordrekontroll – PAPER, ingen ordre sendes</h3><div class="row"><input id="buySym" value="AAPL" style="width:110px"><input id="buyQty" type="number" value="1" step="0.001" style="width:90px"><button class="btn good" onclick="testBuy()">KONTROLLER KJØP</button><input id="sellSym" value="AAPL" style="width:110px"><button class="btn danger" onclick="testSellAll()">KONTROLLER POSISJON</button></div></div>
         </div>
       </details>
     </section>
@@ -2558,7 +2560,11 @@ function holdText(sec){const n=Math.max(0,Number(sec||0));if(n<60)return Math.ro
 function safeHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function toggleProfitTrades(days){const row=document.getElementById('profit_row_'+days),box=document.getElementById('profit_details_'+days);const opening=!box.classList.contains('open');box.classList.toggle('open',opening);row.classList.toggle('open',opening);if(!opening||profitTradeLoaded[days])return;box.innerHTML='<div class="profitLoading">Henter faktiske vinnende trades…</div>';try{const r=await apiFetch('/api/profit_trades?days='+days+'&ts='+Date.now());const d=await r.json();if(!r.ok||d.ok===false)throw new Error(d.detail||d.error||'ukjent feil');const trades=d.trades||[];profitTradeLoaded[days]=true;let h=`<div class="profitTradeSummary">${Number(d.winner_count||0)} vinnende trade${Number(d.winner_count||0)===1?'':'s'} • realisert brutto ${money(d.gross_profit_usd||0)}${Number(d.shown||0)<Number(d.winner_count||0)?' • viser '+Number(d.shown||0):''}</div>`;if(!trades.length){h+='<div class="profitEmpty">Ingen avsluttede vinnende trades funnet i perioden.</div>'}else{h+=trades.map(t=>`<div class="profitTrade"><div class="profitTradeTop"><span class="profitTradeSym">${safeHtml(t.symbol)}</span><span class="profitTradePnl">${money(t.gross_pnl_usd)} (${Number(t.gross_return_pct||0)>=0?'+':''}${Number(t.gross_return_pct||0).toFixed(2)}%)</span></div><div class="profitTradeMeta">${fmt(t.entry_price)} → ${fmt(t.exit_price)} • ${safeHtml(t.qty)} stk • holdt ${holdText(t.hold_sec)}<br>${safeHtml(String(t.exit_time||'').replace('T',' ').replace('Z',' UTC'))}</div></div>`).join('')}h+='<div class="profitTradeMeta" style="padding:6px 3px 0">Brutto P/L fra faktiske Alpaca fills. Gebyrer er ikke fordelt på enkelt-trades.</div>';box.innerHTML=h}catch(e){box.innerHTML='<div class="profitEmpty neg">Kunne ikke hente trade-detaljer: '+safeHtml(e.message||e)+'</div>'}}
 async function apiFetch(url,opt={}){const r=await fetch(url,{cache:'no-store',...opt});if(r.status===401){location.href='/login';throw new Error('login_required')}return r}
-async function postControl(url,payload){await apiFetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});await refresh(true)}
+let pendingControl=null, controlSeq=0;
+function controlMessage(s){document.getElementById('controlFeedback').textContent=s}
+function toggleControlDetails(){const d=document.getElementById('controlDetails');d.open=!d.open}
+function selectedControl(s){const saved=s.selected_control||{};const m=saved.market_mode||s.market_mode||'auto';for(const x of ['auto','stocks','crypto']){const el=document.getElementById('m_'+x);el.classList.toggle('active',x===m);el.setAttribute('aria-pressed',String(x===m))}document.getElementById('st_market').textContent=m===s.market_mode?m.toUpperCase():String(s.market_mode||'-').toUpperCase()+' → '+m.toUpperCase()+' (venter motor)';if(pendingControl&&s.control_revision===pendingControl){pendingControl=null;controlMessage('Lagret og bekreftet av motoren.')}}
+async function postControl(url,payload){const seq=++controlSeq;try{const r=await apiFetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok||d.ok===false)throw Error(d.error||'HTTP '+r.status);if(seq!==controlSeq)return false;if(url==='/api/control'){pendingControl=d.control_revision;selectedControl({...hudLatestStatus,selected_control:d});controlMessage('Lagret – venter motorbekreftelse.')}else{controlMessage(d.message||'Kontroll utført.')}await refresh(true);return true}catch(e){controlMessage('Feil: '+e.message);return false}}
 let aepData=null,aepBusy=false;
 async function previewAepStop(){
  const out=document.getElementById("aepFeedback");
@@ -2589,7 +2595,7 @@ async function confirmAepStop(){
  }catch(e){out.textContent=String(e.message||e)+" Sjekk PAPER-kontoen før nytt forsøk."}
  finally{aepData=null;aepBusy=false;document.getElementById("aepConfirm").disabled=false;document.getElementById("aepReview").style.display="none"}
 }
-async function startTrading(){await postControl('/api/control',{armed:true,paused:false,kill:false})}
+async function startTrading(){await postControl('/api/control',{armed:true,paused:false})}
 async function stopTrading(){await postControl('/api/control',{armed:false,paused:true})}
 async function emergencyStop(){if(confirm('Aktivere NØDSTOPP? Nye handler blokkeres umiddelbart.'))await postControl('/api/control',{armed:false,paused:true,kill:true})}
 async function toggleBool(k){const r=await apiFetch('/api/control?ts='+Date.now());const c=await r.json();await postControl('/api/control',{[k]:!Boolean(c[k])})}
@@ -2617,8 +2623,8 @@ async function setStrategy(){
   }finally{strategySaving=false}
 }
 async function setProfile(n){const p=n==='balanced'?{activity_profile:'balanced',intelligence_entry_score:67,intelligence_exit_score:42,fast_sma:8,slow_sma:24,hype_mom_n:5,min_mom_pct:.001,min_move_pct:.0003,min_slope_pct:.00025,cooldown_sec:90,take_profit_pct:.006,stop_loss_pct:.004,trailing_activate_pct:.003,trailing_stop_pct:.003,max_hold_sec:2700,refresh_bars_every_sec:15,crypto_cooldown_sec:60,crypto_take_profit_pct:.012,crypto_stop_loss_pct:.007,crypto_trailing_activate_pct:.007,crypto_trailing_stop_pct:.0045,crypto_max_hold_sec:3600,crypto_max_spread_bps:15,crypto_taker_fee_bps:25,crypto_min_net_edge_bps:30,crypto_entry_confirm_bars:2}:{activity_profile:'active',intelligence_entry_score:60,intelligence_exit_score:38,fast_sma:6,slow_sma:18,hype_mom_n:4,min_mom_pct:.0006,min_move_pct:.00015,min_slope_pct:.00015,cooldown_sec:45,take_profit_pct:.004,stop_loss_pct:.003,trailing_activate_pct:.002,trailing_stop_pct:.0025,max_hold_sec:1800,refresh_bars_every_sec:10,crypto_cooldown_sec:30,crypto_take_profit_pct:.01,crypto_stop_loss_pct:.006,crypto_trailing_activate_pct:.006,crypto_trailing_stop_pct:.004,crypto_max_hold_sec:2700,crypto_max_spread_bps:25,crypto_taker_fee_bps:25,crypto_min_net_edge_bps:20,crypto_entry_confirm_bars:2};await postControl('/api/control',p)}
-async function testBuy(){await postControl('/api/test_buy',{symbol:document.getElementById('buySym').value.trim().toUpperCase(),qty:Number(document.getElementById('buyQty').value||1)})}
-async function testSellAll(){await postControl('/api/test_sell_all',{symbol:document.getElementById('sellSym').value.trim().toUpperCase()})}
+async function testBuy(){await postControl('/api/test_buy',{dry_run:true,symbol:document.getElementById('buySym').value.trim().toUpperCase(),qty:Number(document.getElementById('buyQty').value||1)})}
+async function testSellAll(){await postControl('/api/test_sell_all',{dry_run:true,symbol:document.getElementById('sellSym').value.trim().toUpperCase()})}
 let hudLatestStatus=null;
 function hudKey(event,target){if(event.key==='Enter'||event.key===' '){event.preventDefault();hudNavigate(target)}}
 function hudClose(){document.getElementById('hudQuickPanel').hidden=true}
@@ -2644,13 +2650,15 @@ function hudNavigate(target){
       add('Nyheter',health.alpaca_news);
       add('GDELT',health.gdelt);
       add('SEC',health.sec);
+      add('Saxo SIM',st.saxo_sim?.state);
+      add('Saxo API-feil',st.saxo_sim?.failed_endpoint||'-');
       const symbols=Object.entries(st.symbols||{}).filter(([sym,x])=>x?.market==='CRYPTO');
       const stale=symbols.filter(([sym,x])=>x.debug?.quote_fresh===false||String(x.action||'').startsWith('QUOTE_STALE'));
       const unknown=symbols.filter(([sym,x])=>x.debug?.quote_fresh==null&&!String(x.action||'').startsWith('QUOTE_STALE'));
       const oldBars=symbols.filter(([sym,x])=>x.debug?.bar_fresh===false);
       add('Krypto: gamle kurser',stale.length+' av '+symbols.length+(unknown.length?' • ukjent '+unknown.length:''),stale.length||unknown.length?'warn':'ok');
       if(stale.length)add('Utdaterte symboler',stale.map(([sym,x])=>sym+' ('+(x.debug?.quote_age_sec??'?')+' s)').join(', '),'warn');
-      add('Krypto: gamle kursbarer',oldBars.length+' av '+symbols.length,oldBars.length?'warn':'ok');
+      add('Krypto: gamle kursbarer',symbols.length?oldBars.length+' av '+symbols.length:'Ikke målt',!symbols.length||oldBars.length?'warn':'ok');
       add('Status',st.engine_state,st.engine_state==='RUNNING'?'ok':'warn');
       const degraded=Object.entries({GDELT:health.gdelt,SEC:health.sec}).filter(([key,value])=>String(value||'').startsWith('DEGRADED'));
       const notes=[];
@@ -2666,6 +2674,7 @@ function hudNavigate(target){
       add('Siste utførte ordre (UTC)',activity.last_fill_utc||'Ukjent');
       const shadow=st.adaptive_edge?.shadow?.models||{};
       add('Positive signaler',diag.positive_signals??0);
+      const audit=st.order_audit||{};for(const [label,key] of [['Avviste ordre 24t','rejected_24h'],['Delvis fylte','partially_filled_open'],['Dupliserte klient-ID','duplicate_client_ids'],['Meglerposisjoner','broker_positions']])add(label,audit.verified?audit[key]:'Ukjent');add('Motorsyklus',st.cycle_duration_sec??'Ukjent');
       for(const [reason,n] of Object.entries(diag.blocker_counts||{}))add('Blokkert: '+reason,n);
       for(const [model,stats] of Object.entries(shadow)){
         const label=model.replaceAll('_',' ');
@@ -2687,14 +2696,14 @@ function setKpi(id,value,kind=''){const el=document.getElementById(id);if(!el)re
 let dashboardRefreshMs=10000;
 let statusEtag=null,previousStatus=null;
 async function fetchDashboardStatus(){const r=await apiFetch('/api/status?compact=1',{headers:statusEtag?{'If-None-Match':statusEtag}:{}});if(r.status===304&&previousStatus)return previousStatus;if(!r.ok)throw new Error('status_failed');statusEtag=r.headers.get('ETag');previousStatus=await r.json();return previousStatus;}
-function updateKpis(s,running,cr,guardBad,guardPending){const p=s.profit_summary||{};const cls=v=>Number(v)>0?'pos':Number(v)<0?'neg':'';setKpi('kpi_today',money(p.today_usd??s.day_pnl_usd),cls(p.today_usd??s.day_pnl_usd));setKpi('kpi_3d',p.days3_usd==null?'-':money(p.days3_usd),cls(p.days3_usd));setKpi('kpi_7d',p.days7_usd==null?'-':money(p.days7_usd),cls(p.days7_usd));const _unmanaged=Object.values((s.risk_supervision||{}).unmanaged_positions||{});const _risky=_unmanaged.some(x=>x?.protection_status!=='STOP_ORDER_PRESENT')||(s.risk_supervision||{}).broker_data_fresh===false;setKpi('kpi_guard',_risky?'UKJENT':guardBad?'AVSTEM':_unmanaged.length?'MANUELL':guardPending?'EXIT':'OK',_risky||guardBad?'neg':_unmanaged.length?'warn':'pos');setKpi('kpi_cloud',cr.render?(cr.always_on_expected?'24/7 OK':'FREE'):'LOKAL',cr.always_on_expected?'pos':cr.render?'warn':'');const ru=s.render_usage||{};const rup=String(ru.policy||'UNMETERED').toUpperCase();const usage=ru.percent==null?'IKKE KOBLET':Number(ru.used_gb||0).toFixed(2)+'/'+Number(ru.cap_gb||5).toFixed(0)+' GB';setKpi('kpi_usage',usage,(rup==='HARD'||rup==='OVER')?'neg':rup==='NORMAL'?'pos':'');dashboardRefreshMs=(rup==='HARD'||rup==='OVER')?120000:rup==='STRONG'?90000:rup==='SAVE'?75000:rup==='WARN'?60000:10000;setKpi('kpi_alpaca',s.auth_ok===true?'Tilkoblet':s.auth_ok===false?'Feil':'Venter',s.auth_ok===true?'pos':s.auth_ok===false?'neg':'');const sx=s.saxo_sim||{};const sxState=String(sx.state||'DISABLED');const saxoButton=document.getElementById('saxoConnectLink');if(saxoButton){const connected=sx.account_connected===true&&sx.oauth_refresh_ready===true&&sx.token_persisted===true;saxoButton.style.display=connected?'none':'inline-block';saxoButton.textContent=sx.account_connected===true?'Saxo SIM er tilkoblet':'Koble til Saxo SIM';}setKpi('kpi_saxo',sxState==='RUNNING_SIM'?'SIM AKTIV':sxState==='DISABLED'?'AV':sxState==='WAITING_FOR_SIM_TOKEN'?'VENTER TOKEN':sxState,sxState==='RUNNING_SIM'?'pos':sxState==='ERROR'?'neg':'');document.getElementById('saxoDetails').textContent='State: '+sxState+' • konto: '+(sx.account_connected===true?'tilkoblet':'ikke bekreftet')+'\nSymboler: '+Number(sx.symbols_resolved||0)+'/'+Number(sx.symbols_requested||0)+' • posisjoner: '+Number(sx.positions||0)+'\nTrafikk: '+Number(sx.traffic_day_mb||0).toFixed(2)+' MB i dag / '+Number(sx.traffic_month_mb||0).toFixed(2)+' MB måned\nSiste poll: '+(sx.last_successful_poll||'ingen')+'\n'+(sx.error||sx.note||'');const raw=String(s.last_update||'');let t='-';try{const d=new Date(raw);if(!Number.isNaN(d.getTime()))t=d.toLocaleTimeString('no-NO',{hour:'2-digit',minute:'2-digit',second:'2-digit'})}catch(e){}setKpi('kpi_updated',t);const chip=document.getElementById('headerRunChip');if(chip){chip.textContent=!running?'TRADING PAUSET':s.render_usage?.new_entries_blocked?'KJØP SPERRET – TRAFIKK':s.storage_budget?.new_entries_blocked?'KJØP SPERRET – DISK':'PAPER AKTIV';chip.className='runChip '+(running&&!s.render_usage?.new_entries_blocked&&!s.storage_budget?.new_entries_blocked?'on':'off')}}
-async function refresh(force=false){try{const s=await fetchDashboardStatus();hudLatestStatus=s;const live=Boolean(s.auth_ok)&&String(s.engine_state||'').toUpperCase()==='RUNNING';document.getElementById('liveDot').className='dot '+(live?'ok':'bad');document.getElementById('liveText').textContent=live?'ONLINE':'IKKE KLAR';const running=Boolean(s.armed)&&!Boolean(s.paused)&&!Boolean(s.kill);document.getElementById('st_engine').textContent=s.engine_state||'-';document.getElementById('st_version').textContent=s.version||'-';document.getElementById('st_auth').innerHTML=pill(s.auth_ok);document.getElementById('st_running').innerHTML=pill(running);const cr=s.cloud_runtime||{};const cloudEl=document.getElementById('st_cloud');if(cr.render){cloudEl.innerHTML=cr.always_on_expected?'<span class="pill good">24/7 OK</span>':'<span class="pill bad">RENDER FREE</span>'}else{cloudEl.innerHTML='<span class="pill neutral">LOKAL</span>'}const eg=s.execution_guard||{};const riskSupervision=s.risk_supervision||{};const unmanaged=riskSupervision.unmanaged_positions||{};const unmanagedSymbols=Object.keys(unmanaged);const unverified=unmanagedSymbols.filter(x=>unmanaged[x]?.protection_status!=='STOP_ORDER_PRESENT');const guardBad=Number(eg.reconcile_required||0)>0||unverified.length>0||riskSupervision.broker_data_fresh===false;const guardPending=Number(eg.active_exits||0)>0;document.getElementById('st_guard').innerHTML=guardBad?'<span class="pill bad">'+(unverified.length?'UBESKYTTET/UKJENT '+unverified.length:riskSupervision.broker_data_fresh===false?'MEGLERDATA UKJENT':'AVSTEM '+Number(eg.reconcile_required||0))+'</span>':unmanagedSymbols.length?'<span class="pill neutral">UKJENT POSISJON '+unmanagedSymbols.length+'</span>':guardPending?'<span class="pill neutral">EXIT '+Number(eg.active_exits||0)+'</span>':'<span class="pill good">OK</span>';updateKpis(s,running,cr,guardBad,guardPending);document.getElementById('st_market').textContent=(s.market_mode||'auto').toUpperCase();document.getElementById('st_session').textContent=s.stock_session||'-';document.getElementById('st_crypto').innerHTML=pill(s.crypto_24_7);document.getElementById('st_paper').innerHTML=pill(s.paper);const currentStrategy=(s.market_mode==='crypto'?(s.crypto_strategy_mode||s.strategy_mode):s.strategy_mode)||'-';
+function updateKpis(s,running,cr,guardBad,guardPending){const p=s.profit_summary||{};const cls=v=>Number(v)>0?'pos':Number(v)<0?'neg':'';setKpi('kpi_today',money(p.today_usd??s.day_pnl_usd),cls(p.today_usd??s.day_pnl_usd));setKpi('kpi_3d',p.days3_usd==null?'-':money(p.days3_usd),cls(p.days3_usd));setKpi('kpi_7d',p.days7_usd==null?'-':money(p.days7_usd),cls(p.days7_usd));const _unmanaged=Object.values((s.risk_supervision||{}).unmanaged_positions||{});const _risky=_unmanaged.some(x=>x?.protection_status!=='STOP_ORDER_PRESENT')||(s.risk_supervision||{}).broker_data_fresh===false;setKpi('kpi_guard',_risky?'UKJENT':guardBad?'AVSTEM':_unmanaged.length?'MANUELL':guardPending?'EXIT':'OK',_risky||guardBad?'neg':_unmanaged.length?'warn':'pos');setKpi('kpi_cloud',cr.render?(cr.always_on_expected?'24/7 OK':'FREE'):'LOKAL',cr.always_on_expected?'pos':cr.render?'warn':'');const ru=s.render_usage||{};const rup=String(ru.policy||'UNMETERED').toUpperCase();const usage=ru.percent==null?'IKKE KOBLET':Number(ru.used_gb||0).toFixed(2)+'/'+Number(ru.cap_gb||5).toFixed(0)+' GB';setKpi('kpi_usage',usage,(rup==='HARD'||rup==='OVER')?'neg':rup==='NORMAL'?'pos':'');dashboardRefreshMs=(rup==='HARD'||rup==='OVER')?120000:rup==='STRONG'?90000:rup==='SAVE'?75000:rup==='WARN'?60000:10000;setKpi('kpi_alpaca',s.auth_ok===true?'Tilkoblet':s.auth_ok===false?'Feil':'Venter',s.auth_ok===true?'pos':s.auth_ok===false?'neg':'');const sx=s.saxo_sim||{};const sxState=String(sx.state||'DISABLED');const saxoButton=document.getElementById('saxoConnectLink');if(saxoButton){const connected=sx.account_connected===true&&sx.oauth_refresh_ready===true&&sx.token_persisted===true;saxoButton.style.display=connected?'none':'inline-block';saxoButton.textContent=sx.account_connected===true?'Saxo SIM er tilkoblet':'Koble til Saxo SIM';}setKpi('kpi_saxo',sxState==='DATA_ACCESS_DENIED'?'KONTO OK – DATA NEKTET':sxState==='ACCOUNT_ACCESS_DENIED'?'KONTO NEKTET':sxState==='RUNNING_SIM'?'SIM AKTIV':sxState==='DISABLED'?'AV':sxState==='WAITING_FOR_SIM_TOKEN'?'VENTER TOKEN':sxState,sxState==='RUNNING_SIM'?'pos':sxState==='ERROR'?'neg':'');document.getElementById('saxoDetails').textContent='State: '+sxState+' • konto: '+(sx.account_connected===true?'tilkoblet':'ikke bekreftet')+'\nSymboler: '+Number(sx.symbols_resolved||0)+'/'+Number(sx.symbols_requested||0)+' • posisjoner: '+Number(sx.positions||0)+'\nTrafikk: '+Number(sx.traffic_day_mb||0).toFixed(2)+' MB i dag / '+Number(sx.traffic_month_mb||0).toFixed(2)+' MB måned\nSiste poll: '+(sx.last_successful_poll||'ingen')+'\n'+(sx.error||sx.note||'');const raw=String(s.last_update||'');let t='-';try{const d=new Date(raw);if(!Number.isNaN(d.getTime()))t=d.toLocaleTimeString('no-NO',{hour:'2-digit',minute:'2-digit',second:'2-digit'})}catch(e){}setKpi('kpi_updated',t);const chip=document.getElementById('headerRunChip');if(chip){chip.textContent=!running?'TRADING PAUSET':s.render_usage?.new_entries_blocked?'KJØP SPERRET – TRAFIKK':s.storage_budget?.new_entries_blocked?'KJØP SPERRET – DISK':'PAPER AKTIV';chip.className='runChip '+(running&&!s.render_usage?.new_entries_blocked&&!s.storage_budget?.new_entries_blocked?'on':'off')}}
+async function refresh(force=false){try{const s=await fetchDashboardStatus();hudLatestStatus=s;const live=Boolean(s.auth_ok)&&String(s.engine_state||'').toUpperCase()==='RUNNING';document.getElementById('liveDot').className='dot '+(live?'ok':'bad');document.getElementById('liveText').textContent=live?'ONLINE':'IKKE KLAR';const running=Boolean(s.armed)&&!Boolean(s.paused)&&!Boolean(s.kill);document.getElementById('st_engine').textContent=s.engine_state||'-';document.getElementById('st_version').textContent=s.version||'-';document.getElementById('st_auth').innerHTML=pill(s.auth_ok);document.getElementById('st_running').innerHTML=pill(running);const cr=s.cloud_runtime||{};const cloudEl=document.getElementById('st_cloud');if(cr.render){cloudEl.innerHTML=cr.always_on_expected?'<span class="pill good">24/7 OK</span>':'<span class="pill bad">RENDER FREE</span>'}else{cloudEl.innerHTML='<span class="pill neutral">LOKAL</span>'}const eg=s.execution_guard||{};const riskSupervision=s.risk_supervision||{};const unmanaged=riskSupervision.unmanaged_positions||{};const unmanagedSymbols=Object.keys(unmanaged);const unverified=unmanagedSymbols.filter(x=>unmanaged[x]?.protection_status!=='STOP_ORDER_PRESENT');const guardBad=Number(eg.reconcile_required||0)>0||unverified.length>0||riskSupervision.broker_data_fresh===false;const guardPending=Number(eg.active_exits||0)>0;document.getElementById('st_guard').innerHTML=guardBad?'<span class="pill bad">'+(unverified.length?'UBESKYTTET/UKJENT '+unverified.length:riskSupervision.broker_data_fresh===false?'MEGLERDATA UKJENT':'AVSTEM '+Number(eg.reconcile_required||0))+'</span>':unmanagedSymbols.length?'<span class="pill neutral">MANUELL STOPP '+unmanagedSymbols.length+'</span>':guardPending?'<span class="pill neutral">EXIT '+Number(eg.active_exits||0)+'</span>':'<span class="pill good">OK</span>';updateKpis(s,running,cr,guardBad,guardPending);document.getElementById('st_market').textContent=(s.market_mode||'auto').toUpperCase();document.getElementById('st_session').textContent=s.stock_session||'-';document.getElementById('st_crypto').innerHTML=pill(s.crypto_24_7);document.getElementById('st_paper').innerHTML=pill(s.paper);const currentStrategy=(s.market_mode==='crypto'?(s.crypto_strategy_mode||s.strategy_mode):s.strategy_mode)||'-';
 const selectedStrategy=(s.market_mode==='crypto'?(s.selected_crypto_strategy_mode||s.selected_strategy_mode):(s.selected_strategy_mode||s.strategy_mode))||'-';
 document.getElementById('st_strategy').textContent=(currentStrategy===selectedStrategy?currentStrategy:currentStrategy+' (bytter til '+selectedStrategy+')')+(s.market_mode==='auto'?' / krypto '+(s.crypto_strategy_mode||'-'):'');const ii=s.intelligence||{};document.getElementById('st_intel').innerHTML=pill(ii.enabled!==false);const pe=s.profit_engine||{};document.getElementById('st_edge').innerHTML=pill(pe.enabled!==false);const ah=s.audit_health||{},lh=s.learning_health||{},bh=s.broker_history||{},sb=s.storage_backup||{};const storageLabel=sb.configured?(sb.last_error?'backupfeil':sb.last_success_utc?'databasebackup hver 5. min':'backup venter'):ah.persistent===false?'midlertidig lagring':'lokal lagring';document.getElementById('auditSummary').textContent='Historikk: '+((ah.last_error||lh.last_error)?'lagringsfeil':storageLabel)+' • Alpaca '+(bh.stream||'starter')+' • '+(bh.sync_complete?'historikk hentet':'historikk venter');const ae=s.adaptive_edge||{},md=s.market_data||{};const sh=ae.shadow?.models||{};const shN=Object.values(sh).reduce((a,x)=>a+Number(x?.samples||0),0);document.getElementById('st_adaptive').textContent=`${String(md.stock_feed||'iex').toUpperCase()} • router ${ae.router?'ON':'OFF'} • univers ${s.stock_session==='CLOSED'?'stengt':s.market_mode==='crypto'?'av':`${Number(ae.active_symbols||0)}/${Number(ae.total_symbols||0)}`} • shadow ${shN}`;document.getElementById('st_regime').textContent=(ii.regime_label||'-')+' '+(ii.regime_score??'');document.getElementById('st_risk').textContent=(ii.global_risk??'-')+'/100';document.getElementById('st_news').textContent=ii.last_headline||'-';document.getElementById('st_pnl').textContent=fmt(s.day_pnl_usd);renderProfit(s.profit_summary||{today_usd:s.day_pnl_usd});document.getElementById('st_last').textContent=s.last_update||'';document.getElementById('st_notes').textContent=s.notes||'';const act=s.trade_activity||{};document.getElementById('st_filled_24h').textContent=act.filled_orders_24h==null?'Ukjent':(act.history_may_be_capped?'Minst ':'')+act.filled_orders_24h;document.getElementById('st_last_fill').textContent=act.last_fill_utc||'Ukjent';if(!strategySaving&&!strategyChoiceDirty){
   const select=document.getElementById('strategySel');
   const saved=s.selected_strategy_mode||s.strategy_mode||'scalp';
   if(['scalp','hype','trend','cross'].includes(saved))select.value=saved;
-}document.getElementById('paperTests').style.display=s.paper===false?'none':'block';['auto','stocks','crypto'].forEach(m=>document.getElementById('m_'+m).classList.toggle('active',(s.market_mode||'auto')===m));const aepPanel=document.getElementById('aepProtection');if(aepPanel)aepPanel.style.display=unmanaged.AEP?.protection_status==='NO_STOP_ORDER'?'block':'none';const ab=document.getElementById('authBanner');if(unverified.length){ab.className='banner bad';ab.textContent='ADVARSEL: '+unverified.map(sym=>sym+' ('+String(unmanaged[sym]?.protection_status||'ukjent')+')').join(', ')+'. Posisjonen styres ikke automatisk av boten. Sjekk Alpaca PAPER; ingen ordre er lagt inn.';}else if(unmanagedSymbols.length){ab.className='banner warn';ab.textContent='Ukjent aksjeposisjon: '+unmanagedSymbols.join(', ')+'. Synlig stopordre er registrert, men boten forvalter den ikke.';}else if(s.auth_ok===false){ab.className='banner bad';ab.textContent='Alpaca avviser API-nøklene.'}else if(live&&cr.render&&cr.always_on_expected===false){ab.className='banner warn';ab.textContent='Trading kjører, men Render FREE kan sovne når dashboardet lukkes. Oppgrader Compute til 0.5c-512mb for ekte 24/7.'}else if(live){ab.className='banner good';ab.textContent=running?'Motor ONLINE – trading er STARTET.':'Motor ONLINE – trading er STOPPET/PAUSET.'}else{ab.className='banner warn';ab.textContent='Motoren starter eller restarter…'}renderSymbols(s.symbols||{});renderOrders(s.orders||[]);const lo=(s.orders||[])[0]?.id||'-';document.getElementById('lastOrderId').textContent=lo}catch(e){document.getElementById('liveDot').className='dot bad';document.getElementById('liveText').textContent='OFFLINE'}}
+}document.getElementById('paperTests').style.display=s.paper===false?'none':'block';selectedControl(s);const aepPanel=document.getElementById('aepProtection');if(aepPanel)aepPanel.style.display=unmanaged.AEP?.protection_status==='NO_STOP_ORDER'?'block':'none';const ab=document.getElementById('authBanner');if(unverified.length){ab.className='banner bad';ab.textContent='ADVARSEL: '+unverified.map(sym=>sym+' ('+String(unmanaged[sym]?.protection_status||'ukjent')+')').join(', ')+'. Posisjonen styres ikke automatisk av boten. Sjekk Alpaca PAPER; ingen ordre er lagt inn.';}else if(unmanagedSymbols.length){ab.className='banner warn';ab.textContent='Manuell PAPER-posisjon (ikke automatisk forvaltet): '+unmanagedSymbols.join(', ')+'. Synlig stopordre er registrert, men boten forvalter den ikke.';}else if(s.auth_ok===false){ab.className='banner bad';ab.textContent='Alpaca avviser API-nøklene.'}else if(live&&cr.render&&cr.always_on_expected===false){ab.className='banner warn';ab.textContent='Trading kjører, men Render FREE kan sovne når dashboardet lukkes. Oppgrader Compute til 0.5c-512mb for ekte 24/7.'}else if(live){ab.className='banner good';ab.textContent=running?'Motor ONLINE – trading er STARTET.':'Motor ONLINE – trading er STOPPET/PAUSET.'}else{ab.className='banner warn';ab.textContent='Motoren starter eller restarter…'}renderSymbols(s.symbols||{});renderOrders(s.orders||[]);const lo=(s.orders||[])[0]?.id||'-';document.getElementById('lastOrderId').textContent=lo}catch(e){document.getElementById('liveDot').className='dot bad';document.getElementById('liveText').textContent='OFFLINE'}}
 async function refreshLoop(){await refresh(false);setTimeout(refreshLoop,dashboardRefreshMs)}refreshLoop();
 </script><script src="/static/paper-research.js"></script></body></html>\n"""
 
@@ -2814,7 +2823,11 @@ def api_control_get():
 
 @app.post("/api/control")
 def api_control_post():
-    patch = request.get_json(force=True, silent=True) or {}
+    if not _aep_same_origin_request():
+        return jsonify(ok=False,error='origin_denied'),403
+    patch = request.get_json(silent=True)
+    if not isinstance(patch, dict) or not patch:
+        return jsonify(ok=False,error='invalid_control'),400
     allowed = {
         "paused","kill","armed","extended_hours","test_mode","strategy_mode","crypto_strategy_mode","market_mode",
         "fast_sma","slow_sma","hype_mom_n","min_mom_pct","min_move_pct","min_slope_pct","cooldown_sec",
@@ -2825,8 +2838,23 @@ def api_control_post():
         "soft_exit_min_hold_sec","soft_exit_confirm_sec","entry_require_signal_reset","stock_entry_cutoff_min","stock_flatten_before_close_min","stock_loss_streak_window_sec","stock_loss_streak_count","stock_loss_streak_cooldown_sec","decision_log_interval_sec",
         "adaptive_router_enabled","dynamic_universe_enabled","dynamic_universe_top_n","sector_confirmation_enabled","champion_challenger_enabled","shadow_log_interval_sec"
     }
-    clean = {k:v for k,v in patch.items() if k in allowed}
-    return jsonify(patch_control(clean))
+    enums = {'market_mode': {'auto','stocks','crypto'}, 'activity_profile': {'active','balanced'}, 'strategy_mode': {'scalp','hype','trend','cross'}, 'crypto_strategy_mode': {'scalp','trend','cross'}}
+    bools = {'paused','kill','armed','extended_hours','test_mode','intelligence_enabled','entry_require_signal_reset','adaptive_router_enabled','dynamic_universe_enabled','sector_confirmation_enabled','champion_challenger_enabled'}
+    if set(patch)-allowed:
+        return jsonify(ok=False,error='unknown_control'),400
+    for key,value in patch.items():
+        valid = (isinstance(value,str) and value in enums[key]) if key in enums else type(value) is bool if key in bools else (type(value) in (int,float) and math.isfinite(value) and value >= 0)
+        if not valid:
+            return jsonify(ok=False,error='invalid_'+key),400
+    with _CONTROL_LOCK:
+        current = safe_read_json(CONTROL_PATH,{})
+        if not isinstance(current,dict):
+            return jsonify(ok=False,error='control_unavailable'),503
+        if current.get('kill') and patch.get('armed') and not patch.get('paused',False):
+            return jsonify(ok=False,error='reset_emergency_stop_first'),409
+        if patch.get('kill') is True:
+            patch.update(armed=False,paused=True)
+        return jsonify(patch_control(patch))
 
 
 @app.get("/api/status")
@@ -2845,6 +2873,7 @@ def api_status():
     # preference saved in control.json. Keep the selector on the saved value.
     saved_control = safe_read_json(CONTROL_PATH, {})
     if isinstance(saved_control, dict):
+        defaults['selected_control'] = {k: saved_control[k] for k in ('market_mode','activity_profile','armed','paused','kill','extended_hours','test_mode','control_revision') if k in saved_control}
         selected = saved_control.get("strategy_mode")
         selected_crypto = saved_control.get("crypto_strategy_mode")
         if selected in {"scalp", "hype", "trend", "cross"}:
@@ -2970,18 +2999,37 @@ def api_evidence_backup():
         return jsonify({"ok": False, "error": "backup_download_failed"}), 500
 
 
+def order_check(side):
+    if not _aep_same_origin_request():
+        return jsonify(ok=False,error='origin_denied'),403
+    data=request.get_json(silent=True)
+    if not isinstance(data,dict) or data.get('dry_run') is not True:
+        return jsonify(ok=False,error='dry_run_required_no_order_sent'),409
+    sym=str(data.get('symbol') or '').strip().upper()
+    if not re.fullmatch(r'[A-Z0-9./-]{1,16}',sym):
+        return jsonify(ok=False,error='invalid_symbol'),400
+    qty=data.get('qty',1)
+    if type(qty) not in (float,int) or not math.isfinite(qty) or qty<=0:
+        return jsonify(ok=False,error='invalid_qty'),400
+    st=safe_read_json(STATUS_PATH,{})
+    if st.get('paper') is not True or st.get('auth_ok') is not True:
+        return jsonify(ok=False,error='PAPER_status_unverified'),409
+    state=(st.get('symbols') or {}).get(sym)
+    if not isinstance(state,dict):
+        return jsonify(ok=False,error='symbol_not_in_current_scan'),404
+    if side=='sell':
+        detail=f"Registrert posisjon: {state.get('pos_qty',0)} stk"
+    else:
+        detail=f"Kontroll av {qty} stk; motorstatus: {state.get('action','ukjent')}"
+    return jsonify(ok=True,dry_run=True,order_sent=False,message=f"{sym}: {detail}. Bufret motorstatus {st.get('last_update','ukjent')}; ingen ordre sendt.")
+
 @app.post("/api/test_buy")
 def api_test_buy():
-    body=request.get_json(force=True,silent=True) or {}; sym=(body.get("symbol") or "AAPL").strip().upper(); qty=float(body.get("qty") or 1)
-    c=safe_read_json(CONTROL_PATH,{}); c=c if isinstance(c,dict) else {}; c["test_buy"]={"symbol":sym,"qty":qty,"go":True}; safe_write_json(CONTROL_PATH,c)
-    return jsonify({"ok":True,"symbol":sym,"qty":qty})
-
+    return order_check('buy')
 
 @app.post("/api/test_sell_all")
 def api_test_sell_all():
-    body=request.get_json(force=True,silent=True) or {}; sym=(body.get("symbol") or "AAPL").strip().upper()
-    c=safe_read_json(CONTROL_PATH,{}); c=c if isinstance(c,dict) else {}; c["test_sell_all"]={"symbol":sym,"go":True}; safe_write_json(CONTROL_PATH,c)
-    return jsonify({"ok":True,"symbol":sym})
+    return order_check('sell')
 
 
 # These routes use the same authentication middleware and origin validation.

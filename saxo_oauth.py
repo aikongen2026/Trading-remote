@@ -174,6 +174,7 @@ def register_saxo_oauth(app, engine):
                         engine._record_bytes(len(code.encode("utf-8")), len(token_response.content or b""))
                     except OSError:
                         pass
+                engine.wake_event.set()
                 return finish("success")
             except OSError:
                 log.warning("SAXO_SIM_OAUTH token_storage_io_error")
@@ -188,7 +189,7 @@ def register_saxo_oauth(app, engine):
         # This informational page contains no credentials or account state.
         # The dashboard's account_connected field is the authoritative check.
         messages = {
-            "success": "SIM-innloggingen er mottatt og lagret. Kontroller kontotilkoblingen i dashboardet, normalt innen to minutter.",
+            "success": "SIM-tokenet er mottatt og lagret. Kontokontrollen er startet. Tilbake i TradingBot vises konto og markedsdata separat; lagret token betyr ikke at alle API-rettigheter er godkjent.",
             "invalid": "Innloggingen er utløpt eller startet i en annen nettleser. Start på nytt fra TradingBot.",
             "declined": "Saxo-innloggingen ble ikke fullført. Start på nytt fra TradingBot.",
             "config": "Saxo SIM-oppsettet mangler. Kontroller variablene i Render.",

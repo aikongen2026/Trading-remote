@@ -108,3 +108,33 @@ def same_bar_price(left, right):
     if left is None or right is None:
         return False
     return all(left.get(k) == right.get(k) for k in ("o", "h", "l", "c", "v"))
+
+
+def order_audit(orders, positions, now, broker_fresh):
+    """Broker snapshot diagnostics; never attribute or modify a position."""
+    if not broker_fresh:
+        return {"verified": False}
+    unique = {str(o["id"]): o for o in orders if isinstance(o, dict) and o.get("id")}
+    recent = []
+    for o in unique.values():
+        t = stamp(o.get("updated_at") or o.get("created_at") or o.get("submitted_at"))
+        if t is not None and 0 <= now-t <= 86400:
+            recent.append(o)
+    client_ids = {}
+    for o in unique.values():
+        cid = o.get("client_order_id")
+        if cid:
+            client_ids.setdefault(str(cid), set()).add(str(o["id"]))
+    return {"verified": True, "rejected_24h": sum(o.get("status") == "rejected" for o in recent),
+            "partially_filled_open": sum(o.get("status") == "partially_filled" for o in unique.values()),
+            "duplicate_client_ids": sum(len(ids)>1 for ids in client_ids.values()),
+            "broker_positions": len(positions), "snapshot_order_count": len(unique),
+            "note": "Snapshot only; not a full execution/ownership audit."}
+
+
+def entry_control_allows(control, market, expected_mode):
+    """Recheck current user controls directly before submitting a new entry."""
+    return (isinstance(control, dict) and control.get("armed") is True
+            and not control.get("paused") and not control.get("kill") and not control.get("test_mode")
+            and control.get("market_mode", "auto") == expected_mode
+            and expected_mode in (("auto", "stocks") if market == "STOCK" else ("auto", "crypto")))
