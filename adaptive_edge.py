@@ -240,6 +240,7 @@ class ShadowLab:
                 )""")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_shadow_model_ts ON shadow_signals(model, ts)")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_shadow_symbol_ts ON shadow_signals(symbol, ts)")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_shadow_pending ON shadow_signals(symbol,ts) WHERE outcome_15m IS NULL")
                 db.commit()
         except Exception:
             pass
@@ -248,6 +249,7 @@ class ShadowLab:
         self, *, symbol: str, price: float, signal: int, intel: Dict[str, Any],
         plan: Optional[Dict[str, Any]], router_mode: str, sector: Dict[str, Any],
         champion_allowed: bool, bot_version: str, min_interval_sec: int = 60,
+        observed_at: Optional[str] = None,
     ) -> None:
         if price <= 0 or signal <= 0:
             return
@@ -267,11 +269,10 @@ class ShadowLab:
             "ofi_confirm": bool(sec_ok and score >= 62.0 and prob >= 0.55 and ev >= 5.0 and micro >= 1.5),
             "router_focus": bool(sec_ok and router_mode in {"trend", "event", "meanrev"} and score >= 62.0 and ev >= 5.0),
         }
-        from resource_policy import telemetry_allowed
-        if not telemetry_allowed(Path(self.path).parent):
+        if not any(flags.values()):
             return
         now = time.time()
-        ts = datetime.now(UTC).isoformat()
+        ts = observed_at or datetime.now(UTC).isoformat()
         try:
             with self.lock, closing(sqlite3.connect(self.path, timeout=3)) as db, db:
                 for model, yes in flags.items():
