@@ -432,6 +432,9 @@ class IntelligenceEngine:
             "stock_stream": "STARTING",
             "crypto_stream": "STARTING",
             "gdelt": "STARTING",
+            "ecb": "STARTING",
+            "norges_bank": "STARTING",
+            "alpaca_news_rest": "STARTING",
             "fed": "STARTING",
             "bls": "STARTING",
             "eia": "STARTING",
@@ -442,6 +445,12 @@ class IntelligenceEngine:
         }
         self.last_run = defaultdict(float)
         self._refresh_lock = threading.Lock()
+        self._external_lock = threading.Lock()
+        self._external_running = set()
+        self._news_score_lock = threading.Lock()
+        self.news_source_last_success = {}
+        self.context_news = {}
+        self._provider_local = threading.local()
         self.rest_news_interval = 45.0
         self.gdelt_interval = 15.0 * 60.0  # GDELT 2.0 core data updates every 15 minutes.
         self.official_interval = 4.0 * 60.0
@@ -576,18 +585,23 @@ class IntelligenceEngine:
         if not headline:
             return False
         parsed = parse_ts(ts) if ts else None
-        if parsed is not None and (utc_now() - parsed).total_seconds() > 48 * 3600:
+        if parsed is None or not -120 <= (utc_now() - parsed).total_seconds() <= 48 * 3600:
             return False
+        ts = parsed.isoformat()
         uid = self._uid(source, headline, url, raw_id)
         now = time.time()
         with self.lock:
-            if uid in self.seen:
+            # A syndicated copy must not amplify the same item across sources.
+            title_key = "title:" + hashlib.sha1(re.sub(r"[^\w]+", " ", headline.casefold()).strip().encode()).hexdigest()
+            if uid in self.seen or title_key in self.seen:
                 return False
             self.seen[uid] = now
+            self.seen[title_key] = now
             # trim dedupe table
             if len(self.seen) > 4000:
                 cutoff = now - 24 * 3600
-                self.seen = {k: v for k, v in self.seen.items() if v >= cutoff}
+                recent = [(k, v) for k, v in self.seen.items() if v >= cutoff]
+                self.seen = dict(recent[-4000:])
 
             base, risk, category, importance = self._classify_text(headline, summary, source)
             item = NewsItem(
@@ -654,6 +668,11 @@ class IntelligenceEngine:
         return adj
 
     def _recompute_news_scores(self) -> None:
+        # Serialize calculations: an older snapshot must not overwrite a newer score.
+        with self._news_score_lock:
+            self._compute_news_scores()
+
+    def _compute_news_scores(self) -> None:
         now = utc_now()
         sym_score: Dict[str, float] = defaultdict(float)
         sym_count: Dict[str, int] = defaultdict(int)
@@ -760,7 +779,7 @@ class IntelligenceEngine:
                         self.ingest(
                             "alpaca", str(m.get("headline") or ""), str(m.get("summary") or ""),
                             str(m.get("url") or ""), list(m.get("symbols") or []),
-                            str(m.get("created_at") or m.get("updated_at") or utc_now().isoformat()), m.get("id"),
+                            str(m.get("created_at") or m.get("updated_at") or ""), m.get("id"),
                         )
                 self.source_health["alpaca_news"] = "RECONNECTING"
             except Exception as exc:
@@ -785,7 +804,9 @@ class IntelligenceEngine:
                 params={"sort": "desc", "limit": 50, "include_content": "false"},
                 timeout=(4, 15),
             ) or {}
-            arr = data.get("news") or []
+            arr = data.get("news")
+            if not isinstance(arr, list):
+                raise ValueError("alpaca_invalid_news_response")
             n = 0
             for m in arr if isinstance(arr, list) else []:
                 if not isinstance(m, dict):
@@ -793,12 +814,15 @@ class IntelligenceEngine:
                 if self.ingest(
                     "alpaca", str(m.get("headline") or ""), str(m.get("summary") or ""),
                     str(m.get("url") or ""), list(m.get("symbols") or []),
-                    str(m.get("created_at") or m.get("updated_at") or utc_now().isoformat()), m.get("id"),
+                    str(m.get("created_at") or m.get("updated_at") or ""), m.get("id"),
                 ):
                     n += 1
-            if self.source_health.get("alpaca_news", "").startswith("STREAM_ERR") or websocket is None:
+            self.source_health["alpaca_news_rest"] = f"OK:{n}"
+            self.news_source_last_success["alpaca_news_rest"] = utc_now().isoformat()
+            if not self.source_health.get("alpaca_news", "").startswith("CONNECTED"):
                 self.source_health["alpaca_news"] = f"REST_OK:{n}"
         except Exception as exc:
+            self.source_health["alpaca_news_rest"] = f"ERR:{type(exc).__name__}"
             if not str(self.source_health.get("alpaca_news", "")).startswith("CONNECTED"):
                 self.source_health["alpaca_news"] = f"ERR:{type(exc).__name__}"
 
@@ -1063,18 +1087,25 @@ class IntelligenceEngine:
         }
 
     # -------------------- GDELT world radar --------------------
+    def _provider_get(self, url, **kwargs):
+        # Separate HTTP sessions for parallel external providers.
+        session = getattr(self._provider_local, 'session', None)
+        if session is None:
+            return self.session.get(url, **kwargs)
+        return session.get(url, **kwargs)
+
     def _poll_gdelt(self) -> None:
-        query = '(war OR missile OR airstrike OR invasion OR sanctions OR OPEC OR oil OR pipeline OR "Federal Reserve" OR inflation OR tariff OR Taiwan OR "Red Sea" OR "Strait of Hormuz")'
+        query = '("Federal Reserve" OR OPEC OR sanctions OR tariffs OR "Strait of Hormuz" OR airstrike)'
         params = {
             "query": query,
             "mode": "artlist",
             "format": "json",
-            "maxrecords": 40,
+            "maxrecords": 20,
             "timespan": "30min",
             "sort": "datedesc",
         }
         try:
-            r = self.session.get("https://api.gdeltproject.org/api/v2/doc/doc", params=params, timeout=(5, 20))
+            r = self._provider_get("https://api.gdeltproject.org/api/v2/doc/doc", params=params, timeout=(5, 20))
             r.raise_for_status()
             data = r.json()
             if not isinstance(data, dict) or not isinstance(data.get("articles"), list):
@@ -1090,11 +1121,12 @@ class IntelligenceEngine:
                 context = " ".join(str(a.get(k) or "") for k in ("sourcecountry", "language")).strip()
                 if self.ingest(
                     src, title, context, str(a.get("url") or ""), [],
-                    str(a.get("seendate") or a.get("date") or utc_now().isoformat()), None,
+                    str(a.get("seendate") or a.get("date") or ""), None,
                 ):
                     n += 1
             self.external_retry_after.pop("gdelt", None)
             self.source_health["gdelt"] = f"OK:{n}"
+            self.news_source_last_success["gdelt"] = utc_now().isoformat()
         except Exception as exc:
             self.external_retry_after["gdelt"] = time.time() + 30 * 60
             status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -1103,9 +1135,13 @@ class IntelligenceEngine:
 
     # -------------------- official sources --------------------
     def _poll_rss(self, source: str, url: str) -> int:
-        r = self.session.get(url, timeout=(5, 18))
+        r = self._provider_get(url, timeout=(5, 18))
         r.raise_for_status()
+        if len(r.content) > 1024 * 1024:
+            raise ValueError("rss_response_budget")
         root = ET.fromstring(r.content)
+        if root.tag.split("}")[-1].lower() not in {"rss", "feed", "rdf"}:
+            raise ValueError("invalid_rss")
         count = 0
         # RSS and Atom compatible enough for title/link/date extraction
         for node in list(root.findall(".//item")) + list(root.findall(".//{http://www.w3.org/2005/Atom}entry")):
@@ -1116,7 +1152,7 @@ class IntelligenceEngine:
                 ln = node.find("{http://www.w3.org/2005/Atom}link")
                 if ln is not None:
                     link = ln.attrib.get("href", "")
-            dt = node.findtext("pubDate") or node.findtext("updated") or node.findtext("{http://www.w3.org/2005/Atom}updated") or utc_now().isoformat()
+            dt = node.findtext("pubDate") or node.findtext("updated") or node.findtext("{http://www.w3.org/2005/Atom}updated") or node.findtext("{http://www.w3.org/2005/Atom}published") or ""
             if self.ingest(source, re.sub("<[^>]+>", " ", title), re.sub("<[^>]+>", " ", desc), link, [], dt):
                 count += 1
         return count
@@ -1134,6 +1170,7 @@ class IntelligenceEngine:
             try:
                 n = self._poll_rss(key, url)
                 self.source_health[key] = f"OK:{n}"
+                self.news_source_last_success[key] = utc_now().isoformat()
             except Exception as exc:
                 self.source_health[key] = f"ERR:{type(exc).__name__}"
 
@@ -1211,7 +1248,7 @@ class IntelligenceEngine:
         if self.sec_company_names and (time.time() - self.sec_map_loaded_ts) < 12 * 3600:
             return
         headers = {"User-Agent": os.getenv("SEC_USER_AGENT", "TradingBot-Intelligence-V4 github.com/aikongen2026/Trading-remote")}
-        r = self.session.get("https://www.sec.gov/files/company_tickers.json", headers=headers, timeout=(5, 20))
+        r = self._provider_get("https://www.sec.gov/files/company_tickers.json", headers=headers, timeout=(5, 20))
         r.raise_for_status()
         data = r.json()
         wanted = {normalize_symbol(x) for x in self.stock_symbols}
@@ -1226,6 +1263,13 @@ class IntelligenceEngine:
         self.sec_map_loaded_ts = time.time()
 
     def _poll_sec(self) -> None:
+        # SEC fair-access requires a declared real operator and contact. Do not
+        # invent one or rotate hosts/identities to get around a 403.
+        agent = os.getenv("SEC_USER_AGENT", "").strip()
+        if not re.search(r"[^\s@]+@[^\s@]+\.[^\s@]+", agent):
+            self.source_health["sec"] = "DEGRADED:CONTACT_REQUIRED"
+            self.external_retry_after["sec"] = time.time() + 24 * 3600
+            return
         try:
             self._load_sec_company_map()
             headers = {"User-Agent": os.getenv("SEC_USER_AGENT", "TradingBot-Intelligence-V4 github.com/aikongen2026/Trading-remote")}
@@ -1233,7 +1277,7 @@ class IntelligenceEngine:
             for form in ("8-k", "10-q", "10-k"):
                 url = "https://www.sec.gov/cgi-bin/browse-edgar"
                 params = {"action": "getcurrent", "type": form, "company": "", "dateb": "", "owner": "include", "start": 0, "count": 100, "output": "atom"}
-                r = self.session.get(url, params=params, headers=headers, timeout=(5, 20))
+                r = self._provider_get(url, params=params, headers=headers, timeout=(5, 20))
                 r.raise_for_status()
                 root = ET.fromstring(r.content)
                 ns = {"a": "http://www.w3.org/2005/Atom"}
@@ -1256,11 +1300,13 @@ class IntelligenceEngine:
                         count += 1
             self.external_retry_after.pop("sec", None)
             self.source_health["sec"] = f"OK:{count}"
+            self.news_source_last_success["sec"] = utc_now().isoformat()
         except Exception as exc:
-            self.external_retry_after["sec"] = time.time() + 60 * 60
             status = getattr(getattr(exc, "response", None), "status_code", None)
+            delay = 24 * 3600 if status == 403 else 3600
+            self.external_retry_after["sec"] = time.time() + delay
             detail = f":{status}" if status is not None else ""
-            self.source_health["sec"] = f"DEGRADED:{type(exc).__name__}{detail}:BACKOFF_60M"
+            self.source_health["sec"] = f"DEGRADED:{type(exc).__name__}{detail}:BACKOFF_{delay//60}M"
 
     # -------------------- cross-market regime --------------------
     def _market_regime(self) -> None:
@@ -1400,12 +1446,10 @@ class IntelligenceEngine:
     def refresh_if_due(self) -> None:
         """Kick due network refreshes in a background worker; never block trading decisions."""
         now = time.time()
+        self._schedule_external_news(now)
         due = (
             now - self.last_run["alpaca_rest"] >= self.rest_news_interval
-            or (now - self.last_run["gdelt"] >= self.gdelt_interval and now >= self.external_retry_after.get("gdelt", 0.0))
-            or now - self.last_run["official"] >= self.official_interval
             or now - self.last_run["calendar"] >= self.calendar_interval
-            or (now - self.last_run["sec"] >= self.sec_interval and now >= self.external_retry_after.get("sec", 0.0))
             or now - self.last_run["regime"] >= self.regime_interval
             or now - self.last_run["factors"] >= self.factor_interval
             or now - self.last_run["persist"] >= self.persist_interval
@@ -1419,24 +1463,73 @@ class IntelligenceEngine:
                 self._refresh_lock.release()
         threading.Thread(target=worker, name="intel-refresh-v4", daemon=True).start()
 
+    def _schedule_external_news(self, now):
+        # Each slow provider has one bounded worker, separate from Alpaca REST,
+        # regime and scoring. A failing provider cannot starve the news feed.
+        jobs = (("gdelt", self.gdelt_interval, self._poll_gdelt),
+                ("official", self.official_interval, self._poll_official),
+                ("sec", self.sec_interval, self._poll_sec),
+                ("context", 900, self._poll_context_news))
+        for key, interval, fn in jobs:
+            if self._stop.is_set():
+                return
+            with self._external_lock:
+                if key in self._external_running or now-self.last_run[key] < interval or now < self.external_retry_after.get(key,0):
+                    continue
+                self._external_running.add(key)
+                self.last_run[key] = now
+            def worker(k=key, task=fn):
+                try:
+                    with requests.Session() as session:
+                        session.headers.update({'User-Agent':'TradingBot-Intelligence-V4/1.0'})
+                        self._provider_local.session = session
+                        task()
+                    print('NEWS_SOURCE_REFRESH '+k+' '+json.dumps({s:self.source_health.get(s) for s in ({'gdelt':['gdelt'],'sec':['sec'],'official':['fed','bls','eia'],'context':['ecb','norges_bank']}[k])}),flush=True)
+                except Exception as exc:
+                    print('NEWS_SOURCE_ERROR '+k+' '+type(exc).__name__,flush=True)
+                finally:
+                    self._provider_local.session = None
+                    with self._external_lock:
+                        self._external_running.discard(k)
+            threading.Thread(target=worker, name="intel-"+key, daemon=True).start()
+
+    def _poll_context_news(self):
+        # Additional official macro context stays out of order scoring until
+        # separately validated. No paid data sources or API keys.
+        sources = (("ecb","https://www.ecb.europa.eu/rss/press.html"),
+                   ("norges_bank","https://www.norges-bank.no/RSS/Pressemeldinger---Norges-Bank/"))
+        for key,url in sources:
+            try:
+                r = requests.get(url, timeout=(4,10), headers={"Accept":"application/rss+xml, application/xml, text/xml"})
+                r.raise_for_status()
+                if len(r.content)>1024*1024:
+                    raise ValueError("context_rss_budget")
+                root=ET.fromstring(r.content)
+                if root.tag.split("}")[-1].lower() not in {"rss","feed","rdf"}:
+                    raise ValueError("invalid_context_rss")
+                rows=[]
+                for item in root.findall(".//item")[:30]:
+                    dt=parse_ts(item.findtext("pubDate"))
+                    title=html.unescape(item.findtext("title") or "").strip()
+                    if dt is None or not title or not -120 <= (utc_now()-dt).total_seconds() <= 7*86400:
+                        continue
+                    rows.append({"title":title[:240],"published_at":dt.isoformat(),"source":key})
+                with self.lock:
+                    self.context_news[key]=rows[:5]
+                    self.news_source_last_success[key]=utc_now().isoformat()
+                    self.source_health[key]="OK_CONTEXT:"+str(len(rows))
+            except Exception as exc:
+                self.source_health[key]="DEGRADED:"+type(exc).__name__
+
     def _refresh_due_blocking(self) -> None:
         now = time.time()
         if now - self.last_run["alpaca_rest"] >= self.rest_news_interval:
             self.last_run["alpaca_rest"] = now
             self._poll_alpaca_news()
-        if now - self.last_run["gdelt"] >= self.gdelt_interval and now >= self.external_retry_after.get("gdelt", 0.0):
-            self.last_run["gdelt"] = now
-            self._poll_gdelt()
-        if now - self.last_run["official"] >= self.official_interval:
-            self.last_run["official"] = now
-            self._poll_official()
         if now - self.last_run["calendar"] >= self.calendar_interval:
             self.last_run["calendar"] = now
             self._poll_bls_calendar()
         self._update_event_blackout()
-        if now - self.last_run["sec"] >= self.sec_interval and now >= self.external_retry_after.get("sec", 0.0):
-            self.last_run["sec"] = now
-            self._poll_sec()
         if now - self.last_run["regime"] >= self.regime_interval:
             self.last_run["regime"] = now
             self._market_regime()
@@ -1632,6 +1725,8 @@ class IntelligenceEngine:
                 "last_source": self.last_source,
                 "last_update": self.last_update,
                 "source_health": dict(self.source_health),
+                "news_source_last_success": dict(self.news_source_last_success),
+                "context_news": dict(self.context_news),
                 "event_blackout": bool(self.event_blackout),
                 "momentum_crash_risk": bool(self.momentum_crash_risk),
                 "momentum_crash_debug": dict(self.momentum_crash_debug),
