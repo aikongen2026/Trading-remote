@@ -19,7 +19,7 @@ import sqlite3
 import time
 from contextlib import closing
 import statistics
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -136,6 +136,10 @@ class TradePlan:
     volatility_scale: float = 1.0
     minimum_net_edge_bps: float = 0.0
     breakeven_target_probability: float = 0.0
+    minimum_direction_probability: float = 0.0
+    minimum_target_probability: float = 0.0
+    minimum_reward_risk: float = 0.0
+    calibration: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -511,8 +515,9 @@ class ProfitEngine:
             volatility_scale=round(vol_scale, 3),
             minimum_net_edge_bps=round(min_ev_bps, 2),
             breakeven_target_probability=round(breakeven_p, 6),
+            minimum_direction_probability=round(min_prob, 6),
+            minimum_target_probability=round(min_p_tp, 6),
+            minimum_reward_risk=round(min_rr, 6),
+            calibration=cal,
         )
-        # Extra calibration detail is useful in debug/status but not required by dataclass.
-        d = plan.to_dict()
-        d["calibration"] = cal
         return plan

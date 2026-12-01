@@ -1511,6 +1511,18 @@ def recent_group_stop_count(orders: List[Dict[str, Any]], group: str, window_sec
 # ----------------------------
 # Data cache
 # ----------------------------
+def normalized_signal_context(closes, fast_sma, slow_sma, mom_n):
+    """Score inputs in dimensionless returns; no signal or threshold changes."""
+    f = sma(closes, fast_sma)
+    s = sma(closes, slow_sma)
+    mom = momentum_score(closes, mom_n)
+    slope = slope_pct_of_sma(closes, fast_sma, lookback=3)
+    last = pct_change(closes[-2], closes[-1]) if len(closes) >= 2 else None
+    return {k: None if v is None else round(v, 6) for k, v in {
+        "fast_sma": f, "slow_sma": s, "mom": mom, "slope_pct": slope, "last_move_pct": last,
+    }.items()}
+
+
 def stock_signal_for_strategy(effective_strategy, closes, price, fast_sma, slow_sma,
                               hype_mom_n, min_mom_pct, min_move_pct, min_slope_pct, min_abs_slope):
     """Pure signal calculation shared by opportunity ranking and execution."""
@@ -1518,9 +1530,11 @@ def stock_signal_for_strategy(effective_strategy, closes, price, fast_sma, slow_
     sig = 0
     if effective_strategy == "cross":
         sig = crossover_signal(closes, fast_sma, slow_sma)
+        debug.update(normalized_signal_context(closes, fast_sma, slow_sma, hype_mom_n))
     elif effective_strategy == "trend":
         tsig = trend_state(closes, fast_sma, slow_sma)
         sig = int(tsig or 0)
+        debug.update(normalized_signal_context(closes, fast_sma, slow_sma, hype_mom_n))
     elif effective_strategy == "meanrev":
         sig, dbg = mean_reversion_signal(closes, price)
         debug.update(dbg)
@@ -1536,6 +1550,10 @@ def stock_signal_for_strategy(effective_strategy, closes, price, fast_sma, slow_
         slp = slope_of_sma(closes, fast_sma, lookback=3)
         debug["mom"] = None if mom is None else round(mom, 6)
         debug["slope_fast_sma"] = None if slp is None else round(slp, 6)
+        # Keep the configured absolute-price Hype signal gate unchanged;
+        # pass a dimensionless slope to the shared intelligence score.
+        _slope_pct = slope_pct_of_sma(closes, fast_sma, lookback=3)
+        debug["slope_pct"] = None if _slope_pct is None else round(_slope_pct, 6)
         base = int(tsig or 0)
         last_move = pct_change(closes[-2], closes[-1]) if len(closes) >= 2 else 0.0
         debug["last_move_pct"] = round(last_move, 6)
@@ -2034,6 +2052,8 @@ def main() -> None:
             stock_session = current_stock_session(regular_market_open, allow_extended)
             extended_session_open = stock_session in {"PREMARKET", "AFTERHOURS", "OVERNIGHT"}
             stock_ok = trade_stocks and stock_session != "CLOSED"
+            if not stock_ok or not armed or paused or kill or test_mode:
+                entry_confirmation.clear()
             close_epoch = epoch(clk.get("next_close"))
             minutes_to_close = max(0.0, (close_epoch-time.time())/60.0) if regular_market_open and close_epoch else None
             entry_close_window = bool(minutes_to_close is not None and stock_entry_cutoff_min > 0 and minutes_to_close <= stock_entry_cutoff_min)
@@ -2332,6 +2352,7 @@ def main() -> None:
                                     "estimated_rt_cost_bps": pd.get("estimated_cost_bps"),
                                     "planned_qty": pd.get("qty"),
                                     "profit_plan_reason": pd.get("reason"),
+                                     "edge_thresholds": {k: pd.get(k) for k in ("minimum_direction_probability", "minimum_target_probability", "minimum_net_edge_bps", "minimum_reward_risk", "breakeven_target_probability", "calibration_samples", "target_probability_validated")},
                                 })
                             except Exception as e:
                                 st["debug"]["profit_engine_error"] = str(e)
@@ -2379,6 +2400,7 @@ def main() -> None:
                 else:
                     active_universe, universe_scores = list(stocks), {ss: 50.0 for ss in stocks}
                 active_universe_set = set(active_universe)
+                entry_confirmation.retain(analysis_rows)
                 mark_phase('stock_ranking')
                 # Existing positions first, then qualified candidates within the cap.
                 decision_order = sorted(analysis_rows, key=lambda s: (
@@ -2391,6 +2413,7 @@ def main() -> None:
                     st["debug"]["rank_tier"] = rank_tiers.get(sym, 0)
                     try:
                         if not armed or paused or kill:
+                            entry_confirmation.reset(sym, "CONTROL_BLOCKED")
                             st["action"] = "HOLD"
                             symbols_state[sym] = st
                             continue
@@ -2415,6 +2438,7 @@ def main() -> None:
 
                         # Position management always has priority over entry-only filters.
                         if st["pos_qty"] > 0 and st.get("avg_entry"):
+                            entry_confirmation.reset(sym, "POSITION_EXISTS")
                             avg_entry = float(st["avg_entry"])
                             broker_price = 0.0
                             try:
@@ -2659,6 +2683,9 @@ def main() -> None:
                         st["debug"]["bar_age_sec"] = None if last_bar_epoch is None else round(now_ts-last_bar_epoch, 3)
                         st["debug"]["bar_fresh_limit_sec"] = _bar_fresh_limit
                         candidate_ok = candidate_ok and bar_fresh and broker_fresh and not paused and armed and not kill
+                        candidate_ok = candidate_ok and bool(st["debug"].get("rank_gate_trace", {}).get("spread_ok"))
+                        candidate_ok = candidate_ok and (not dynamic_universe_enabled or sym in active_universe_set)
+                        candidate_ok = candidate_ok and not entry_close_window
                         _sector_ctx = intel.get("sector_confirmation") or {}
                         confirmed = entry_confirmation.ready(
                             sym, effective_strategy, candidate_ok, now_ts,
@@ -2668,8 +2695,10 @@ def main() -> None:
                             micro=float(intel.get("micro") or 0.0),
                             relative=float(intel.get("relative") or 0.0),
                             sector_ok=bool(_sector_ctx.get("ok", True)) or effective_strategy == "meanrev",
+                            quote_time=st.get("quote_time"), quote_age_limit=quote_stale_sec,
                         )
                         st["debug"]["entry_confirmed"] = confirmed
+                        st["debug"]["entry_confirmation"] = entry_confirmation.details.get(sym, {})
 
                         if sig > 0 and st["pos_qty"] <= 0:
                             qty = float(profit_plan.qty) if profit_engine_enabled and profit_plan is not None else stock_qty
@@ -3004,16 +3033,11 @@ def main() -> None:
                                 symbols_state[sym] = st
                                 continue
 
-                            if crypto_strategy_mode == "cross":
-                                sig = crossover_signal(closes, fast_sma, slow_sma)
-                            elif crypto_strategy_mode == "trend":
-                                sig = int(trend_state(closes, fast_sma, slow_sma) or 0)
-                            else:
-                                sig, dbg = scalp_signal(
-                                    closes, st.get("price"), fast_sma, slow_sma, hype_mom_n,
-                                    min_mom_pct, min_move_pct, min_slope_pct,
-                                )
-                                st["debug"].update(dbg)
+                            sig, dbg = stock_signal_for_strategy(
+                                crypto_strategy_mode, closes, st.get("price"), fast_sma, slow_sma,
+                                hype_mom_n, min_mom_pct, min_move_pct, min_slope_pct, min_abs_slope,
+                            )
+                            st["debug"].update(dbg)
                             st["signal"] = sig
 
                             crypto_tier = 1 if symbol_key(sym) in crypto_tier1_symbols else 2
@@ -3074,6 +3098,7 @@ def main() -> None:
                                         "estimated_rt_cost_bps": pd.get("estimated_cost_bps"),
                                         "planned_notional_usd": pd.get("notional_usd"),
                                         "profit_plan_reason": pd.get("reason"),
+                                     "edge_thresholds": {k: pd.get(k) for k in ("minimum_direction_probability", "minimum_target_probability", "minimum_net_edge_bps", "minimum_reward_risk", "breakeven_target_probability", "calibration_samples", "target_probability_validated")},
                                     })
                                 except Exception as e:
                                     st["debug"]["profit_engine_error"] = str(e)
@@ -3386,6 +3411,13 @@ def main() -> None:
             blocker_top = sorted(blocker_counts.items(), key=lambda kv: (-kv[1], kv[0]))
             from trade_health import rank_gate_summary
             rank_audit = rank_gate_summary(symbols_state)
+            confirmation_audit = {s: dict(st["debug"]["entry_confirmation"]) for s, st in symbols_state.items()
+                                  if st.get("action") == "WAIT_ENTRY_CONFIRMATION" and st.get("debug", {}).get("entry_confirmation")}
+            crypto_blockers = {}
+            for st in symbols_state.values():
+                if st.get("market") == "CRYPTO" and int(st.get("signal") or 0) > 0:
+                    reason = str(st.get("action") or "NONE").split(":", 1)[0]
+                    crypto_blockers[reason] = crypto_blockers.get(reason, 0) + 1
             trade_activity = order_activity(flatten_orders(orders), time.time(), broker_fresh,
                                             history_may_be_capped=len(orders) >= 500)
 
@@ -3432,6 +3464,8 @@ def main() -> None:
                 "entry_diagnostics": {
                     "positive_signals": positive_signal_count,
                     "rank_audit": rank_audit,
+                    "confirmation_audit": confirmation_audit,
+                    "crypto_blockers": crypto_blockers,
                     "effective_config": {"profile": activity_profile, "entry_score": intelligence_entry_score, "exit_score": intelligence_exit_score, "universe_top_n": dynamic_universe_top_n, "spread_bps": max_spread_bps, "spread_usd": max_spread_usd, "quote_age_limit": quote_stale_sec, "profit_engine": profit_engine_enabled, "intelligence": intelligence_enabled, "sector_confirmation": sector_confirmation_enabled, "paper": cfg.paper},
                     "blocker_counts": dict(blocker_top),
                     "active_universe_size": len(active_universe_set) if trade_stocks and stock_ok else 0,
@@ -3501,6 +3535,7 @@ def main() -> None:
                     f"positive_signals={positive_signal_count} qualified_stock={out['entry_diagnostics']['qualified_stock_symbols']} blockers={dict(blocker_top[:8])} "
                     f"filled_24h={trade_activity['filled_orders_24h']} cycle_sec={out['cycle_duration_sec']} "
                     f"cycle_id={cycle_id} phases={phases} research={research.summary()} "
+                    f"confirmation_audit={confirmation_audit} crypto_blockers={crypto_blockers} "
                     f"rank_audit={rank_audit} config={out['entry_diagnostics']['effective_config']} "
                     f"order_audit={out['order_audit']} notes={out['notes']}"
                 )

@@ -238,79 +238,105 @@ def supervise_stocks(api, positions, orders, plans, guard, control, clock, audit
 
 
 class EntryConfirmation:
-    """Two-stage confirmation for stock entries.
+    """Continuous qualified stock observation, with a bounded reference lifetime.
 
-    A candidate must survive for confirm_sec *and* avoid deteriorating while it
-    waits. This is deliberately lightweight: it confirms price progress and
-    rejects strongly negative micro/relative/sector context without inventing a
-    second independent trading strategy.
+    Waiting for progress does not restart elapsed eligibility. Invalid data,
+    context, strategy changes and interrupted qualification reset the state.
+    Repeated polling of the same market quote is not a new observation.
     """
 
     def __init__(self):
         self.candidates = {}
+        self.details = {}
 
-    def ready(
-        self,
-        symbol,
-        strategy,
-        eligible,
-        now,
-        confirm_sec=20,
-        *,
-        price=None,
-        min_progress_bps=1.0,
-        micro=0.0,
-        relative=0.0,
-        sector_ok=True,
-    ):
+    def reset(self, symbol, reason="RESET"):
+        self.candidates.pop(symbol, None)
+        self.details[symbol] = {"ready": False, "reason": reason}
+
+    def clear(self):
+        self.candidates.clear()
+        self.details.clear()
+
+    def retain(self, symbols):
+        keep = set(symbols)
+        for mapping in (self.candidates, self.details):
+            for sym in list(mapping):
+                if sym not in keep:
+                    mapping.pop(sym, None)
+
+    def ready(self, symbol, strategy, eligible, now, confirm_sec=20, *,
+              price=None, min_progress_bps=1.0, micro=0.0, relative=0.0,
+              sector_ok=True, quote_time=None, quote_age_limit=20.0):
+        import math
+        from trade_health import stamp
+
         if not eligible:
-            self.candidates.pop(symbol, None)
+            self.reset(symbol, "NOT_QUALIFIED")
             return False
-
         try:
-            px = float(price or 0.0)
-        except Exception:
-            px = 0.0
-        try:
-            micro_v = float(micro or 0.0)
-        except Exception:
-            micro_v = 0.0
-        try:
-            relative_v = float(relative or 0.0)
-        except Exception:
-            relative_v = 0.0
+            now, px, confirm = float(now), float(price), float(confirm_sec)
+            required = 0.0 if str(strategy).lower() == "meanrev" else max(0.0, float(min_progress_bps))
+            micro_v, relative_v = float(micro), float(relative)
+            age_limit = float(quote_age_limit)
+            if not all(math.isfinite(x) for x in (now, px, confirm, required, micro_v, relative_v, age_limit)):
+                raise ValueError("nonfinite confirmation input")
+            if px <= 0 or confirm < 0 or age_limit <= 0:
+                raise ValueError("invalid confirmation input")
+        except (TypeError, ValueError, OverflowError):
+            self.reset(symbol, "INVALID_INPUT")
+            return False
+        qt = stamp(quote_time)
+        if qt is None or not -2 <= now-qt <= age_limit:
+            self.reset(symbol, "QUOTE_NOT_FRESH")
+            return False
+        if not sector_ok or micro_v < -4.0 or relative_v < -5.0:
+            self.reset(symbol, "ADVERSE_CONTEXT")
+            return False
 
         prior = self.candidates.get(symbol)
-        stale_after = max(180.0, float(confirm_sec) * 3.0)
-        if not prior or prior.get("strategy") != strategy or now - float(prior.get("last_seen", now)) > stale_after:
-            self.candidates[symbol] = {
-                "strategy": strategy,
-                "first_seen": now,
-                "last_seen": now,
-                "first_price": px,
-            }
-            return float(confirm_sec) <= 0.0
+        max_lifetime = max(180.0, confirm * 3.0)
+        reset_reason = None
+        if prior is None:
+            reset_reason = "NEW_CANDIDATE"
+        elif prior["strategy"] != strategy or prior["confirm_sec"] != confirm or prior["required_bps"] != required:
+            reset_reason = "STRATEGY_OR_SETTINGS_CHANGED"
+        elif not 0 <= now-prior["last_seen"] <= min(age_limit, max_lifetime):
+            reset_reason = "OBSERVATION_GAP"
+        elif qt < prior["last_quote"]:
+            reset_reason = "QUOTE_TIME_REVERSED"
+        elif now-prior["first_seen"] >= max_lifetime:
+            reset_reason = "REFERENCE_EXPIRED"
+        if reset_reason:
+            prior = {"strategy": strategy, "first_seen": now, "last_seen": now,
+                     "first_price": px, "first_quote": qt, "last_quote": qt,
+                     "confirm_sec": confirm, "required_bps": required, "distinct_quotes": 1,
+                     "last_reset": reset_reason}
+            self.candidates[symbol] = prior
+        else:
+            prior["last_seen"] = now
+            if qt > prior["last_quote"]:
+                prior["distinct_quotes"] += 1
+                prior["last_quote"] = qt
 
-        prior["last_seen"] = now
-        first_price = float(prior.get("first_price") or px or 0.0)
-        age = max(0.0, now - float(prior.get("first_seen", now)))
-        if age < float(confirm_sec):
-            return False
-
-        # Trend/scalp/event entries should show at least a tiny amount of price
-        # follow-through. Mean reversion only requires that the candidate has
-        # stopped deteriorating.
-        progress_bps = 0.0
-        if first_price > 0 and px > 0:
-            progress_bps = (px / first_price - 1.0) * 10000.0
-        required = 0.0 if str(strategy).lower() == "meanrev" else float(min_progress_bps)
-
-        context_ok = bool(sector_ok) and micro_v >= -4.0 and relative_v >= -5.0
-        if not context_ok or progress_bps < required:
-            # Keep the candidate alive briefly, but move the reference forward
-            # so a later genuine confirmation can still pass.
-            if px > 0:
-                prior["first_price"] = px
-            prior["first_seen"] = now
-            return False
-        return True
+        age = now-prior["first_seen"]
+        progress = (px/prior["first_price"]-1.0)*10000.0
+        if age < confirm:
+            reason = "WAIT_DURATION"
+        elif confirm > 0 and (prior["distinct_quotes"] < 2 or qt <= prior["first_quote"]):
+            reason = "WAIT_NEW_QUOTE"
+        elif progress + 1e-9 < required:
+            # Do not discard already accumulated eligible duration just because
+            # the required move occurs between arbitrary timer boundaries.
+            reason = "WAIT_PRICE_PROGRESS"
+        else:
+            reason = "CONFIRMED"
+        ready = reason == "CONFIRMED"
+        self.details[symbol] = {
+            "ready": ready, "reason": reason, "strategy": strategy,
+            "age_sec": round(age, 3), "required_sec": confirm,
+            "remaining_sec": round(max(0.0, confirm-age), 3),
+            "progress_bps": round(progress, 4), "required_bps": required,
+            "distinct_quotes": prior["distinct_quotes"],
+            "last_reset": prior["last_reset"], "quote_age_sec": round(now-qt, 3),
+        }
+        return ready
