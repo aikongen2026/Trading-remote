@@ -2787,7 +2787,7 @@ def main() -> None:
                             elif qty < 1:
                                 st["action"] = "SIZE_TOO_SMALL"
                             else:
-                                if not entry_control_allows(safe_read_json(CONTROL_PATH, {}), "STOCK", market_mode):
+                                if not entry_control_allows(safe_read_json(CONTROL_PATH, {}), "STOCK", market_mode, research_entry=profit_plan is not None and profit_plan.entry_policy != "strict"):
                                     st["action"] = "WAIT_CONTROL_CHANGED"
                                     symbols_state[sym] = st
                                     continue
@@ -3335,7 +3335,7 @@ def main() -> None:
                                 elif crypto_position_count >= crypto_max_positions:
                                     st["action"] = "MAX_CRYPTO_POSITIONS"
                                 else:
-                                    if not entry_control_allows(safe_read_json(CONTROL_PATH, {}), "CRYPTO", market_mode):
+                                    if not entry_control_allows(safe_read_json(CONTROL_PATH, {}), "CRYPTO", market_mode, research_entry=profit_plan is not None and profit_plan.entry_policy != "strict"):
                                         st["action"] = "WAIT_CONTROL_CHANGED"
                                         symbols_state[sym] = st
                                         continue
@@ -3346,10 +3346,14 @@ def main() -> None:
                                     notional = float(profit_plan.notional_usd) if profit_engine_enabled and profit_plan is not None else crypto_notional_usd
                                     if crypto_tier == 2:
                                         notional *= crypto_tier2_notional_factor
+                                    if not math.isfinite(notional) or notional < 10.0:
+                                        st["action"] = "SIZE_TOO_SMALL"
+                                        symbols_state[sym] = st
+                                        continue
                                     from execution_guard import make_client_order_id as _make_cid
                                     entry_cid = _make_cid("tbe-", "CRYPTO", sym)
                                     execution_guard.block_entry("CRYPTO", sym, "entry_submitting", entry_cid)
-                                    api.submit_notional_order(sym, "buy", notional, tif="gtc", order_type="market", client_order_id=entry_cid)
+                                    entry_response = api.submit_notional_order(sym, "buy", notional, tif="gtc", order_type="market", client_order_id=entry_cid)
                                     execution_guard.block_entry("CRYPTO", sym, "entry_submitted", entry_cid)
                                     plan_to_save = profit_plan.to_dict() if profit_plan is not None else {
                                         "take_profit_pct": crypto_take_profit_pct, "stop_loss_pct": crypto_stop_loss_pct,
@@ -3359,7 +3363,8 @@ def main() -> None:
                                     plan_to_save["notional_usd"] = notional
                                     plan_to_save["crypto_tier"] = crypto_tier
                                     plan_to_save.update({"broker_bracket": False, "created_at": utc_now_iso(), "strategy": crypto_strategy_mode,
-                                                         "entry_client_order_id": entry_cid})
+                                                         "entry_client_order_id": entry_cid, "order_id": (entry_response or {}).get("id"),
+                                                         "entry_filled_at": (entry_response or {}).get("filled_at")})
                                     trade_plans[k] = plan_to_save
                                     save_trade_plans(trade_plans)
                                     popup_trade(f"CRYPTO BUY {sym} ${notional:.0f}")
