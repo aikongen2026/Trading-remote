@@ -188,8 +188,11 @@ def paper_stock_research_selection(rows, fraction=5/7):
     research = [(s, r) for s, r in positive if r[6] is not None
                 and r[6].allowed and r[6].entry_policy == "paper_stock_exploration"]
     # Prefer stronger estimates. Symbol tie-break makes equal scores deterministic.
-    research.sort(key=lambda item: (-item[1][6].expected_value_bps,
-                                    -item[1][6].score, item[0]))
+    def rank(item):
+        trace = item[1][0].get("debug", {}).get("rank_gate_trace", {})
+        executable = all(trace.get(k) for k in ("fresh", "spread_ok", "intel_ok"))
+        return (not executable, -item[1][6].expected_value_bps, -item[1][6].score, item[0])
+    research.sort(key=rank)
     selected = {s for s, _ in research[:max(0, target-len(strict))]}
     return selected, {"positive": len(positive), "target": target, "strict": len(strict),
                       "research_available": len(research), "research_selected": len(selected),
