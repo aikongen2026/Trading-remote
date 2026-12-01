@@ -166,6 +166,17 @@ class GlobalIntelligenceTests(unittest.TestCase):
         self.assertTrue(detail['world_evidence']['eligible'])
         self.assertIn(mode,{'event','meanrev','scalp'})
 
+    def test_stale_unrelated_proxy_does_not_disable_fresh_sector(self):
+        rows=[self.item(),self.item(source='b.example')]
+        fresh=self.now.isoformat()
+        stale=(self.now-timedelta(hours=4)).isoformat()
+        world=world_snapshot(rows,{'XLE':0.01,'BNO':0.02},fresh,{},self.now,
+                             market_times={'XLE':fresh,'BNO':stale})
+        self.assertTrue(event_route(world,'ENERGY',self.now)['eligible'])
+        self.assertIsNone(world['proxies']['BNO']['return'])
+        self.assertIsNotNone(world['proxies']['XLE']['return'])
+        self.assertFalse(event_route(world,'ENERGY',self.now+timedelta(minutes=16))['eligible'])
+
 
 if __name__ == '__main__':
     unittest.main()
