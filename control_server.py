@@ -2414,7 +2414,7 @@ HTML = r"""\n<!doctype html>
     }
     .ordersDetails summary{height:auto !important;min-height:36px !important;cursor:pointer}
     .hudRailActual{
-      pointer-events:auto !important;box-sizing:border-box !important;
+      display:flex !important;pointer-events:auto !important;box-sizing:border-box !important;
       left:8px !important;top:10px !important;bottom:10px !important;
       width:48px !important;padding:7px 5px !important;gap:7px !important;
       overflow-y:auto !important;overflow-x:hidden !important;overscroll-behavior:contain;
