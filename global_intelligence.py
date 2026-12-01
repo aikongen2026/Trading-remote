@@ -191,12 +191,18 @@ def cluster_events(items, now=None):
     return output[:80]
 
 
-def world_snapshot(items, returns, market_asof, source_health, now=None):
+def world_snapshot(items, returns, market_asof, source_health, now=None, market_times=None):
     now = now or datetime.now(UTC)
     events = cluster_events(items, now)
     stamp = dt(market_asof)
     market_fresh = stamp is not None and 0 <= (now-stamp).total_seconds() <= 900
-    sectors = {g: {"hypothesis": 0.0, "reaction": returns.get(etf) if market_fresh else None, "benchmark": etf}
+    def data_fresh(symbol):
+        at = dt(market_times.get(symbol)) if market_times is not None else stamp
+        return bool(at and 0 <= (now-at).total_seconds() <= 900)
+    def asof(symbol):
+        return market_times.get(symbol) if market_times is not None else market_asof
+    sectors = {g: {"hypothesis": 0.0, "reaction": returns.get(etf) if data_fresh(etf) else None,
+                   "benchmark": etf, "market_asof": asof(etf)}
                for g, etf in {"ENERGY":"XLE", "TECH":"XLK", "BANKS":"XLF", "AIRLINES":"XLI", "DEFENSE":"XLI", "MATERIALS":"XLB", "CONSUMER_DISCRETIONARY":"XLY", "RATES":"TLT", "GOLD":"GLD"}.items()}
     for e in events:
         for g, impact in e["impacts"].items():
@@ -208,7 +214,7 @@ def world_snapshot(items, returns, market_asof, source_health, now=None):
     return {"version": "5.0", "mode": "PAPER/SIM", "asof": now.isoformat(), "interval_sec": WORLD_INTERVAL,
             "market_asof": market_asof, "market_fresh": market_fresh,
             "events": events[:30], "sectors": sectors,
-            "proxies": {s: {"underlying": label, "data_label": note, "kind": "ETF_PROXY", "return": returns.get(s) if market_fresh else None, "asof": market_asof}
+            "proxies": {s: {"underlying": label, "data_label": note, "kind": "ETF_PROXY", "return": returns.get(s) if data_fresh(s) else None, "asof": asof(s)}
                         for s, (label, note) in PROXIES.items()},
             "unavailable": {"ULSD": "NO_LICENSED_QUOTE", "10Y_YIELD": "NO_DIRECT_QUOTE", "DXY": "PROXY_ONLY", "VIX": "PROXY_ONLY", "crack_spread": "NOT_INFERRED"},
             "crypto": {"events": [e for e in events if "CRYPTO" in e["impacts"]][:10], "note": "Independent crypto quotes/spread/cost/risk gates required"},
@@ -220,6 +226,8 @@ def event_route(world, group, now=None):
     now = now or datetime.now(UTC)
     at = dt(world.get("asof"))
     sector = world.get("sectors", {}).get(group, {})
+    reaction_at = dt(sector.get("market_asof"))
+    reaction_fresh = reaction_at and 0 <= (now-reaction_at).total_seconds() <= 900
     confirmed = any(e.get("corroborated") and e.get("confidence", 0) >= 0.6 and e.get("freshness", 0) >= 0.5 and e.get("impacts", {}).get(group, 0) > 0 for e in world.get("events", []))
-    allowed = bool(at and 0 <= (now-at).total_seconds() <= 1200 and world.get("market_fresh") and sector.get("reaction_confirmed") and sector.get("hypothesis", 0) > 0 and confirmed)
+    allowed = bool(at and 0 <= (now-at).total_seconds() <= 1200 and reaction_fresh and sector.get("reaction_confirmed") and sector.get("hypothesis", 0) > 0 and confirmed)
     return {"eligible": allowed, "reason": "CORROBORATED_REACTION" if allowed else "WAIT_EVIDENCE", "group": group, "asof": world.get("asof")}

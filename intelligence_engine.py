@@ -408,6 +408,7 @@ class IntelligenceEngine:
         self.world = {}
         self.extra_calendar = []
         self.market_asof = ""
+        self.market_times = {}
         self.world_http_cache = {}
         self.world_retry = {}
         self.items: Deque[NewsItem] = deque(maxlen=600)
@@ -1156,7 +1157,7 @@ class IntelligenceEngine:
         with self.lock:
             self.world = world_snapshot([asdict(x) for x in self.items],
                                         dict(self.regime_returns), self.market_asof,
-                                        self.source_health)
+                                        self.source_health, market_times=dict(self.market_times))
             self.world["calendar"] = sorted(
                 [{"at": d.isoformat(), "name": n, "source": "BLS"} for d, n in self.macro_events[:20]]
                 + list(self.extra_calendar), key=lambda e: e["at"])[:30]
@@ -1393,6 +1394,7 @@ class IntelligenceEngine:
             start = end - timedelta(days=3)
             bars = self.api.bars(proxies, "5Min", 50, start.isoformat(), end.isoformat(), self.cfg.stock_feed)
             ret: Dict[str, float] = {}
+            market_times = {}
             for sym in proxies:
                 arr = bars.get(sym) or []
                 arr = [x for x in arr if parse_ts(x.get("t")) and parse_ts(x.get("t"))+timedelta(minutes=5) <= end]
@@ -1400,6 +1402,7 @@ class IntelligenceEngine:
                 if len(vals) >= 2:
                     base = vals[-min(13, len(vals))]
                     ret[sym] = pct(base, vals[-1])
+                    market_times[sym] = (parse_ts(arr[-1]["t"])+timedelta(minutes=5)).isoformat()
             score = 50.0
             score += clamp(ret.get("SPY", 0) * 1600, -10, 10)
             score += clamp(ret.get("QQQ", 0) * 1200, -8, 8)
@@ -1424,10 +1427,8 @@ class IntelligenceEngine:
             else:
                 self.regime_label = "NEUTRAL"
             self.regime_returns = ret
-            from outcome_marking import parse_utc
-            completed = [parse_utc(a.get("t"))+timedelta(minutes=5) for arr in bars.values() for a in arr[-2:-1] if parse_utc(a.get("t"))]
-            completed = [t for t in completed if t is not None and t <= end]
-            self.market_asof = min(completed).isoformat() if completed else ""
+            self.market_times = market_times
+            self.market_asof = max(market_times.values(), default="")
             self.source_health["market_regime"] = "OK"
         except Exception as exc:
             self.source_health["market_regime"] = f"ERR:{type(exc).__name__}"
