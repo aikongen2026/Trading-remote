@@ -175,6 +175,27 @@ def rank_gate_summary(symbols_state):
     return {"positive_flat_stocks": positive, "independent_failures": dict(failures),
             "first_actions": dict(first), "by_strategy": {k:dict(v) for k,v in strategies.items()}}
 
+def paper_stock_research_selection(rows, fraction=5/7):
+    """Target 45/63 positive signals without replacing hard execution gates.
+
+    Strict passes never lose admission. Rank only plans already permitted by
+    the bounded research policy. No fabricated positives, no order quota.
+    """
+    positive = [(s, r) for s, r in rows.items()
+                if r[4] > 0 and float(r[0].get("pos_qty") or 0) <= 0]
+    target = math.ceil(len(positive) * fraction)
+    strict = [(s, r) for s, r in positive if r[6] is not None and r[6].strict_allowed]
+    research = [(s, r) for s, r in positive if r[6] is not None
+                and r[6].allowed and r[6].entry_policy == "paper_stock_exploration"]
+    # Prefer stronger estimates. Symbol tie-break makes equal scores deterministic.
+    research.sort(key=lambda item: (-item[1][6].expected_value_bps,
+                                    -item[1][6].score, item[0]))
+    selected = {s for s, _ in research[:max(0, target-len(strict))]}
+    return selected, {"positive": len(positive), "target": target, "strict": len(strict),
+                      "research_available": len(research), "research_selected": len(selected),
+                      "admission_shortfall": max(0, target-len(strict)-len(selected))}
+
+
 def edge_admission_summary(symbols_state):
     """Compare strict and actual admission, without conflating admission with orders."""
     result = {}
