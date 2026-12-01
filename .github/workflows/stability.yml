@@ -17,7 +17,7 @@ jobs:
       - run: python -m pip install -r requirements-dev.txt
       - run: bash scripts/check-paper.sh
   dashboard:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
@@ -25,5 +25,5 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements-dev.txt
-      - run: python -m playwright install --with-deps chromium
+      - run: python -m playwright install --with-deps --only-shell chromium
       - run: python browser/test_dashboard.py -v

@@ -22,13 +22,13 @@ Bruk Python 3.12 for utvikling, Node.js 22 for JavaScript-kontrollene og Bash fo
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements-dev.txt
-python -m playwright install --with-deps chromium
+python -m playwright install --with-deps --only-shell chromium
 bash scripts/check-paper.sh
 python browser/test_dashboard.py -v
 python scripts/dev_dashboard.py
 ```
 
-Åpne http://127.0.0.1:5050 og sjekk `/healthz` og `/api/status`. Bruk `--port` for å endre port. Nettlesertesten starter dashboardet selv og verifiserer PC- og mobilprofil i Chromium. `CHROMIUM_EXECUTABLE` kan peke på en installert Chromium.
+Åpne http://127.0.0.1:5050 og sjekk `/healthz` og `/api/status`. Bruk `--port` for å endre port. Nettlesertesten starter dashboardet selv og verifiserer PC- og mobilprofil i Chromium. `CHROMIUM_EXECUTABLE` kan peke på en installert Chromium. Nettleserjobben i GitHub bruker Ubuntu 24.04.
 
 Det lokale dashboardet starter bare webdelen på loopback, dropper arvede miljøvariabler, sperrer utgående nettverk og skriveforespørsler og bruker en midlertidig tilstandsmappe. Testskriptet starter med tomt miljø, en egen midlertidig mappe og PAPER/SIM-innstillinger. Det avviser konfigurasjonsfiler som kan inneholde meglernøkler. Testene bruker simulerte svar og lokale testdata.
 
