@@ -1511,6 +1511,18 @@ def recent_group_stop_count(orders: List[Dict[str, Any]], group: str, window_sec
 # ----------------------------
 # Data cache
 # ----------------------------
+def normalized_signal_context(closes, fast_sma, slow_sma, mom_n):
+    """Score inputs in dimensionless returns; no signal or threshold changes."""
+    f = sma(closes, fast_sma)
+    s = sma(closes, slow_sma)
+    mom = momentum_score(closes, mom_n)
+    slope = slope_pct_of_sma(closes, fast_sma, lookback=3)
+    last = pct_change(closes[-2], closes[-1]) if len(closes) >= 2 else None
+    return {k: None if v is None else round(v, 6) for k, v in {
+        "fast_sma": f, "slow_sma": s, "mom": mom, "slope_pct": slope, "last_move_pct": last,
+    }.items()}
+
+
 def stock_signal_for_strategy(effective_strategy, closes, price, fast_sma, slow_sma,
                               hype_mom_n, min_mom_pct, min_move_pct, min_slope_pct, min_abs_slope):
     """Pure signal calculation shared by opportunity ranking and execution."""
@@ -1518,9 +1530,11 @@ def stock_signal_for_strategy(effective_strategy, closes, price, fast_sma, slow_
     sig = 0
     if effective_strategy == "cross":
         sig = crossover_signal(closes, fast_sma, slow_sma)
+        debug.update(normalized_signal_context(closes, fast_sma, slow_sma, hype_mom_n))
     elif effective_strategy == "trend":
         tsig = trend_state(closes, fast_sma, slow_sma)
         sig = int(tsig or 0)
+        debug.update(normalized_signal_context(closes, fast_sma, slow_sma, hype_mom_n))
     elif effective_strategy == "meanrev":
         sig, dbg = mean_reversion_signal(closes, price)
         debug.update(dbg)
@@ -1536,6 +1550,10 @@ def stock_signal_for_strategy(effective_strategy, closes, price, fast_sma, slow_
         slp = slope_of_sma(closes, fast_sma, lookback=3)
         debug["mom"] = None if mom is None else round(mom, 6)
         debug["slope_fast_sma"] = None if slp is None else round(slp, 6)
+        # Keep the configured absolute-price Hype signal gate unchanged;
+        # pass a dimensionless slope to the shared intelligence score.
+        _slope_pct = slope_pct_of_sma(closes, fast_sma, lookback=3)
+        debug["slope_pct"] = None if _slope_pct is None else round(_slope_pct, 6)
         base = int(tsig or 0)
         last_move = pct_change(closes[-2], closes[-1]) if len(closes) >= 2 else 0.0
         debug["last_move_pct"] = round(last_move, 6)
@@ -3004,16 +3022,11 @@ def main() -> None:
                                 symbols_state[sym] = st
                                 continue
 
-                            if crypto_strategy_mode == "cross":
-                                sig = crossover_signal(closes, fast_sma, slow_sma)
-                            elif crypto_strategy_mode == "trend":
-                                sig = int(trend_state(closes, fast_sma, slow_sma) or 0)
-                            else:
-                                sig, dbg = scalp_signal(
-                                    closes, st.get("price"), fast_sma, slow_sma, hype_mom_n,
-                                    min_mom_pct, min_move_pct, min_slope_pct,
-                                )
-                                st["debug"].update(dbg)
+                            sig, dbg = stock_signal_for_strategy(
+                                crypto_strategy_mode, closes, st.get("price"), fast_sma, slow_sma,
+                                hype_mom_n, min_mom_pct, min_move_pct, min_slope_pct, min_abs_slope,
+                            )
+                            st["debug"].update(dbg)
                             st["signal"] = sig
 
                             crypto_tier = 1 if symbol_key(sym) in crypto_tier1_symbols else 2
