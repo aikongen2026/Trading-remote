@@ -2339,31 +2339,107 @@ HTML = r"""\n<!doctype html>
         overflow:auto !important;
       }
     }
-    /* V4.14: nine KPI cards and SIM details need intrinsic row heights. */
+    /* Intrinsic dashboard layout: no fixed-height cards or inaccessible overlay. */
+    html,body{
+      width:100% !important;max-width:100% !important;
+      height:auto !important;min-height:100% !important;
+      overflow-x:hidden !important;overflow-y:auto !important;
+    }
+    .wrap{
+      display:flex !important;flex-direction:column !important;
+      box-sizing:border-box !important;
+      width:calc(100% - 64px) !important;max-width:none !important;
+      min-width:0 !important;height:auto !important;min-height:100vh !important;
+      margin:0 0 0 64px !important;padding:10px 14px 24px 4px !important;
+      gap:10px !important;overflow:visible !important;
+    }
+    .wrap>*{min-width:0;max-width:100%;flex-shrink:0}
+    .topbar{
+      display:flex !important;flex-wrap:wrap !important;align-items:center !important;
+      height:auto !important;min-height:86px !important;overflow:visible !important;
+      margin:0 !important;gap:10px !important;
+    }
+    .brand,.brandCopy,.brandTitleRow,.navActions{min-width:0 !important;max-width:100% !important}
+    .brandTitleRow,.navActions{flex-wrap:wrap !important}
+    .navActions{margin-right:0 !important;position:relative !important;z-index:6 !important}
+    .headerTagline{display:none !important}
+    .headerHeroArt,.headerHeroArt *,body:before,.wrap:before{pointer-events:none !important}
+    .headerHeroArt{overflow:hidden !important;max-width:100% !important}
+    .kpiStrip{
+      height:auto !important;min-height:0 !important;margin:0 !important;
+      grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr)) !important;
+      grid-auto-rows:auto !important;gap:8px !important;align-items:stretch !important;
+    }
+    .kpiCard{height:auto !important;min-height:84px !important;min-width:0 !important;overflow-wrap:anywhere}
+    .kpiCard:after,.kpiCard:before{pointer-events:none !important}
+    .saxoKpi{grid-column:span 2;display:block !important}
     #saxoDetails{overflow-wrap:anywhere}
-    @media (min-width:1081px){
-      html,body{height:auto !important;overflow-y:auto !important}
-      .wrap{
-        display:grid !important;
-        width:calc(100vw - 60px) !important;
-        min-width:0 !important;
-        margin:0 0 0 58px !important;
-        height:auto !important;
-        min-height:100vh !important;
-        grid-template-rows:minmax(82px,9.5vh) auto minmax(330px,43vh) minmax(210px,30vh) 30px !important;
-        overflow:visible !important;
-      }
-      .kpiStrip{height:auto !important;grid-template-columns:repeat(7,minmax(0,1fr)) !important;grid-auto-rows:minmax(84px,auto) !important}
-      .kpiCard{height:auto !important;min-height:84px !important}
-      .saxoKpi{
-        grid-column:span 6;
-        display:grid;
-        grid-template-columns:160px minmax(0,1fr);
-        column-gap:16px;
-        align-content:center;
-      }
-      .saxoKpi .kpiHead,.saxoKpi .kpiValue{grid-column:1}
-      .saxoKpi #saxoDetails{grid-column:2;grid-row:1/span 2;align-self:center}
+    #saxoConnectLink{max-width:100%;white-space:normal}
+    .mainGrid{
+      display:grid !important;height:auto !important;min-height:0 !important;
+      grid-template-columns:minmax(0,1.05fr) minmax(0,1fr) minmax(220px,.65fr) !important;
+      align-items:start !important;gap:10px !important;margin:0 !important;
+    }
+    .mainGrid>.card,.sideCard,.sideRail,.ordersDetails{
+      height:auto !important;min-height:0 !important;max-height:none !important;
+      min-width:0 !important;overflow:visible !important;
+    }
+    .sideRail{grid-template-columns:minmax(0,1fr) !important;grid-template-rows:auto !important;align-content:start !important}
+    .card{height:auto !important;max-height:none !important;overflow:visible !important}
+    .cardTitle,.cardHead,.statusVal,.statusNotes,.profitDetails,.utilityBody{min-width:0;overflow-wrap:anywhere}
+    .statusItem,.statusItem.wide{grid-template-columns:minmax(85px,40%) minmax(0,1fr) !important;min-height:28px !important;height:auto !important}
+    .statusGrid{grid-template-columns:minmax(0,1fr) !important}
+    .utilityBody,.profitDetails{max-height:none !important;height:auto !important;overflow:visible !important}
+    .row,.filterArea,.tableHead{flex-wrap:wrap !important;min-width:0 !important}
+    .strategyRow{grid-template-columns:minmax(0,1fr) minmax(0,165px) !important}
+    .strategyRow select,.row input,.row button,.filterArea input{max-width:100% !important;min-width:0 !important}
+    .btn,.filterBtn{white-space:normal !important;overflow-wrap:anywhere;max-width:100%}
+    .heroControls{grid-template-columns:repeat(2,minmax(0,1fr)) !important}
+    .heroControls .danger{grid-column:1/-1}
+    .tableCard{
+      display:block !important;height:auto !important;min-height:0 !important;
+      overflow:visible !important;margin:0 !important;
+    }
+    .tableCard>.tableWrap,.ordersDetails .tableWrap,.card .tableWrap{
+      height:auto !important;max-height:min(60vh,560px) !important;
+      min-height:0 !important;max-width:100% !important;overflow:auto !important;
+      scrollbar-width:auto !important;scrollbar-color:#159edd #031321;
+      -webkit-overflow-scrolling:touch;
+    }
+    .symbolsTable{min-width:1120px !important;width:100% !important}
+    .symbolsTable th,.symbolsTable td{padding:7px 8px !important;line-height:1.3 !important}
+    .ordersDetails,.ordersDetails[open]{
+      position:static !important;inset:auto !important;height:auto !important;
+      min-height:0 !important;max-height:none !important;margin:0 !important;overflow:visible !important;
+    }
+    .ordersDetails summary{height:auto !important;min-height:36px !important;cursor:pointer}
+    .hudRailActual{
+      pointer-events:auto !important;box-sizing:border-box !important;
+      left:8px !important;top:10px !important;bottom:10px !important;
+      width:48px !important;padding:7px 5px !important;gap:7px !important;
+      overflow-y:auto !important;overflow-x:hidden !important;overscroll-behavior:contain;
+      scrollbar-width:thin;
+    }
+    .hudRailActual>div{flex:0 0 34px !important;min-height:34px !important;width:34px !important;cursor:pointer;pointer-events:auto !important}
+    .hudRailActual>div:focus-visible,.btn:focus-visible,.filterBtn:focus-visible,summary:focus-visible,select:focus-visible{outline:2px solid #8cf5ff !important;outline-offset:2px}
+    #hudQuickPanel{top:12px !important;bottom:auto !important;left:64px !important;max-height:calc(100vh - 24px) !important;max-height:calc(100dvh - 24px) !important;overflow:auto !important}
+    @media(max-width:1240px){
+      .mainGrid{grid-template-columns:repeat(2,minmax(0,1fr)) !important}
+      .sideRail{grid-column:1/-1 !important;grid-template-columns:repeat(2,minmax(0,1fr)) !important}
+    }
+    @media(max-width:850px){
+      .wrap{width:100% !important;margin:0 !important;padding:8px 10px 18px !important}
+      .hudRailActual{position:sticky !important;top:0 !important;left:auto !important;bottom:auto !important;width:auto !important;height:auto !important;max-height:none !important;flex-direction:row !important;justify-content:flex-start !important;margin:0 8px !important;overflow-x:auto !important;overflow-y:hidden !important}
+      #hudQuickPanel{left:10px !important;top:64px !important;width:min(460px,calc(100% - 20px)) !important;max-height:calc(100dvh - 76px) !important}
+      .mainGrid{grid-template-columns:minmax(0,1fr) !important}
+      .sideRail{grid-column:auto !important;grid-template-columns:repeat(2,minmax(0,1fr)) !important}
+    }
+    @media(max-width:480px){
+      .kpiStrip{grid-template-columns:repeat(2,minmax(0,1fr)) !important}
+      .saxoKpi{grid-column:1/-1 !important}
+      .heroControls,.strategyRow,.sideRail{grid-template-columns:minmax(0,1fr) !important}
+      .heroControls .danger{grid-column:auto}
+      .statusItem,.statusItem.wide{grid-template-columns:minmax(80px,38%) minmax(0,1fr) !important}
     }
 </style>
 </head>
