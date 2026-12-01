@@ -57,7 +57,7 @@ class GlobalIntelligenceTests(unittest.TestCase):
         self.assertFalse(result[0]['corroborated'])
 
     def test_independent_origins_corroborate_without_amplifying_copies(self):
-        rows = [self.item(), self.item(source='b.example')]
+        rows = [self.item(), self.item('OPEC ministers approve oil production cut', source='b.example')]
         one = world_snapshot(rows, {'XLE': 0.01}, self.now.isoformat(), {}, self.now)
         many = world_snapshot(rows*30, {'XLE': 0.01}, self.now.isoformat(), {}, self.now)
         self.assertTrue(one['events'][0]['corroborated'])
@@ -65,7 +65,7 @@ class GlobalIntelligenceTests(unittest.TestCase):
         self.assertTrue(event_route(one, 'ENERGY', self.now)['eligible'])
 
     def test_stale_future_or_contradictory_reaction_cannot_route(self):
-        rows = [self.item(), self.item(source='b.example')]
+        rows = [self.item(), self.item('OPEC ministers approve oil production cut', source='b.example')]
         for move, stamp in ((-0.01, self.now), (0.01, self.now-timedelta(hours=2))):
             world = world_snapshot(rows, {'XLE':move}, stamp.isoformat(), {}, self.now)
             self.assertFalse(event_route(world, 'ENERGY', self.now)['eligible'])
@@ -156,18 +156,19 @@ class GlobalIntelligenceTests(unittest.TestCase):
         with patch.object(IntelligenceEngine,'_start_news_stream'), patch.object(IntelligenceEngine,'_start_market_streams'):
             engine=IntelligenceEngine(SimpleNamespace(),SimpleNamespace(stock_feed='iex'),self.temp.name,['XOM','DAL'],[])
         self.addCleanup(engine.close)
-        for source in ('a.example','b.example'):
-            self.assertTrue(engine.ingest(source,'OPEC oil production cut',url='https://'+source+'/story',ts=self.now.isoformat()))
+        for source, title in (('a.example', 'OPEC announces oil production cut'),
+                              ('b.example', 'OPEC ministers approve oil production cut')):
+            self.assertTrue(engine.ingest(source,title,url='https://'+source+'/story',ts=self.now.isoformat()))
         engine._recompute_news_scores()
         self.assertGreater(engine.news_score('XOM'),0)
         self.assertLess(engine.news_score('DAL'),0)
-        engine.world=world_snapshot([self.item(),self.item(source='b.example')],{'XLE':0.01},self.now.isoformat(),{},self.now)
+        engine.world=world_snapshot([self.item(),self.item('OPEC ministers approve oil production cut', source='b.example')],{'XLE':0.01},self.now.isoformat(),{},self.now)
         mode,detail=AdaptiveRouter(engine).route('XOM')
         self.assertTrue(detail['world_evidence']['eligible'])
         self.assertIn(mode,{'event','meanrev','scalp'})
 
     def test_stale_unrelated_proxy_does_not_disable_fresh_sector(self):
-        rows=[self.item(),self.item(source='b.example')]
+        rows=[self.item(),self.item('OPEC ministers approve oil production cut', source='b.example')]
         fresh=self.now.isoformat()
         stale=(self.now-timedelta(hours=4)).isoformat()
         world=world_snapshot(rows,{'XLE':0.01,'BNO':0.02},fresh,{},self.now,

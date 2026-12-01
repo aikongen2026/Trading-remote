@@ -158,6 +158,10 @@ def compact_status(status):
     if 'world' in intel:
         world = dict(intel['world'])
         world.pop('source_register', None)
+        # Routine dashboard polling carries the newest source diagnostics once.
+        # The complete frozen world snapshot remains in the decision journal.
+        if 'source_diagnostics' in intel:
+            world.pop('source_diagnostics', None)
         world['events'] = list(world.get('events', []))[:12]
         intel['world'] = world
     out['intelligence'] = intel

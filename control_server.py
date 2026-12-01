@@ -2442,6 +2442,7 @@ HTML = r"""\n<!doctype html>
       .statusItem,.statusItem.wide{grid-template-columns:minmax(80px,38%) minmax(0,1fr) !important}
     }
 </style>
+<link rel="stylesheet" href="/static/world-intelligence.css?v={{ build_id }}">
 </head>
 <body>
 <!-- FORSLAG4-ACTUAL-HUD -->
@@ -2563,7 +2564,6 @@ HTML = r"""\n<!doctype html>
         <div class="statusItem"><div class="statusLabel">Siste utførte ordre (UTC)</div><div id="st_last_fill" class="statusVal small">-</div></div>
         <div class="statusItem wide"><div class="statusLabel">Siste ordre</div><div id="lastOrderId" class="statusVal mono small lastId">-</div></div>
       </div>
-      <details id="worldPanel" style="margin-top:16px;max-width:100%;overflow-wrap:anywhere"><summary>Verdenssituasjon · Global Market Intelligence V5</summary><div id="worldStatus" class="sub"></div><div id="worldSources"></div><div id="worldSectors"></div><div id="worldEvents"></div><div id="worldProxies"></div><div id="worldCalendar"></div><div id="worldCrypto"></div><p class="sub">Hypoteser og proxydata. Ordrestatus vises separat. PAPER/SIM; risikogrenser og stoploss gjelder.</p></details>
       <div id="st_notes" class="muted statusNotes"></div>
     </section>
 
@@ -2587,6 +2587,35 @@ HTML = r"""\n<!doctype html>
       </section>
     </aside>
   </main>
+
+  <section class="card worldCard" aria-label="Verdenssituasjon">
+    <details id="worldPanel" open>
+      <summary>Verdenssituasjon · Global Market Intelligence V5.1</summary>
+      <div id="worldStatus" class="worldNotice" role="status">Venter på analyse…</div>
+      <div id="worldCoverage" class="worldCoverage"></div>
+      <p id="worldExplanation"></p>
+      <h3>Sektorer · nyhetsvurdering og faktisk kursendring</h3>
+      <div id="worldSectors" class="worldSectorGrid"></div>
+      <h3>Relevante hendelser og kildegrunnlag</h3>
+      <div id="worldEvents" class="worldEventGrid"></div>
+      <details class="worldDetail"><summary id="worldSourceSummary">Kildestatus</summary>
+        <p>«Nye» er saker lagt til etter duplikatkontroll. Null nye saker betyr ikke at kilden er nede. En tilkoblet strøm alene bekrefter heller ikke ferskt innhold.</p>
+        <div id="worldSources"></div>
+      </details>
+      <details class="worldDetail"><summary>Råvarer og markedsfond</summary>
+        <p>Kursene gjelder fond som følger markedet. Direkte dieselpris (ULSD) og raffinerimargin er ikke tilgjengelige.</p>
+        <div id="worldProxies" class="worldProxyGrid"></div>
+      </details>
+      <details class="worldDetail"><summary>Krypto · egen analyse</summary><div id="worldCrypto" class="worldProxyGrid"></div></details>
+      <details class="worldDetail"><summary>Kommende økonomiske hendelser</summary>
+        <p>BLS, FOMC og EIA. Resultatkalender for selskaper er ikke tilgjengelig.</p><ul id="worldCalendar" class="worldCalendar"></ul>
+      </details>
+      <details class="worldDetail"><summary>Offisielle meldinger med publiseringsdato</summary>
+        <p>Disse meldingene har dato uten verifisert klokkeslett. De vises som bakgrunn og brukes ikke til å øke kjøpsscoren.</p><div id="worldDatedContext" class="worldEventGrid"></div>
+      </details>
+      <p class="worldFooter">Dette er hypoteser basert på tilgjengelige kilder. Nyhetsscore er ikke sannsynlighet for gevinst. PAPER/SIM · eksisterende risikogrenser og stoploss gjelder.</p>
+    </details>
+  </section>
 
   <section class="card" style="grid-column:1/-1">
       <details ontoggle="if(this.open)showResearch()">
@@ -2621,6 +2650,7 @@ HTML = r"""\n<!doctype html>
     <div class="tableWrap"><table><thead><tr><th>Tid</th><th>Symbol</th><th>Side</th><th>Qty/notional</th><th>Type</th><th>Status</th><th>ID</th></tr></thead><tbody id="tblOrders"></tbody></table></div>
   </details>
 </div>
+<script src="/static/world-intelligence.js?v={{ build_id }}"></script>
 <script>
 let installPrompt=null, alertsEnabled=false,symbolFilter='all';
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();installPrompt=e;document.getElementById('installBtn').style.display='inline-block';});
@@ -2737,9 +2767,13 @@ function hudNavigate(target){
       if(stale.length)add('Utdaterte symboler',stale.map(([sym,x])=>sym+' ('+(x.debug?.quote_age_sec??'?')+' s)').join(', '),'warn');
       add('Krypto: gamle kursbarer',symbols.length?oldBars.length+' av '+symbols.length:'Ikke målt',!symbols.length||oldBars.length?'warn':'ok');
       add('Status',st.engine_state,st.engine_state==='RUNNING'?'ok':'warn');
-      const degraded=Object.entries({GDELT:health.gdelt,SEC:health.sec}).filter(([key,value])=>String(value||'').startsWith('DEGRADED'));
+      const degraded=Object.entries(health).filter(([key,value])=>/DEGRADED|ERR|CONFIG_REQUIRED/.test(String(value||'')));
+      const configuration=degraded.filter(([key,value])=>/CONTACT_REQUIRED|CONFIG_REQUIRED/.test(String(value||'')));
+      const retryable=degraded.filter(([key,value])=>!/CONTACT_REQUIRED|CONFIG_REQUIRED/.test(String(value||'')));
       const notes=[];
-      if(degraded.length)notes.push('Eksterne datakilder har feil og forsøkes automatisk på nytt etter pause. Nyhetsscoren nedvekter usikre kilder.');
+      if(configuration.length)notes.push('Kildeoppsett mangler for '+configuration.map(([key])=>key).join(', ')+'. Dette krever konfigurasjon og løses ikke ved å vente.');
+      if(retryable.length)notes.push('Midlertidige kildefeil: '+retryable.map(([key])=>key).join(', ')+'. Nye forsøk styres per kilde. Se kildestatus i Verdenssituasjon for tidspunkt og datagrunnlag.');
+      if(!degraded.length)notes.push('Ingen rapporterte kildefeil. Antall nye saker og innholdets alder vises i Verdenssituasjon.');
       if(stale.length)notes.push('Ferskhetskravet for krypto er ikke oppfylt for '+stale.length+' symboler. Tilkoblet strøm er ikke det samme som ferske kurser. Sikkerhetssperren for nye handler beholdes.');
       if(notes.length)footerNote='<p class="hudPanelNote">'+safeHtml(notes.join(' '))+'</p>';
     }else{
@@ -2778,14 +2812,8 @@ function setKpi(id,value,kind=''){const el=document.getElementById(id);if(!el)re
 let dashboardRefreshMs=10000;
 let statusEtag=null,previousStatus=null;
 function renderWorld(ii){
- const w=ii.world||{},esc=safeHtml;
- document.getElementById('worldStatus').textContent='Siste analyse: '+(w.asof||'Venter')+' · hvert 10. minutt · markedsdata '+(w.market_fresh?'ferske':'utdaterte/ukjent');
- document.getElementById('worldSources').textContent='Kildehelse: '+Object.entries(w.source_health||{}).map(([k,v])=>k+': '+v).join(' · ');
- document.getElementById('worldSectors').textContent='Sektorer: '+Object.entries(w.sectors||{}).map(([k,v])=>k+' '+v.hypothesis+' / reaksjon '+(v.reaction==null?'ukjent':(v.reaction*100).toFixed(2)+'%')+' ('+(v.reaction_confirmed?'samsvar':'avvent')+')').join(' · ');
- document.getElementById('worldEvents').innerHTML=(w.events||[]).slice(0,12).map(e=>{let link='';try{const u=new URL(e.url);if(['https:','http:'].includes(u.protocol))link=' <a target="_blank" rel="noopener noreferrer" href="'+esc(u.href)+'">Kilde</a>'}catch(_){}return '<p>'+esc(e.headline)+' · '+esc(e.kind)+' · '+esc(e.independent_sources)+' uavhengige opphav · '+esc(e.corroborated?'korroborert':'ubekreftet')+link+'</p>'}).join('');
- document.getElementById('worldProxies').textContent='Råvareproxyer: '+Object.entries(w.proxies||{}).map(([s,p])=>s+' '+p.underlying+' ['+p.kind+']: '+(p.return==null?'utilgjengelig':(p.return*100).toFixed(2)+'%')+' · '+p.data_label).join(' | ')+' · ULSD/diesel: ingen verifisert direktekurs';
- document.getElementById('worldCrypto').textContent='Krypto: '+Object.entries(w.crypto?.market||{}).map(([s,m])=>s+' '+(m.fresh?'fersk':'utdatert/ukjent')+' · spread '+(m.spread_bps==null?'ukjent':m.spread_bps.toFixed(1)+' bps')+' · 15 min '+(m.return_15m==null?'ukjent':(m.return_15m*100).toFixed(2)+'%')).join(' | ')+' · hendelser '+(w.crypto?.events||[]).map(e=>e.kind).join(', ');
- document.getElementById('worldCalendar').textContent='Kalender: '+(w.calendar_status||'ukjent')+' · '+(w.calendar_coverage||'BLS')+' · '+(w.calendar||[]).map(e=>e.at+' '+e.name).join(' | ');
+ if(window.TradingWorldPanel)window.TradingWorldPanel.render(ii);
+ else document.getElementById('worldStatus').textContent='Kunne ikke laste analysevisningen. Oppdater siden.';
 }
 async function fetchDashboardStatus(){const r=await apiFetch('/api/status?compact=1',{headers:statusEtag?{'If-None-Match':statusEtag}:{}});if(r.status===304&&previousStatus)return previousStatus;if(!r.ok)throw new Error('status_failed');statusEtag=r.headers.get('ETag');previousStatus=await r.json();return previousStatus;}
 function updateKpis(s,running,cr,guardBad,guardPending){const p=s.profit_summary||{};const cls=v=>Number(v)>0?'pos':Number(v)<0?'neg':'';setKpi('kpi_today',money(p.today_usd??s.day_pnl_usd),cls(p.today_usd??s.day_pnl_usd));setKpi('kpi_3d',p.days3_usd==null?'-':money(p.days3_usd),cls(p.days3_usd));setKpi('kpi_7d',p.days7_usd==null?'-':money(p.days7_usd),cls(p.days7_usd));const _unmanaged=Object.values((s.risk_supervision||{}).unmanaged_positions||{});const _risky=_unmanaged.some(x=>x?.protection_status!=='STOP_ORDER_PRESENT')||(s.risk_supervision||{}).broker_data_fresh===false;setKpi('kpi_guard',_risky?'UKJENT':guardBad?'AVSTEM':_unmanaged.length?'MANUELL':guardPending?'EXIT':'OK',_risky||guardBad?'neg':_unmanaged.length?'warn':'pos');setKpi('kpi_cloud',cr.render?(cr.always_on_expected?'24/7 OK':'FREE'):'LOKAL',cr.always_on_expected?'pos':cr.render?'warn':'');const ru=s.render_usage||{};const rup=String(ru.policy||'UNMETERED').toUpperCase();const usage=ru.percent==null?'IKKE KOBLET':Number(ru.used_gb||0).toFixed(2)+'/'+Number(ru.cap_gb||5).toFixed(0)+' GB';setKpi('kpi_usage',usage,(rup==='HARD'||rup==='OVER')?'neg':rup==='NORMAL'?'pos':'');dashboardRefreshMs=(rup==='HARD'||rup==='OVER')?120000:rup==='STRONG'?90000:rup==='SAVE'?75000:rup==='WARN'?60000:10000;setKpi('kpi_alpaca',s.auth_ok===true?'Tilkoblet':s.auth_ok===false?'Feil':'Venter',s.auth_ok===true?'pos':s.auth_ok===false?'neg':'');const sx=s.saxo_sim||{};const sxState=String(sx.state||'DISABLED');const saxoButton=document.getElementById('saxoConnectLink');if(saxoButton){const connected=sx.account_connected===true&&sx.oauth_refresh_ready===true&&sx.token_persisted===true;saxoButton.style.display=connected?'none':'inline-block';saxoButton.textContent=sx.account_connected===true?'Saxo SIM er tilkoblet':'Koble til Saxo SIM';}setKpi('kpi_saxo',sxState==='DATA_ACCESS_DENIED'?'KONTO OK – DATA NEKTET':sxState==='ACCOUNT_ACCESS_DENIED'?'KONTO NEKTET':sxState==='RUNNING_SIM'?'SIM AKTIV':sxState==='DISABLED'?'AV':sxState==='WAITING_FOR_SIM_TOKEN'?'VENTER TOKEN':sxState,sxState==='RUNNING_SIM'?'pos':sxState==='ERROR'?'neg':'');document.getElementById('saxoDetails').textContent='State: '+sxState+' • konto: '+(sx.account_connected===true?'tilkoblet':'ikke bekreftet')+'\nSymboler: '+Number(sx.symbols_resolved||0)+'/'+Number(sx.symbols_requested||0)+' • posisjoner: '+Number(sx.positions||0)+'\nTrafikk: '+Number(sx.traffic_day_mb||0).toFixed(2)+' MB i dag / '+Number(sx.traffic_month_mb||0).toFixed(2)+' MB måned\nSiste poll: '+(sx.last_successful_poll||'ingen')+'\n'+(sx.error||sx.note||'');const raw=String(s.last_update||'');let t='-';try{const d=new Date(raw);if(!Number.isNaN(d.getTime()))t=d.toLocaleTimeString('no-NO',{hour:'2-digit',minute:'2-digit',second:'2-digit'})}catch(e){}setKpi('kpi_updated',t);const chip=document.getElementById('headerRunChip');if(chip){chip.textContent=!running?'TRADING PAUSET':s.render_usage?.new_entries_blocked?'KJØP SPERRET – TRAFIKK':s.storage_budget?.new_entries_blocked?'KJØP SPERRET – DISK':'PAPER AKTIV';chip.className='runChip '+(running&&!s.render_usage?.new_entries_blocked&&!s.storage_budget?.new_entries_blocked?'on':'off')}}

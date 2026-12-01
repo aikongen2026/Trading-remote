@@ -1,4 +1,50 @@
-# Global Market Intelligence V5 — release 4.19.0
+# Global Market Intelligence V5.1 — release 4.19.1
+
+## Reliability correction, 1 December 2026
+
+The original production analysis ran every ten minutes, but GDELT timed out,
+SEC lacked its required operator contact, and the Treasury RSS URL failed.
+Zero counters also mixed up a working fetch with zero newly accepted articles.
+The dashboard could prioritize routine company stories over relevant world
+events and did not identify the period behind market-return percentages.
+
+V5.1 adds public Guardian world/business and DW metadata feeds alongside the
+existing sources. Fetch, publication freshness, new-item counts, cache hits,
+configuration errors and transient failures are now separate diagnostics.
+RSS batches select the newest dated articles, and each batch recomputes scores
+once. GDELT uses a ten-minute schedule with an overlapping thirty-minute query;
+its failure backoff remains independent of the other sources. WebSocket news
+status requires an acknowledged authentication and subscription.
+
+World relevance is applied before the event limits. Unrelated headlines sharing
+an article URL are quarantined. Identical syndicated headlines, publisher
+subdomains and known wire attribution do not manufacture independent support.
+Fuzzy corroboration also requires the same explicit, unambiguous actor; an
+unknown country or central bank cannot confirm a different actor's decision.
+Positive news-score contributions require corroborated, sufficiently fresh
+evidence, including ordinary composite scores; the event strategy is no longer
+the only guarded path. Unconfirmed negative information may still contribute
+bounded caution. Source identity must match the validated representative item,
+so a conflicting copy cannot borrow another article's corroboration.
+
+The full-width dashboard separates source health, event evidence and observed
+fund returns, with the actual start/end period from completed bars. Missing
+evidence is labelled explicitly; a broad industrial fund does not confirm a
+narrow airline or defense-sector move. Treasury date-only metadata, when its
+listing is successfully retrieved and parsed, is context only and never an
+exact-time or positive scoring input.
+
+Provider availability is not guaranteed. SEC still requires an authorized real
+operator/contact in `SEC_USER_AGENT`; this value is never hardcoded in the
+repository. External configuration and publication must be verified separately
+from passing tests. The analysis remains conservative English headline-based
+rules, not full-text understanding, causal attribution or proof of profit.
+
+Additional validation: `node world_panel_test.js`, the source reliability,
+event-integrity and Treasury parser regressions, plus the existing full Linux
+suite, backup/authentication and execution guards. Synthetic parser fixtures
+verify rejection behavior; only actual production fetch logs establish that a
+provider is currently working. No forced order or live endpoint is introduced.
 
 ## Requirement and evidence matrix
 
@@ -21,7 +67,7 @@
 
 The existing Alpaca PAPER endpoint hardblock and Saxo SIM endpoint hardblock are retained. This module never has a broker order API. Stoploss, position limits and account risk limits are unchanged. No order acceptance quota and no forced test order is introduced.
 
-World polling uses one background worker every 600 seconds. GDELT remains 900 seconds; crypto context 300 seconds. Existing subscribed Alpaca news remains stream/REST. News items are capped at 600, event clusters at 80, dashboard events at 12 and world snapshots retained for 14 days. Existing disk-budget guards stop research writes and new entries at their configured reserve limits. The active database must remain on local transactional storage; `resolve_state_dir` rejects OneDrive-named path components.
+World polling uses one background worker every 600 seconds. GDELT also polls every 600 seconds; crypto context every 300 seconds. Existing subscribed Alpaca news remains stream/REST. News items are capped at 600, event clusters at 80, dashboard events at 12 and world snapshots retained for 14 days. Existing disk-budget guards stop research writes and new entries at their configured reserve limits. The active database must remain on local transactional storage; `resolve_state_dir` rejects OneDrive-named path components.
 
 ## External storage and restore
 
