@@ -2052,6 +2052,8 @@ def main() -> None:
             stock_session = current_stock_session(regular_market_open, allow_extended)
             extended_session_open = stock_session in {"PREMARKET", "AFTERHOURS", "OVERNIGHT"}
             stock_ok = trade_stocks and stock_session != "CLOSED"
+            if not stock_ok or not armed or paused or kill or test_mode:
+                entry_confirmation.clear()
             close_epoch = epoch(clk.get("next_close"))
             minutes_to_close = max(0.0, (close_epoch-time.time())/60.0) if regular_market_open and close_epoch else None
             entry_close_window = bool(minutes_to_close is not None and stock_entry_cutoff_min > 0 and minutes_to_close <= stock_entry_cutoff_min)
@@ -2397,6 +2399,7 @@ def main() -> None:
                 else:
                     active_universe, universe_scores = list(stocks), {ss: 50.0 for ss in stocks}
                 active_universe_set = set(active_universe)
+                entry_confirmation.retain(analysis_rows)
                 mark_phase('stock_ranking')
                 # Existing positions first, then qualified candidates within the cap.
                 decision_order = sorted(analysis_rows, key=lambda s: (
@@ -2409,6 +2412,7 @@ def main() -> None:
                     st["debug"]["rank_tier"] = rank_tiers.get(sym, 0)
                     try:
                         if not armed or paused or kill:
+                            entry_confirmation.reset(sym, "CONTROL_BLOCKED")
                             st["action"] = "HOLD"
                             symbols_state[sym] = st
                             continue
@@ -2433,6 +2437,7 @@ def main() -> None:
 
                         # Position management always has priority over entry-only filters.
                         if st["pos_qty"] > 0 and st.get("avg_entry"):
+                            entry_confirmation.reset(sym, "POSITION_EXISTS")
                             avg_entry = float(st["avg_entry"])
                             broker_price = 0.0
                             try:
@@ -2677,6 +2682,9 @@ def main() -> None:
                         st["debug"]["bar_age_sec"] = None if last_bar_epoch is None else round(now_ts-last_bar_epoch, 3)
                         st["debug"]["bar_fresh_limit_sec"] = _bar_fresh_limit
                         candidate_ok = candidate_ok and bar_fresh and broker_fresh and not paused and armed and not kill
+                        candidate_ok = candidate_ok and bool(st["debug"].get("rank_gate_trace", {}).get("spread_ok"))
+                        candidate_ok = candidate_ok and (not dynamic_universe_enabled or sym in active_universe_set)
+                        candidate_ok = candidate_ok and not entry_close_window
                         _sector_ctx = intel.get("sector_confirmation") or {}
                         confirmed = entry_confirmation.ready(
                             sym, effective_strategy, candidate_ok, now_ts,
@@ -2686,8 +2694,10 @@ def main() -> None:
                             micro=float(intel.get("micro") or 0.0),
                             relative=float(intel.get("relative") or 0.0),
                             sector_ok=bool(_sector_ctx.get("ok", True)) or effective_strategy == "meanrev",
+                            quote_time=st.get("quote_time"), quote_age_limit=quote_stale_sec,
                         )
                         st["debug"]["entry_confirmed"] = confirmed
+                        st["debug"]["entry_confirmation"] = entry_confirmation.details.get(sym, {})
 
                         if sig > 0 and st["pos_qty"] <= 0:
                             qty = float(profit_plan.qty) if profit_engine_enabled and profit_plan is not None else stock_qty
