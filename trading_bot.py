@@ -41,6 +41,7 @@ from execution_guard import ExecutionGuard
 from adaptive_edge import AdaptiveRouter, ShadowLab, dynamic_universe, sector_confirmation
 from runtime_audit import RuntimeAudit, EntryConfirmation, supervise_stocks, epoch
 from broker_history import BrokerHistory
+from symbol_pnl_view import dashboard_symbol_pnl
 from state_storage import resolve_state_dir, health as backup_health
 from render_usage_guard import read_usage, throttle_limits
 from trade_health import quote_health, bar_health, order_activity, stale_broker_supervision, canonical_bars, order_audit, entry_control_allows
@@ -3465,6 +3466,21 @@ def main() -> None:
             trade_activity = order_activity(flatten_orders(orders), time.time(), broker_fresh,
                                             history_may_be_capped=len(orders) >= 500)
 
+            # Presentation only: never add historical symbols or P/L to the
+            # strategy universe, execution state, or eligibility calculations.
+            try:
+                display_symbols, symbol_pnl_meta = dashboard_symbol_pnl(
+                    symbols_state, broker_history.symbol_pnl_snapshot(), pos_raw,
+                    cached_positions.get("ts"),
+                    positions_reconciled=not broker_history.reconcile_needed.is_set(),
+                    crypto_symbols=crypto_symbols,
+                )
+            except Exception as exc:
+                # A reporting problem must not interrupt existing position exits.
+                display_symbols = symbols_state
+                symbol_pnl_meta = {"status": "UNAVAILABLE", "asof": None,
+                                   "reason": "PRESENTATION_" + type(exc).__name__}
+
             mark_phase("telemetry_enqueue")
             out = {
                 "cycle_id": cycle_id,
@@ -3492,6 +3508,7 @@ def main() -> None:
                 "last_update": utc_now_iso(),
                 "day_pnl_usd": round(day_pnl, 2),
                 "profit_summary": profit_summary,
+                "symbol_pnl": symbol_pnl_meta,
                 "risk_blocked": risk_blocked,
                 "intelligence": intelligence.summary() if intelligence_enabled else {"enabled": False},
                 "profit_engine": {
@@ -3564,7 +3581,7 @@ def main() -> None:
                     "persistent_state_dir": STATE_DIR,
                 },
                 "notes": " | ".join([n for n in notes if n]).strip(),
-                "symbols": symbols_state,
+                "symbols": display_symbols,
                 "orders": orders[:30],
             }
             mark_phase("status_aggregation")
@@ -3587,6 +3604,7 @@ def main() -> None:
                     f"rank_audit={rank_audit} config={out['entry_diagnostics']['effective_config']} "
                     f"order_audit={out['order_audit']} notes={out['notes']}"
                 )
+                print("SYMBOL_PNL_STATUS " + json.dumps(symbol_pnl_meta), flush=True)
 
         except Exception as e:
             err = f"{utc_now_iso()} | ERROR | {e}"
