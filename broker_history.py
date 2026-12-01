@@ -1,6 +1,7 @@
 """Read-only Alpaca trade stream and restart/backfill archive. Never sends orders."""
 from __future__ import annotations
 import hashlib
+import copy
 import json
 import sqlite3
 import threading
@@ -31,6 +32,10 @@ class BrokerHistory:
         self.stop = threading.Event()
         self.health = {'stream':'STARTING', 'last_event_utc':None, 'last_sync_utc':None,
                        'sync_complete':False, 'last_error':'', 'backfill_days':35}
+        self._fill_revision = 0
+        self._symbol_pnl = {'status':'PENDING', 'asof':None, 'last_success_at':None,
+                            'window_days':7, 'history_since':None, 'currency':'USD',
+                            'basis':'FIFO_GROSS_USD', 'reason':'HISTORY_PENDING', 'by_symbol':{}}
         self.enabled=True
         try:
             with closing(sqlite3.connect(self.path,timeout=5)) as db, db:
@@ -70,21 +75,120 @@ class BrokerHistory:
             order=row['order']
             if order.get('id'):
                 db.execute('INSERT OR REPLACE INTO orders VALUES(?,?)',(order['id'],json.dumps(order)))
+            if row.get('event') in {'fill', 'partial_fill', 'trade_bust', 'trade_correct'}:
+                self._fill_revision += 1
         self.health['last_event_utc']=ts
         self.reconcile_needed.set()  # REST positions/orders remain execution authority.
 
     def sync(self, api, now=None):
         from trade_export import _fetch_orders, _fetch_activities
+        from symbol_pnl import build_realized_report, position_quantities
+        explicit_now = now
         now=now or datetime.now(timezone.utc)
         # Full bounded backfill catches orders changed while the process was asleep.
-        orders=_fetch_orders(api,now-timedelta(days=35),until=now)
-        activities=_fetch_activities(api,now-timedelta(days=35),now)
+        try:
+            orders=_fetch_orders(api,now-timedelta(days=35),until=now)
+        except Exception:
+            self._pnl_unavailable('HISTORY_UNAVAILABLE')
+            raise
+        # Two bounded reads per existing five-minute backfill, never per UI
+        # request. Quantities must bracket the exact fill-history cutoff.
+        bracket_start = explicit_now or datetime.now(timezone.utc)
+        with self.lock:
+            revision_before = self._fill_revision
+        pnl_error = None
+        before = after = None
+        try:
+            before = api.positions()
+        except Exception:
+            pnl_error = 'POSITIONS_UNAVAILABLE'
+        cutoff = explicit_now or datetime.now(timezone.utc)
+        try:
+            activities=_fetch_activities(api,cutoff-timedelta(days=35),cutoff)
+        except Exception:
+            self._pnl_unavailable('HISTORY_UNAVAILABLE')
+            raise
+        try:
+            after = api.positions()
+        except Exception:
+            pnl_error = 'POSITIONS_UNAVAILABLE'
         with self.lock, closing(sqlite3.connect(self.path,timeout=5)) as db, db:
             db.executemany('INSERT OR REPLACE INTO orders VALUES(?,?)',
                            [(o['id'],json.dumps(clean_order(o))) for o in orders if o.get('id')])
             db.executemany('INSERT OR REPLACE INTO activities VALUES(?,?)',
                            [(a['id'],json.dumps(a)) for a in activities if a.get('id')])
-        self.health.update(last_sync_utc=now.isoformat(),sync_complete=True,last_error='')
+        self.health.update(last_sync_utc=cutoff.isoformat(),sync_complete=True,last_error='')
+        # A round trip can leave the same final quantity. Reject any fill at
+        # the first-position boundary, as well as observable fills during reads.
+        boundary_fill = False
+        for row in activities:
+            if str(row.get('activity_type') or row.get('type') or '').upper() != 'FILL':
+                continue
+            try:
+                stamp = datetime.fromisoformat(str(row.get('transaction_time')).replace('Z','+00:00'))
+                boundary_fill |= stamp.tzinfo is not None and bracket_start <= stamp <= cutoff
+            except (TypeError, ValueError):
+                pass  # The strict calculator reports malformed fill evidence.
+        before_qty, after_qty = position_quantities(before), position_quantities(after)
+        with self.lock:
+            racing = self._fill_revision != revision_before
+        if pnl_error or before_qty is None or after_qty is None:
+            self._pnl_unavailable(pnl_error or 'POSITIONS_UNAVAILABLE')
+        elif racing or boundary_fill or before_qty != after_qty:
+            self._pnl_unavailable('POSITIONS_NOT_RECONCILED', status='PENDING')
+        else:
+            try:
+                report = build_realized_report(activities, after, asof=cutoff,
+                                               history_since=cutoff-timedelta(days=35))
+                with self.lock:
+                    # Close the final handoff race after computing the report.
+                    if self._fill_revision != revision_before:
+                        self._pnl_unavailable('POSITIONS_NOT_RECONCILED', status='PENDING')
+                    else:
+                        previous_success = self._symbol_pnl.get('last_success_at')
+                        self._symbol_pnl = {
+                            'status':report['state'], 'asof':report['realized_asof'],
+                            'last_success_at':report['realized_asof'] if report['state']=='OK' else previous_success,
+                            'window_days':report['window_days'], 'history_since':report['history_since'],
+                            'currency':report['currency'], 'basis':report['basis'],
+                            'reason':report['reason'], 'by_symbol':report['symbols'],
+                        }
+            except Exception:
+                # Display accounting never interrupts the broker archive or
+                # execution reconciliation when its own validation fails.
+                self._pnl_unavailable('PNL_CALCULATION_UNAVAILABLE')
+        self._log_symbol_pnl()
+
+    def _pnl_unavailable(self, reason, status='UNAVAILABLE'):
+        with self.lock:
+            self._symbol_pnl = {**self._symbol_pnl, 'status':status, 'reason':reason, 'by_symbol':{}}
+
+    def symbol_pnl_snapshot(self, now=None):
+        """Cheap in-memory copy; no network or database read on dashboard poll."""
+        now = now or datetime.now(timezone.utc)
+        with self.lock:
+            result = copy.deepcopy(self._symbol_pnl)
+        if result.get('status') == 'OK':
+            try:
+                stamp = datetime.fromisoformat(str(result.get('asof')))
+                age = (now-stamp).total_seconds()
+            except (TypeError, ValueError):
+                age = float('inf')
+            if not 0 <= age <= 600:
+                result.update(status='STALE', reason='HISTORY_STALE', by_symbol={})
+        return result
+
+    def _log_symbol_pnl(self):
+        with self.lock:
+            report = self._symbol_pnl
+            rows = list(report['by_symbol'].values())
+            amounts = [row['realized_gross_usd'] for row in rows if row.get('realized_state')=='OK' and row.get('realized_gross_usd') is not None]
+            summary = {'status':report['status'], 'asof':report['asof'], 'reason':report['reason'],
+                       'window_days':7, 'basis':'FIFO_GROSS_USD', 'symbols':len(rows),
+                       'closed_symbols':len(amounts), 'profitable_symbols':sum(value>0 for value in amounts),
+                       'losing_symbols':sum(value<0 for value in amounts),
+                       'incomplete_symbols':sum(row.get('realized_state')=='INCOMPLETE' for row in rows)}
+        print('SYMBOL_PNL_REFRESH '+json.dumps(summary), flush=True)
 
     def snapshot(self, since, until):
         start=datetime.fromisoformat(str(since).replace('Z','+00:00'))
@@ -113,6 +217,7 @@ class BrokerHistory:
                 try: self.sync(api)
                 except Exception as exc:
                     self.health.update(sync_complete=False,last_error=type(exc).__name__)
+                    self._pnl_unavailable('HISTORY_UNAVAILABLE')
                 self.stop.wait(300)
         def stream():
             import websocket

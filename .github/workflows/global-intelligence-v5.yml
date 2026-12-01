@@ -15,4 +15,5 @@ jobs:
       - run: python -m unittest onedrive_backup_test -q
       - run: python safety_test.py
       - run: node world_panel_test.js
+      - run: node symbol_pnl_test.js
       - run: python -m compileall -q .

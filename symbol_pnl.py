@@ -1,0 +1,293 @@
+"""Read-only, gross USD results from confirmed Alpaca account activities.
+
+The visible window is seven days, while the caller supplies a wider, complete
+history and a reconciled position snapshot. Unknown opening inventory is never
+assigned the price of a later purchase. No trading decisions or HTTP calls.
+"""
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+import math
+import re
+
+WINDOW_DAYS = 7
+HISTORY_DAYS = 35
+MAX_ACTIVITY_ROWS = 50000
+MAX_SYMBOLS = 2000
+# These activities may change quantity, identifiers, or the price basis. Their
+# exact adjustments are intentionally not guessed by this display calculator.
+BASIS_EVENTS = frozenset({
+    "SPLIT", "SPIN", "MA", "NC", "REO", "REORG", "ACATS", "JNLS", "FOPT",
+    "OCT", "OPASN", "OPEXC", "OPTRD", "OPCA", "CORR", "ALLOC", "CFEE",
+    "SDIV", "STOCK_DIVIDEND", "SC", "SSO", "SSP", "OPEXP", "OPXRC",
+})
+CASH_EVENTS = frozenset({
+    "DIV", "DIVCGL", "DIVCGS", "DIVNRA", "DIVROC", "DIVTXEX", "DIVFT",
+    "DIVTW", "DIVWH", "INT", "INTNRA", "INTWH", "CSD", "CSW", "JNLC",
+    "FEE", "PTR", "PTC", "PASS_THRU_CHARGE", "PASS_THRU_REBATE",
+    "TRANS", "ACATC", "DIVFEE", "INTTW", "CGD",
+})
+ZERO = Decimal("0")
+EPSILON = Decimal("0.000000001")
+
+
+def canonical_symbol(value):
+    """Match the dashboard's slash/no-slash Alpaca crypto aliases."""
+    text = str(value or "").strip().upper().replace("/", "")
+    return text if re.fullmatch(r"[A-Z0-9._-]{1,30}", text) else ""
+
+
+def _date(value):
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _number(value):
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    try:
+        parsed = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return parsed if parsed.is_finite() else None
+
+
+def _output(value):
+    number = float(value.quantize(Decimal("0.000001")))
+    return number if math.isfinite(number) else None
+
+
+def _cash_activity(row, kind):
+    """Recognize documented money movements without treating entitlement as stock.
+
+    Alpaca's account-activities NTA example has DIV qty=2, net_amount=1.02,
+    per_share_amount=.51. That qty counts shares contributing to a payment;
+    it is not an inventory adjustment. These optional numeric fields can be
+    absent, but an explicit stock-adjustment subtype always takes precedence.
+    Reference: https://docs.alpaca.markets/us/docs/account-activities
+    """
+    subtype = str(row.get("activity_sub_type") or "").strip().upper()
+    if kind not in CASH_EVENTS or subtype in BASIS_EVENTS or _number(row.get("net_amount")) is None:
+        return False
+    for field in ("qty", "per_share_amount"):
+        raw = row.get(field)
+        if raw is not None and raw != "" and _number(raw) is None:
+            return False
+    return True
+
+
+def _unsupported_instrument(row, symbol):
+    asset_class = str(row.get("asset_class") or "").lower()
+    currency = str(row.get("currency") or row.get("price_currency") or "USD").upper()
+    # Option fills require a contract multiplier and are outside this stock /
+    # USD-crypto column. Never silently treat a contract as a single share.
+    return (asset_class not in {"", "us_equity", "crypto"} or currency != "USD"
+            or re.search(r"\d{6}[CP]\d{8}$", symbol) is not None)
+
+
+def _empty(asof, history_since, reason):
+    return {"state": "UNAVAILABLE", "reason": reason, "window_days": WINDOW_DAYS,
+            "realized_asof": asof.isoformat() if asof else None,
+            "history_since": history_since.isoformat() if history_since else None,
+            "basis": "FIFO_GROSS_USD", "currency": "USD", "symbols": {}}
+
+
+def position_quantities(positions):
+    """Return canonical signed quantities, or None for an incomplete snapshot."""
+    if not isinstance(positions, list) or len(positions) > MAX_SYMBOLS:
+        return None
+    result = {}
+    for position in positions:
+        if not isinstance(position, dict):
+            return None
+        symbol = canonical_symbol(position.get("symbol"))
+        qty = _number(position.get("qty"))
+        if not symbol or qty is None or symbol in result:
+            return None
+        side = str(position.get("side") or "").lower()
+        if side == "short" and qty > 0:
+            qty = -qty
+        if side == "long" and qty < 0:
+            return None
+        result[symbol] = qty
+    return result
+
+
+def build_realized_report(activities, positions, *, asof, history_since,
+                          history_complete=True, positions_reconciled=True):
+    """Freeze seven-day realized gross P/L with explicit missing-basis states.
+
+    ``positions_reconciled`` means the caller verified that quantities describe
+    the same cutoff as the supplied complete activity history. A stale or racing
+    snapshot must pass False. An empty, complete positions list means flat; None
+    means unavailable. Fees, cash dividends and deposits are not trading gains.
+    Shorts and corporate/quantity adjustments remain explicit unknowns.
+    """
+    asof, history_since = _date(asof), _date(history_since)
+    if not asof or not history_since or history_since > asof - timedelta(days=HISTORY_DAYS):
+        return _empty(asof, history_since, "HISTORY_WINDOW_INCOMPLETE")
+    if not history_complete:
+        return _empty(asof, history_since, "HISTORY_UNAVAILABLE")
+    if not positions_reconciled:
+        return _empty(asof, history_since, "POSITIONS_NOT_RECONCILED")
+    quantities = position_quantities(positions)
+    if quantities is None:
+        return _empty(asof, history_since, "POSITIONS_UNAVAILABLE")
+    if not isinstance(activities, list) or len(activities) >= MAX_ACTIVITY_ROWS:
+        return _empty(asof, history_since, "ACTIVITY_BUDGET_OR_SHAPE")
+
+    window_start = asof - timedelta(days=WINDOW_DAYS)
+    valid = defaultdict(list)
+    reasons = defaultdict(set)
+    net = defaultdict(lambda: ZERO)
+    symbols = set(quantities)
+    for position in positions:
+        symbol = canonical_symbol(position.get("symbol"))
+        if _unsupported_instrument(position, symbol):
+            reasons[symbol].add("UNSUPPORTED_INSTRUMENT_OR_CURRENCY")
+    seen = {}
+    duplicates = 0
+    unscoped_error = False
+    for row in activities:
+        if not isinstance(row, dict):
+            unscoped_error = True
+            continue
+        symbol = canonical_symbol(row.get("symbol"))
+        kind = str(row.get("activity_type") or row.get("type") or "").upper()
+        stamp = _date(row.get("transaction_time") if kind == "FILL" else
+                      row.get("transaction_time") or row.get("created_at") or row.get("date"))
+        # Non-trade account activity dates are day-only. Preserve that date
+        # without ever using it as a fill timestamp.
+        if stamp is None and kind != "FILL":
+            try:
+                day = datetime.fromisoformat(str(row.get("date"))).date()
+                if not history_since.date() <= day <= asof.date():
+                    continue
+            except (TypeError, ValueError):
+                pass
+        elif stamp is not None and not history_since <= stamp <= asof:
+            continue
+        if kind != "FILL":
+            if _cash_activity(row, kind):
+                continue
+            if symbol:
+                symbols.add(symbol)
+                reasons[symbol].add("QUANTITY_OR_BASIS_ADJUSTMENT")
+            else:
+                # Unknown activity codes must not silently hide an account-wide
+                # basis adjustment. New harmless cash codes can be added only
+                # after their semantics have been verified.
+                unscoped_error = True
+            continue
+        identity = str(row.get("id") or "")
+        side = str(row.get("side") or "").lower()
+        qty, price = _number(row.get("qty")), _number(row.get("price"))
+        if symbol:
+            symbols.add(symbol)
+            if _unsupported_instrument(row, symbol):
+                reasons[symbol].add("UNSUPPORTED_INSTRUMENT_OR_CURRENCY")
+            execution_flags = {str(row.get(field) or "").strip().lower()
+                               for field in ("execution_type", "type", "event")}
+            if execution_flags & {"trade_bust", "trade_correct", "bust", "correction"}:
+                reasons[symbol].add("EXECUTION_CORRECTION_UNRESOLVED")
+        if not symbol or not identity or stamp is None or side not in {"buy", "sell"} or qty is None or price is None or qty <= 0 or price <= 0:
+            if symbol:
+                reasons[symbol].add("INVALID_FILL")
+            else:
+                unscoped_error = True
+            continue
+        signature = (symbol, stamp, side, qty, price)
+        if identity in seen:
+            duplicates += 1
+            if seen[identity] != signature:
+                reasons[symbol].add("CONFLICTING_FILL_ID")
+                reasons[seen[identity][0]].add("CONFLICTING_FILL_ID")
+            continue
+        seen[identity] = signature
+        valid[symbol].append((stamp, identity, side, qty, price))
+        net[symbol] += qty if side == "buy" else -qty
+    if unscoped_error or len(symbols) > MAX_SYMBOLS:
+        return _empty(asof, history_since, "UNSCOPED_OR_EXCESS_ACTIVITY")
+
+    result = _empty(asof, history_since, "")
+    result.update(state="OK", reason=None, duplicate_fill_ids=duplicates)
+    for symbol in sorted(symbols):
+        rows = sorted(valid[symbol], key=lambda r: (r[0], r[1]))
+        # One timestamp with opposite sides has no trustworthy FIFO sequence.
+        # IDs provide deterministic output but are not asserted to be sequence IDs.
+        directions = defaultdict(set)
+        for stamp, _, side, _, _ in rows:
+            directions[stamp].add(side)
+        if any(len(sides) > 1 for sides in directions.values()):
+            reasons[symbol].add("AMBIGUOUS_FILL_ORDER")
+        opening = quantities.get(symbol, ZERO) - net[symbol]
+        lots = deque()
+        short = ZERO
+        if opening > EPSILON:
+            lots.append([opening, None])
+        elif opening < -EPSILON:
+            short = -opening
+        gross = ZERO
+        missing = ZERO
+        closed_count = 0
+        matched_qty = ZERO
+        last_exit = None
+        for stamp, _, side, qty, price in rows:
+            in_window = stamp >= window_start
+            if side == "buy":
+                cover = min(qty, short)
+                if cover > 0:
+                    short -= cover
+                    qty -= cover
+                    if in_window:
+                        missing += cover
+                        closed_count += 1
+                        last_exit = stamp.isoformat()
+                        reasons[symbol].add("SHORT_BASIS_UNSUPPORTED")
+                if qty > EPSILON:
+                    lots.append([qty, price])
+                continue
+            remain = qty
+            closed = ZERO
+            while remain > EPSILON and lots:
+                lot = lots[0]
+                take = min(remain, lot[0])
+                closed += take
+                if in_window:
+                    if lot[1] is None:
+                        missing += take
+                    else:
+                        gross += (price - lot[1]) * take
+                        matched_qty += take
+                lot[0] -= take
+                remain -= take
+                if lot[0] <= EPSILON:
+                    lots.popleft()
+            if in_window and closed > EPSILON:
+                closed_count += 1
+                last_exit = stamp.isoformat()
+            if remain > EPSILON:
+                short += remain
+                if in_window:
+                    reasons[symbol].add("SHORT_BASIS_UNSUPPORTED")
+        if missing > EPSILON:
+            reasons[symbol].add("MISSING_OPENING_COST_BASIS")
+        row = {"realized_state": "INCOMPLETE" if reasons[symbol] else "OK" if closed_count else "NO_CLOSED_TRADES",
+               "realized_gross_usd": None if reasons[symbol] or not closed_count else _output(gross),
+               "realized_reason": ",".join(sorted(reasons[symbol])) or None,
+               "closed_count": closed_count, "matched_qty": _output(matched_qty),
+               "missing_basis_qty": _output(missing), "window_days": WINDOW_DAYS,
+               "realized_asof": asof.isoformat(), "last_exit_at": last_exit,
+               "currency": "USD", "basis": "FIFO_GROSS_USD"}
+        result["symbols"][symbol] = row
+    return result

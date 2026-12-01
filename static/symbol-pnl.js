@@ -1,0 +1,102 @@
+/* Read-only display of broker-backed profit/loss; signals never become P/L. */
+(function () {
+  'use strict';
+  const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({
+    '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
+  }[c]));
+  function amount(value) {
+    if ((typeof value !== 'number' && typeof value !== 'string') || String(value).trim()==='') return null;
+    const n=Number(value);
+    return Number.isFinite(n)?n:null;
+  }
+  function money(value) {
+    const n=amount(value);
+    if(n===null)return 'Ukjent';
+    const sign=n>0?'+':n<0?'−':'';
+    if(n!==0 && Math.abs(n)<0.005)return sign+'<0,01 USD';
+    return sign+Math.abs(n).toLocaleString('nb-NO',{minimumFractionDigits:2,maximumFractionDigits:2})+' USD';
+  }
+  function percent(value) {
+    const n=amount(value);
+    if(n===null)return '';
+    const p=n*100, sign=p>0?'+':p<0?'−':'';
+    if(p!==0 && Math.abs(p)<0.005)return sign+'<0,01 %';
+    return sign+Math.abs(p).toLocaleString('nb-NO',{minimumFractionDigits:2,maximumFractionDigits:2})+' %';
+  }
+  function timestamp(value) {
+    if(!value)return '';
+    const d=new Date(value);
+    return Number.isFinite(d.getTime())?d.toLocaleString('nb-NO',{timeZone:'Europe/Oslo',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'';
+  }
+  function color(value) {
+    const n=amount(value);
+    return n===null?'symbolPnlUnknown':n>0?'pos':n<0?'neg':'symbolPnlZero';
+  }
+  function freshness(value, now, maxAgeSeconds) {
+    const at=typeof value==='string' && /^\d{4}-\d{2}-\d{2}T.+(?:Z|[+-]\d{2}:\d{2})$/.test(value)?Date.parse(value):NaN;
+    if(!Number.isFinite(at) || !Number.isFinite(now) || at>now)return 'UNAVAILABLE';
+    return now-at>maxAgeSeconds*1000?'STALE':'OK';
+  }
+  function model(pnl, now=Date.now()) {
+    const p=pnl && typeof pnl==='object'?pnl:{};
+    const days=Number.isInteger(p.window_days) && p.window_days>0 && p.window_days<=365?p.window_days:7;
+    let realizedState=String(p.realized_state||'UNAVAILABLE').toUpperCase();
+    let openState=String(p.open_state||'UNAVAILABLE').toUpperCase();
+    if(['OK','NO_CLOSED_TRADES'].includes(realizedState)){
+      const age=freshness(p.realized_asof,now,660);
+      if(age!=='OK')realizedState=age;
+    }
+    if(['OK','FLAT'].includes(openState)){
+      const age=freshness(p.open_asof,now,30);
+      if(age!=='OK')openState=age;
+    }
+    const realizedAmount=realizedState==='OK'?amount(p.realized_gross_usd):null;
+    const openAmount=openState==='OK'?amount(p.unrealized_usd):null;
+    const realized={label:'Realisert '+days+' d',value:realizedAmount, text:money(realizedAmount),className:color(realizedAmount),
+      detail:'Bruttoresultat på Alpaca-kontoen fra utførte handler de siste '+days+' dagene, inkludert manuelle handler. FIFO: eldste kjøp kobles mot salgene. Gebyrer er ikke trukket fra.'};
+    if(realizedState==='NO_CLOSED_TRADES')realized.text='Ingen avsluttede';
+    else if(realizedState==='PENDING'){
+      realized.text='Venter på historikk';
+      realized.detail='Venter på at utførte handler og posisjoner er avstemt.';
+    }
+    else if(realizedState==='STALE'){
+      realized.text='Utdatert';
+      realized.detail='Handelshistorikken er for gammel til å vise et oppdatert resultat for de siste sju dagene.';
+    }
+    else if(realizedState==='INCOMPLETE'){
+      realized.text='Ufullstendig';
+      realized.detail='Samlet resultat kan ikke beregnes fra det verifiserte handelsgrunnlaget. Inngangskurs kan mangle, eller handler og beholdning kan kreve avklarte justeringer. Et delresultat vises ikke som samlet gevinst eller tap.';
+    }else if(realizedAmount===null)realized.detail='Avventer verifisert handelshistorikk. Ingen gevinst eller tap er beregnet fra kjøps- og salgssignaler.';
+    const realizedAt=timestamp(p.realized_asof);
+    if(realizedAt)realized.detail+=' Historikk kontrollert '+realizedAt+' (norsk tid).';
+    const open={label:'Åpen',value:openAmount,text:money(openAmount),className:color(openAmount),
+      detail:'Urealisert gevinst eller tap på posisjonen som fortsatt er åpen, rapportert av Alpaca.'};
+    if(openState==='FLAT'){
+      open.text='Ingen posisjon';
+      open.detail='Ingen åpen posisjon i siste bekreftede meglersnapshot.';
+    }else if(openState==='STALE'){
+      open.text='Utdatert';
+      open.detail='Meglerdataene er ikke ferske nok til å vise et løpende resultat.';
+    }else if(openAmount===null)open.detail='Åpent resultat er ikke tilgjengelig fra megleren.';
+    else if(amount(p.unrealized_pct)!==null)open.detail+=' Avkastning på åpen posisjon: '+percent(p.unrealized_pct)+'.';
+    const openAt=timestamp(p.open_asof);
+    if(openAt)open.detail+=' Meglersnapshot '+openAt+' (norsk tid).';
+    return {realized,open};
+  }
+  function render(pnl, now) {
+    const m=model(pnl,now);
+    return '<div class="symbolPnl">'+[m.realized,m.open].map(row=>
+      '<div class="symbolPnlLine" title="'+escapeHtml(row.detail)+'"><span class="symbolPnlLabel">'+escapeHtml(row.label)+'</span><strong class="'+row.className+'">'+escapeHtml(row.text)+'</strong></div>'
+    ).join('')+'</div>';
+  }
+  function status(meta, now=Date.now()) {
+    const m=meta && typeof meta==='object'?meta:{}, at=timestamp(m.asof);
+    let state=String(m.status||'PENDING').toUpperCase();
+    if(state==='OK')state=freshness(m.asof,now,660);
+    const label=state==='OK'?'Handelshistorikk avstemt':state==='STALE'?'Handelshistorikk utdatert':state==='UNAVAILABLE'?'Handelshistorikk utilgjengelig':'Avventer avstemming av utførte handler';
+    return label+(at?' · datagrunnlag '+at+' (norsk tid)':'')+'. Historikken oppdateres omtrent hvert femte minutt.';
+  }
+  const api={render,model,money,percent,amount,status};
+  if(typeof module!=='undefined' && module.exports)module.exports=api;
+  else window.TradingSymbolPnl=api;
+})();
