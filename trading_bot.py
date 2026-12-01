@@ -24,7 +24,7 @@ import math
 import traceback
 import threading
 import socket
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any, Dict, List, Optional, Tuple
@@ -1917,6 +1917,7 @@ def main() -> None:
             positions_map: Dict[str, Dict[str, Any]] = {}
             orders: List[Dict[str, Any]] = []
             stock_ok = False
+            stock_research_target = {}
             mark_phase('control')
             now_api = time.time()
 
@@ -2398,6 +2399,20 @@ def main() -> None:
                         priority_stock_symbols.add(sym)
                     if tier == 2:
                         qualified_stock_symbols.add(sym)
+                if paper_edge_research:
+                    from trade_health import paper_stock_research_selection
+                    selected_research, stock_research_target = paper_stock_research_selection(analysis_rows)
+                    for sym, row in list(analysis_rows.items()):
+                        st, pos, closes, strategy, sig, intel, plan, stale = row
+                        if plan is None or plan.entry_policy != "paper_stock_exploration" or sig <= 0 or st.get("pos_qty", 0) > 0 or sym in selected_research:
+                            continue
+                        plan = replace(plan, allowed=False, reason="WAIT_PAPER_SELECTION", entry_policy="paper_stock_not_selected")
+                        analysis_rows[sym] = (st, pos, closes, strategy, sig, intel, plan, stale)
+                        st["debug"].update({"edge_policy": plan.entry_policy, "profit_plan_reason": plan.reason})
+                        st["debug"]["rank_gate_trace"].update({"edge_ok": False, "edge_reason": plan.reason})
+                        if rank_tiers[sym] == 2:
+                            rank_tiers[sym] = 1
+                        qualified_stock_symbols.discard(sym)
                 if dynamic_universe_enabled:
                     active_universe, universe_scores = dynamic_universe(
                         stocks, closes_map, quotes_by_sym, intelligence,
@@ -3489,6 +3504,7 @@ def main() -> None:
                     "rank_audit": rank_audit,
                     "confirmation_audit": confirmation_audit,
                     "edge_admission": edge_admission,
+                    "stock_research_target": stock_research_target,
                     "paper_edge_research": paper_edge_research,
                     "crypto_blockers": crypto_blockers,
                     "effective_config": {"profile": activity_profile, "entry_score": intelligence_entry_score, "exit_score": intelligence_exit_score, "universe_top_n": dynamic_universe_top_n, "spread_bps": max_spread_bps, "spread_usd": max_spread_usd, "quote_age_limit": quote_stale_sec, "profit_engine": profit_engine_enabled, "intelligence": intelligence_enabled, "sector_confirmation": sector_confirmation_enabled, "paper": cfg.paper},
@@ -3561,7 +3577,7 @@ def main() -> None:
                     f"filled_24h={trade_activity['filled_orders_24h']} cycle_sec={out['cycle_duration_sec']} "
                     f"cycle_id={cycle_id} phases={phases} research={research.summary()} "
                     f"confirmation_audit={confirmation_audit} crypto_blockers={crypto_blockers} "
-                    f"edge_admission={edge_admission} paper_edge_research={paper_edge_research} "
+                    f"edge_admission={edge_admission} stock_research_target={stock_research_target} paper_edge_research={paper_edge_research} "
                     f"rank_audit={rank_audit} config={out['entry_diagnostics']['effective_config']} "
                     f"order_audit={out['order_audit']} notes={out['notes']}"
                 )
