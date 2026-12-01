@@ -36,6 +36,9 @@ def resolve_state_dir(here):
         target=persistent_root/'tradingbot'
     else:
         target=Path(here)
+    parts = [x.lower() for x in target.resolve().parts]
+    if any(x.startswith("onedrive") for x in parts):
+        raise ValueError("ACTIVE_SQLITE_ONEDRIVE_FORBIDDEN")
     target.mkdir(parents=True,exist_ok=True)
     return target
 

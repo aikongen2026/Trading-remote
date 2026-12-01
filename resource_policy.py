@@ -155,6 +155,11 @@ def compact_status(status):
     out = dict(status)
     intel = dict(out.get('intelligence') or {})
     intel.pop('latest_news', None)
+    if 'world' in intel:
+        world = dict(intel['world'])
+        world.pop('source_register', None)
+        world['events'] = list(world.get('events', []))[:12]
+        intel['world'] = world
     out['intelligence'] = intel
     edge = dict(out.get('alpaca_edge_v49') or {})
     edge.pop('session_authority', None)

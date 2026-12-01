@@ -3419,7 +3419,13 @@ def main() -> None:
                         _posq = float(_st.get("pos_qty") or 0)
                         actionable = (_sig not in (None, 0, "0")) or _posq > 0 or (_action and _action not in {"NONE", "HOLD", "WAIT_MARKET", "QUOTE_STALE", "QUOTE_STALE_HOLD"})
                         if actionable and _st.get("price"):
-                            research.submit(("snapshot", _sym), intelligence.record_decision, _sym, str(_st.get("market") or "STOCK"), _st.get("price"), int(_sig or 0), _action or "OBSERVE", intelligence_from_status(_st), force=True, observed_at=utc_now_iso())
+                            _candidate_intel = intelligence_from_status(_st)
+                            _world_at_decision = dict(intelligence.world)
+                            _candidate_intel["context_json"].update({
+                                "world_asof": _world_at_decision.get("asof"),
+                                "event_ids": [e["id"] for e in _world_at_decision.get("events", [])[:12]],
+                            })
+                            research.submit(("snapshot", _sym), intelligence.record_decision, _sym, str(_st.get("market") or "STOCK"), _st.get("price"), int(_sig or 0), _action or "OBSERVE", _candidate_intel, force=True, observed_at=utc_now_iso())
                     except Exception:
                         pass
                 last_decision_snapshot_ts = time.time()

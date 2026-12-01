@@ -39,6 +39,8 @@ try:
 except Exception:  # optional; REST polling remains available
     websocket = None
 
+from global_intelligence import PUBLIC_FEEDS, WORLD_INTERVAL, PROXIES, classify, cluster_events, world_snapshot, origin
+
 UTC = timezone.utc
 
 
@@ -231,6 +233,8 @@ class NewsItem:
     risk: float = 0.0
     category: str = "general"
     importance: float = 1.0
+    received_at: str = ""
+    market_observation: Dict[str, Any] = None
 
     def __post_init__(self) -> None:
         if self.symbols is None:
@@ -296,7 +300,7 @@ class SignalJournal:
                 cols = {r[1] for r in db.execute("PRAGMA table_info(decisions)")}
                 real_cols = (
                     "probability_up", "expected_value_bps", "take_profit_pct", "stop_loss_pct",
-                    "estimated_cost_bps", "outcome_5m", "outcome_15m", "outcome_60m",
+                    "estimated_cost_bps", "outcome_5m", "outcome_15m", "outcome_60m", "outcome_240m", "outcome_1440m",
                     "position_qty", "avg_entry", "held_sec", "peak_price", "spread_bps", "quote_age_sec"
                 )
                 text_cols = (
@@ -309,6 +313,7 @@ class SignalJournal:
                 for col in text_cols:
                     if col not in cols:
                         db.execute(f"ALTER TABLE decisions ADD COLUMN {col} TEXT")
+                db.execute("CREATE TABLE IF NOT EXISTS world_analysis(ts TEXT PRIMARY KEY, snapshot_json TEXT NOT NULL)")
                 # The calibration queries select a tiny subset of real entry
                 # events from a much larger decision journal. Avoid full scans.
                 db.execute("CREATE INDEX IF NOT EXISTS idx_entry_calibration ON decisions(market,id DESC) WHERE signal>0 AND event_type='ENTRY'")
@@ -373,34 +378,21 @@ class SignalJournal:
         marks = bar_marks(bars, now)
         if not marks:
             return
-        since = (now - timedelta(hours=3)).isoformat()
         try:
             with self._lock, closing(sqlite3.connect(self.path, timeout=3)) as db, db:
-                rows = db.execute(
-                    """SELECT id, ts, price, outcome_5m, outcome_15m, outcome_60m
-                       FROM decisions WHERE symbol=? AND ts>=? AND price>0
-                         AND (outcome_5m IS NULL OR outcome_15m IS NULL OR outcome_60m IS NULL)
-                       ORDER BY id DESC LIMIT 1200""",
-                    (key, since),
-                ).fetchall()
-                for rid, ts, entry, o5, o15, o60 in rows:
-                    updates, params = [], []
-                    for minutes, column, old in ((5, "outcome_5m", o5),
-                                                 (15, "outcome_15m", o15),
-                                                 (60, "outcome_60m", o60)):
-                        if old is not None:
-                            continue
+                # Each horizon has its own indexed time range: recent snapshots
+                # cannot starve yesterday's 24-hour labels. Missing bars stay NULL.
+                for minutes in (5, 15, 60, 240, 1440):
+                    column = f"outcome_{minutes}m"
+                    low = datetime.fromtimestamp(marks[0][0]-minutes*60-120, UTC).isoformat()
+                    high = datetime.fromtimestamp(marks[-1][0]-minutes*60, UTC).isoformat()
+                    rows = db.execute(f"SELECT id,ts,price FROM decisions WHERE symbol=? AND ts>=? AND ts<=? AND price>0 AND {column} IS NULL ORDER BY ts LIMIT 1200", (key, low, high)).fetchall()
+                    for rid, ts, entry in rows:
                         close = horizon_price(ts, minutes, marks)
-                        if close is None:
-                            continue
-                        updates.append(column + "=?")
-                        params.append(pct(float(entry), close))
-                    if updates:
-                        db.execute(f"UPDATE decisions SET {','.join(updates)} WHERE id=?",
-                                   [*params, rid])
-                db.commit()
-        except Exception:
-            pass
+                        if close is not None:
+                            db.execute(f"UPDATE decisions SET {column}=? WHERE id=?", (pct(float(entry), close), rid))
+        except Exception as exc:
+            self.last_error = type(exc).__name__
 
 class IntelligenceEngine:
     def __init__(self, api: Any, cfg: Any, state_dir: str, stock_symbols: Iterable[str], crypto_symbols: Iterable[str]) -> None:
@@ -411,8 +403,13 @@ class IntelligenceEngine:
         self.crypto_symbols = [str(s).upper() for s in crypto_symbols]
         self.lock = threading.RLock()
         self.session = requests.Session()
-        self.session.headers.update({"User-Agent": "TradingBot-Intelligence-V4/1.0"})
+        self.session.headers.update({"User-Agent": "TradingBot-Intelligence-V5/1.0"})
 
+        self.world = {}
+        self.extra_calendar = []
+        self.market_asof = ""
+        self.world_http_cache = {}
+        self.world_retry = {}
         self.items: Deque[NewsItem] = deque(maxlen=600)
         self.seen: Dict[str, float] = {}
         self.symbol_news_score: Dict[str, float] = defaultdict(float)
@@ -573,6 +570,11 @@ class IntelligenceEngine:
             if domain in src:
                 importance *= mult
                 break
+        event = classify(headline)
+        if event["kind"] != "context":
+            risk, category = event["risk"], event["kind"]
+        elif category.startswith("geopolitics"):
+            risk, score, importance = 0.0, 0.0, 0.5
         return clamp(score, -60, 60), clamp(risk, 0, 100), category, clamp(importance, 0.5, 2.0)
 
     def _uid(self, source: str, headline: str, url: str = "", raw_id: Any = None) -> str:
@@ -587,6 +589,8 @@ class IntelligenceEngine:
         summary = re.sub(r"\s+", " ", html.unescape(summary or "")).strip()
         if not headline:
             return False
+        headline = headline[:500]
+        summary = summary[:1000]
         parsed = parse_ts(ts) if ts else None
         if parsed is None or not -120 <= (utc_now() - parsed).total_seconds() <= 48 * 3600:
             return False
@@ -595,7 +599,7 @@ class IntelligenceEngine:
         now = time.time()
         with self.lock:
             # A syndicated copy must not amplify the same item across sources.
-            title_key = "title:" + hashlib.sha1(re.sub(r"[^\w]+", " ", headline.casefold()).strip().encode()).hexdigest()
+            title_key = "title:" + origin(source, url) + ":" + hashlib.sha1(re.sub(r"[^\w]+", " ", headline.casefold()).strip().encode()).hexdigest()
             if uid in self.seen or title_key in self.seen:
                 return False
             self.seen[uid] = now
@@ -608,11 +612,19 @@ class IntelligenceEngine:
 
             base, risk, category, importance = self._classify_text(headline, summary, source)
             item = NewsItem(
-                uid=uid,
+                uid=uid, received_at=utc_now().isoformat(),
                 ts=ts or utc_now().isoformat(), source=source, headline=headline, summary=summary,
                 url=url, symbols=[normalize_symbol(s) for s in (symbols or []) if s],
                 base_score=base, risk=risk, category=category, importance=importance,
             )
+            # Capture only quotes that were actually available on receipt.
+            # Missing first-observation prices remain explicitly unavailable.
+            item.market_observation = {}
+            for key in {normalize_symbol(s) for s in (symbols or [])} | {"XLE", "SPY", "BTCUSD", "ETHUSD"}:
+                quote = self.live_quotes.get(key) or {}
+                when = parse_ts(quote.get("ts"))
+                if when and 0 <= (utc_now()-when).total_seconds() <= 30:
+                    item.market_observation[key] = {k: quote.get(k) for k in ("bid", "ask", "ts", "market")}
             self.items.appendleft(item)
             self.last_headline = headline[:240]
             self.last_source = source
@@ -621,54 +633,8 @@ class IntelligenceEngine:
         return True
 
     def _event_symbol_adjustment(self, symbol: str, text: str) -> float:
-        s = normalize_symbol(symbol)
-        g = group_for_symbol(s)
-        t = text.lower()
-        adj = 0.0
-        geo = any(k in t for k in GEOPOLITICAL_HIGH)
-        energy = any(k in t for k in ENERGY_TERMS)
-        if geo and energy:
-            if g == "ENERGY":
-                adj += 15.0
-            if g == "AIRLINES":
-                adj -= 16.0
-            if g == "DEFENSE":
-                adj += 10.0
-            if g in {"TECH", "CONSUMER"}:
-                adj -= 5.0
-        elif geo:
-            if g == "DEFENSE":
-                adj += 8.0
-            if g == "AIRLINES":
-                adj -= 5.0
-            if g in {"TECH", "CONSUMER"}:
-                adj -= 3.0
-            if g == "ENERGY" and any(x in t for x in ("russia", "iran", "sanction", "embargo", "hormuz")):
-                adj += 7.0
-        if any(x in t for x in ("tariff", "trade war", "export controls", "export restriction")):
-            if g in {"TECH", "CONSUMER"}:
-                adj -= 7.0
-        if any(x in t for x in ("production cut", "output cut", "supply disruption", "pipeline shutdown", "tanker attack")):
-            if g == "ENERGY": adj += 10.0
-            if g == "AIRLINES": adj -= 6.0
-        if any(x in t for x in ("ceasefire", "peace deal", "truce")):
-            if g == "ENERGY": adj -= 4.0
-            if g == "DEFENSE": adj -= 3.0
-            if g == "AIRLINES": adj += 5.0
-        if "rate cut" in t or "dovish" in t:
-            if g == "TECH":
-                adj += 8.0
-            if g == "BANKS":
-                adj -= 3.0
-        if "rate hike" in t or "hawkish" in t or "inflation" in t and "higher" in t:
-            if g == "TECH":
-                adj -= 8.0
-            if g == "BANKS":
-                adj += 2.0
-        if any(x in t for x in ("chip export", "semiconductor restriction", "ai chip ban", "export controls")):
-            if s in TECH:
-                adj -= 12.0
-        return adj
+        event = classify(text)
+        return float(event["impacts"].get(group_for_symbol(symbol), 0.0))
 
     def _recompute_news_scores(self) -> None:
         # Serialize calculations: an older snapshot must not overwrite a newer score.
@@ -684,7 +650,13 @@ class IntelligenceEngine:
         risk_peak = 0.0
         with self.lock:
             items = list(self.items)
+        clusters = cluster_events([asdict(x) for x in items], now)
+        seen_events = set()
         for item in items:
+            event = next((c for c in clusters if c["headline"] == item.headline[:300]), None)
+            if event is None or event["id"] in seen_events:
+                continue
+            seen_events.add(event["id"])
             ts = parse_ts(item.ts) or now
             age_min = max(0.0, (now - ts).total_seconds() / 60.0)
             half_life = self.decay_half_life_min
@@ -702,7 +674,7 @@ class IntelligenceEngine:
             elif "geopolitics" in cat or "energy" in cat:
                 half_life = 3.0 * 60.0
             decay = math.exp(-math.log(2) * age_min / max(5.0, half_life))
-            w = decay * item.importance
+            w = decay * item.importance * (1.0 if event["corroborated"] else 0.25)
             if w < 0.03:
                 continue
             val = item.base_score * w
@@ -1098,12 +1070,12 @@ class IntelligenceEngine:
         return session.get(url, **kwargs)
 
     def _poll_gdelt(self) -> None:
-        query = '("Federal Reserve" OR OPEC OR sanctions OR tariffs OR "Strait of Hormuz" OR airstrike)'
+        query = '("Federal Reserve" OR OPEC OR sanctions OR tariffs OR "Strait of Hormuz" OR airstrike OR ceasefire OR diesel OR "oil demand" OR bitcoin OR ethereum OR "crypto hack" OR "supply disruption")'
         params = {
             "query": query,
             "mode": "artlist",
             "format": "json",
-            "maxrecords": 20,
+            "maxrecords": 75,
             "timespan": "30min",
             "sort": "datedesc",
         }
@@ -1137,25 +1109,109 @@ class IntelligenceEngine:
             self.source_health["gdelt"] = f"DEGRADED:{type(exc).__name__}{detail}:BACKOFF_30M"
 
     # -------------------- official sources --------------------
+    def _crypto_analysis(self):
+        from outcome_marking import bar_marks
+        now = utc_now()
+        market = {}
+        with self.lock:
+            for symbol in ("BTCUSD", "ETHUSD"):
+                q = dict(self.live_quotes.get(symbol) or {})
+                ts = parse_ts(q.get("ts"))
+                fresh = bool(ts and 0 <= (now-ts).total_seconds() <= 30)
+                bid, ask = safe_float(q.get("bid")), safe_float(q.get("ask"))
+                valid = fresh and 0 < bid <= ask
+                marks = bar_marks(list(self.stream_bar_history.get(symbol) or []), now)
+                recent = [m for m in marks if now.timestamp()-m[0] <= 900]
+                market[symbol] = {"quote_asof": q.get("ts"), "fresh": bool(valid),
+                                  "spread_bps": (ask-bid)/((ask+bid)/2)*10000 if valid else None,
+                                  "return_15m": pct(recent[0][1],recent[-1][1]) if len(recent)>=14 else None,
+                                  "completed_bars": len(recent), "feed": "existing Alpaca crypto stream"}
+            events = cluster_events([asdict(x) for x in self.items], now)
+        return {"asof": now.isoformat(), "market": market,
+                "events": [e for e in events if "CRYPTO" in e["impacts"]][:10],
+                "note": "Independent crypto quotes/spread/cost/risk gates; hypotheses never force orders"}
+
+    def _refresh_crypto_world(self):
+        crypto = self._crypto_analysis()
+        with self.lock:
+            self.world = {**self.world, "crypto": crypto}
+        self.source_health["crypto_analysis"] = "OK" if all(x["fresh"] for x in crypto["market"].values()) else "DEGRADED:QUOTE_STALE"
+
+    def _poll_world(self):
+        """One bounded background worker, ten-minute cadence, per-source backoff."""
+        for key, url in PUBLIC_FEEDS.items():
+            if self._stop.is_set():
+                return
+            if time.time() < self.world_retry.get(key, 0):
+                continue
+            try:
+                count = self._poll_rss(key, url)
+                self.source_health[key] = "OK_METADATA:" + str(count)
+                self.news_source_last_success[key] = utc_now().isoformat()
+                self.world_retry.pop(key, None)
+            except Exception as exc:
+                self.source_health[key] = "DEGRADED:" + type(exc).__name__
+                self.world_retry[key] = time.time() + 1800
+        self._recompute_news_scores()
+        with self.lock:
+            self.world = world_snapshot([asdict(x) for x in self.items],
+                                        dict(self.regime_returns), self.market_asof,
+                                        self.source_health)
+            self.world["calendar"] = sorted(
+                [{"at": d.isoformat(), "name": n, "source": "BLS"} for d, n in self.macro_events[:20]]
+                + list(self.extra_calendar), key=lambda e: e["at"])[:30]
+            self.world["calendar_status"] = self.source_health.get("bls_calendar", "UNKNOWN")
+            self.world["calendar_coverage"] = "BLS + official FOMC dates + EIA schedule; earnings unavailable"
+            self.world["crypto"] = self._crypto_analysis()
+        if self.journal._enabled:
+            from resource_policy import telemetry_allowed
+            if telemetry_allowed(self.state_dir):
+                try:
+                    with self.journal._lock, closing(sqlite3.connect(self.journal.path, timeout=3)) as db, db:
+                        db.execute("INSERT OR IGNORE INTO world_analysis VALUES(?,?)", (self.world["asof"], json.dumps(self.world)))
+                        db.execute("DELETE FROM world_analysis WHERE ts < ?", ((utc_now()-timedelta(days=14)).isoformat(),))
+                except sqlite3.Error:
+                    pass
+        print("GLOBAL_MARKET_INTELLIGENCE_V5 " + json.dumps({
+            "asof": self.world["asof"], "events": len(self.world["events"]),
+            "market_fresh": self.world["market_fresh"],
+            "sources": self.world["source_health"], "mode": "PAPER/SIM"}), flush=True)
+
     def _poll_rss(self, source: str, url: str) -> int:
-        r = self._provider_get(url, timeout=(5, 18))
-        r.raise_for_status()
-        if len(r.content) > 1024 * 1024:
-            raise ValueError("rss_response_budget")
-        root = ET.fromstring(r.content)
+        cache = self.world_http_cache if source in PUBLIC_FEEDS else {}
+        headers = cache.get(source, {})
+        r = self._provider_get(url, timeout=(4, 10), headers=headers, stream=True)
+        if r.status_code == 304:
+            r.close()
+            return 0
+        try:
+            r.raise_for_status()
+            body = bytearray()
+            for chunk in r.iter_content(16384):
+                body.extend(chunk)
+                if len(body) > 512 * 1024:
+                    raise ValueError("rss_response_budget")
+            root = ET.fromstring(body)
+        finally:
+            r.close()
         if root.tag.split("}")[-1].lower() not in {"rss", "feed", "rdf"}:
             raise ValueError("invalid_rss")
+        if source in PUBLIC_FEEDS:
+            cache[source] = {k: v for k, v in {
+                "If-None-Match": r.headers.get("ETag"),
+                "If-Modified-Since": r.headers.get("Last-Modified")}.items() if v}
         count = 0
         # RSS and Atom compatible enough for title/link/date extraction
-        for node in list(root.findall(".//item")) + list(root.findall(".//{http://www.w3.org/2005/Atom}entry")):
-            title = node.findtext("title") or node.findtext("{http://www.w3.org/2005/Atom}title") or ""
-            desc = node.findtext("description") or node.findtext("summary") or node.findtext("{http://www.w3.org/2005/Atom}summary") or ""
-            link = node.findtext("link") or ""
-            if not link:
-                ln = node.find("{http://www.w3.org/2005/Atom}link")
-                if ln is not None:
-                    link = ln.attrib.get("href", "")
-            dt = node.findtext("pubDate") or node.findtext("updated") or node.findtext("{http://www.w3.org/2005/Atom}updated") or node.findtext("{http://www.w3.org/2005/Atom}published") or ""
+        for node in [n for n in root.iter() if n.tag.split("}")[-1] in {"item", "entry"}][:40]:
+            fields = {c.tag.split("}")[-1]: c for c in node}
+            def value(*keys):
+                return next((fields[k].text for k in keys if k in fields and fields[k].text), "")
+            title = value("title")
+            desc = value("description", "summary")
+            link = value("link")
+            if not link and "link" in fields:
+                link = fields["link"].attrib.get("href", "")
+            dt = value("pubDate", "published", "updated", "date")
             if self.ingest(source, re.sub("<[^>]+>", " ", title), re.sub("<[^>]+>", " ", desc), link, [], dt):
                 count += 1
         return count
@@ -1178,6 +1234,24 @@ class IntelligenceEngine:
                 self.source_health[key] = f"ERR:{type(exc).__name__}"
 
     # -------------------- scheduled macro-event radar --------------------
+    def _poll_extra_calendar(self):
+        from economic_calendar import FED_CALENDAR, EIA_CALENDAR, fomc_events, eia_events
+        events = []
+        for key, url, parser in (("fomc_calendar", FED_CALENDAR, fomc_events), ("eia_calendar", EIA_CALENDAR, eia_events)):
+            try:
+                response = self._provider_get(url, timeout=(4, 10))
+                response.raise_for_status()
+                if len(response.content) > 1024*1024:
+                    raise ValueError("CALENDAR_BUDGET")
+                rows = parser(response.text, utc_now())
+                if not rows:
+                    raise ValueError("NO_VERIFIED_FUTURE_EVENTS")
+                events.extend(rows)
+                self.source_health[key] = "OK:"+str(len(rows))
+            except Exception as exc:
+                self.source_health[key] = "DEGRADED:"+type(exc).__name__
+        self.extra_calendar = events
+
     def _poll_bls_calendar(self) -> None:
         """Read the official BLS calendar. No API key required.
 
@@ -1313,7 +1387,7 @@ class IntelligenceEngine:
 
     # -------------------- cross-market regime --------------------
     def _market_regime(self) -> None:
-        proxies = ["SPY", "QQQ", "IWM", "DIA", "SMH", "XLK", "XLF", "XLI", "XLV", "XLY", "XLP", "XLC", "XLU", "XLB", "XLE", "GLD", "TLT", "HYG", "USO", "UUP", "VIXY"]
+        proxies = ["SPY", "QQQ", "IWM", "DIA", "SMH", "XLK", "XLF", "XLI", "XLV", "XLY", "XLP", "XLC", "XLU", "XLB", "XLE", "GLD", "TLT", "HYG", "USO", "UUP", "VIXY", "BNO", "UNG", "SLV", "CPER"]
         try:
             end = utc_now()
             start = end - timedelta(days=3)
@@ -1321,6 +1395,7 @@ class IntelligenceEngine:
             ret: Dict[str, float] = {}
             for sym in proxies:
                 arr = bars.get(sym) or []
+                arr = [x for x in arr if parse_ts(x.get("t")) and parse_ts(x.get("t"))+timedelta(minutes=5) <= end]
                 vals = [safe_float(x.get("c")) for x in arr if safe_float(x.get("c")) > 0]
                 if len(vals) >= 2:
                     base = vals[-min(13, len(vals))]
@@ -1349,6 +1424,10 @@ class IntelligenceEngine:
             else:
                 self.regime_label = "NEUTRAL"
             self.regime_returns = ret
+            from outcome_marking import parse_utc
+            completed = [parse_utc(a.get("t"))+timedelta(minutes=5) for arr in bars.values() for a in arr[-2:-1] if parse_utc(a.get("t"))]
+            completed = [t for t in completed if t is not None and t <= end]
+            self.market_asof = min(completed).isoformat() if completed else ""
             self.source_health["market_regime"] = "OK"
         except Exception as exc:
             self.source_health["market_regime"] = f"ERR:{type(exc).__name__}"
@@ -1472,7 +1551,9 @@ class IntelligenceEngine:
         jobs = (("gdelt", self.gdelt_interval, self._poll_gdelt),
                 ("official", self.official_interval, self._poll_official),
                 ("sec", self.sec_interval, self._poll_sec),
-                ("context", 900, self._poll_context_news))
+                ("context", 900, self._poll_context_news),
+                ("world", WORLD_INTERVAL, self._poll_world),
+                ("crypto_context", 300, self._refresh_crypto_world))
         for key, interval, fn in jobs:
             if self._stop.is_set():
                 return
@@ -1487,7 +1568,7 @@ class IntelligenceEngine:
                         session.headers.update({'User-Agent':'TradingBot-Intelligence-V4/1.0'})
                         self._provider_local.session = session
                         task()
-                    print('NEWS_SOURCE_REFRESH '+k+' '+json.dumps({s:self.source_health.get(s) for s in ({'gdelt':['gdelt'],'sec':['sec'],'official':['fed','bls','eia'],'context':['ecb','norges_bank']}[k])}),flush=True)
+                    print('NEWS_SOURCE_REFRESH '+k+' '+json.dumps({s:self.source_health.get(s) for s in ({'gdelt':['gdelt'],'sec':['sec'],'official':['fed','bls','eia'],'context':['ecb','norges_bank'],'world':list(PUBLIC_FEEDS),'crypto_context':['crypto_analysis']}[k])}),flush=True)
                 except Exception as exc:
                     print('NEWS_SOURCE_ERROR '+k+' '+type(exc).__name__,flush=True)
                 finally:
@@ -1532,7 +1613,12 @@ class IntelligenceEngine:
         if now - self.last_run["calendar"] >= self.calendar_interval:
             self.last_run["calendar"] = now
             self._poll_bls_calendar()
+            self._poll_extra_calendar()
         self._update_event_blackout()
+        for e in self.extra_calendar:
+            when = parse_ts(e["at"]) if e.get("precision") == "TIME" else None
+            if when and when-timedelta(minutes=12) <= utc_now() <= when+timedelta(minutes=3):
+                self.event_blackout = True
         if now - self.last_run["regime"] >= self.regime_interval:
             self.last_run["regime"] = now
             self._market_regime()
@@ -1685,6 +1771,13 @@ class IntelligenceEngine:
         # snapshots so WAIT/blocked states become trainable data too.
         if not force and (not action or action in {"NONE", "HOLD"} and signal == 0):
             return
+        context = dict(intelligence.get("context_json") or {})
+        if "world_asof" not in context:
+            world = dict(self.world)
+            stamp = world.get("asof", "")
+            if stamp and stamp <= (observed_at or utc_now().isoformat()):
+                context.update(world_asof=stamp, event_ids=[e["id"] for e in world.get("events", [])[:12]])
+        context["outcome_horizons_min"] = [5, 15, 60, 240, 1440]
         self.journal.log({
             "ts": observed_at or utc_now().isoformat(), "symbol": symbol, "market": market,
             "price": safe_float(price, 0.0), "technical": intelligence.get("technical"),
@@ -1711,7 +1804,7 @@ class IntelligenceEngine:
             "peak_price": intelligence.get("peak_price"),
             "spread_bps": intelligence.get("spread_bps"),
             "quote_age_sec": intelligence.get("quote_age_sec"),
-            "context_json": intelligence.get("context_json"),
+            "context_json": context,
         })
 
     def summary(self) -> Dict[str, Any]:
@@ -1719,7 +1812,8 @@ class IntelligenceEngine:
             latest = [asdict(x) for x in list(self.items)[:8]]
             return {
                 "enabled": True,
-                "version": "4.5-adaptive-edge",
+                "version": "5.0-global-market-intelligence",
+                "world": dict(self.world),
                 "regime_score": round(self.regime_score, 1),
                 "regime_label": self.regime_label,
                 "global_risk": round(self.global_risk, 1),
