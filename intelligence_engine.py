@@ -39,7 +39,7 @@ try:
 except Exception:  # optional; REST polling remains available
     websocket = None
 
-from global_intelligence import PUBLIC_FEEDS, WORLD_INTERVAL, PROXIES, classify, cluster_events, world_snapshot, origin
+from global_intelligence import PUBLIC_FEEDS, PUBLIC_METADATA_SOURCES, WORLD_INTERVAL, PROXIES, classify, cluster_events, world_snapshot, origin, canonical_url
 
 UTC = timezone.utc
 
@@ -403,14 +403,18 @@ class IntelligenceEngine:
         self.crypto_symbols = [str(s).upper() for s in crypto_symbols]
         self.lock = threading.RLock()
         self.session = requests.Session()
-        self.session.headers.update({"User-Agent": "TradingBot-Intelligence-V5/1.0"})
+        self.session.headers.update({"User-Agent": "TradingBot-Intelligence-V5.1/1.0"})
 
         self.world = {}
         self.extra_calendar = []
         self.market_asof = ""
         self.market_times = {}
+        self.market_windows = {}
         self.world_http_cache = {}
         self.world_retry = {}
+        self.source_diagnostics = {}
+        self._source_publication_times = {}
+        self._dated_context_seen = set()
         self.items: Deque[NewsItem] = deque(maxlen=600)
         self.seen: Dict[str, float] = {}
         self.symbol_news_score: Dict[str, float] = defaultdict(float)
@@ -453,7 +457,8 @@ class IntelligenceEngine:
         self.context_news = {}
         self._provider_local = threading.local()
         self.rest_news_interval = 45.0
-        self.gdelt_interval = 15.0 * 60.0  # GDELT 2.0 core data updates every 15 minutes.
+        # DOC requests overlap a >=15-minute window; the polling cadence is 10 minutes.
+        self.gdelt_interval = float(WORLD_INTERVAL)
         self.official_interval = 4.0 * 60.0
         self.regime_interval = 60.0
         self.factor_interval = 30.0 * 60.0
@@ -585,7 +590,7 @@ class IntelligenceEngine:
         return hashlib.sha1(raw).hexdigest()
 
     def ingest(self, source: str, headline: str, summary: str = "", url: str = "", symbols: Optional[List[str]] = None,
-               ts: Optional[str] = None, raw_id: Any = None) -> bool:
+               ts: Optional[str] = None, raw_id: Any = None, recompute: bool = True) -> bool:
         headline = re.sub(r"\s+", " ", html.unescape(headline or "")).strip()
         summary = re.sub(r"\s+", " ", html.unescape(summary or "")).strip()
         if not headline:
@@ -627,11 +632,95 @@ class IntelligenceEngine:
                 if when and 0 <= (utc_now()-when).total_seconds() <= 30:
                     item.market_observation[key] = {k: quote.get(k) for k in ("bid", "ask", "ts", "market")}
             self.items.appendleft(item)
-            self.last_headline = headline[:240]
-            self.last_source = source
+            newest = max(self.items, key=lambda x: x.ts)
+            self.last_headline = newest.headline[:240]
+            self.last_source = newest.source
             self.last_update = utc_now().isoformat()
-        self._recompute_news_scores()
+        if recompute:
+            self._recompute_news_scores()
         return True
+
+    def _source_attempt(self, source: str) -> None:
+        with self.lock:
+            row = self.source_diagnostics.setdefault(source, {})
+            row["last_attempt_at"] = utc_now().isoformat()
+
+    def _source_success(self, source: str, rows=None, accepted: int = 0,
+                        http_status: int = 200, cached: bool = False) -> None:
+        """Fetch success and article freshness are distinct, including on HTTP 304."""
+        now = utc_now()
+        with self.lock:
+            row = self.source_diagnostics.setdefault(source, {})
+            row.update(last_success_at=now.isoformat(), http_status=http_status,
+                       accepted_items=accepted, cached=cached, error=None,
+                       next_retry_at=None)
+            row.pop("provider_code", None)
+            self.news_source_last_success[source] = now.isoformat()
+            if not cached:
+                rows = list(rows or [])
+                dates = [parse_ts(x.get("ts")) for x in rows]
+                self._source_publication_times[source] = [date.isoformat() if date else None for date in dates[:400]]
+                valid = [d for d in dates if d is not None]
+                fresh = [d for d in valid if -120 <= (now-d).total_seconds() <= 48*3600]
+                # Never let a future feed entry define the current news age.
+                past = [d for d in valid if (now-d).total_seconds() >= -120]
+                row.update(fetched_items=len(rows), fresh_items=len(fresh),
+                           fresh_window_hours=48,
+                           rejected_date_items=len(dates)-len(fresh),
+                           latest_published_at=max(past).isoformat() if past else None,
+                           state="OK" if fresh else ("NO_RECENT_ITEMS" if valid else "EMPTY"))
+            else:
+                # An unchanged feed does not create newer articles or replace its dates.
+                row["state"] = "UNCHANGED"
+                if source in self._source_publication_times:
+                    row.update(self._sample_age_counts(row, self._source_publication_times[source], now))
+
+    def _source_failure(self, source: str, exc, retry_at=None,
+                        state: str = "DEGRADED") -> None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        with self.lock:
+            row = self.source_diagnostics.setdefault(source, {})
+            row.update(state=state, error=type(exc).__name__, http_status=status,
+                       cached=False, next_retry_at=datetime.fromtimestamp(retry_at, UTC).isoformat() if retry_at else None)
+            if hasattr(exc, "provider_code"):
+                row["provider_code"] = exc.provider_code
+            # Do not erase or refresh the last successful payload on a failure.
+
+    def _source_diagnostics_snapshot(self):
+        now = utc_now()
+        with self.lock:
+            result = {key: dict(value) for key, value in self.source_diagnostics.items()}
+            publication_times = {key: list(value) for key, value in self._source_publication_times.items()}
+        for source, row in result.items():
+            published = None if row.get("publication_precision") == "DATE" else parse_ts(row.get("latest_published_at"))
+            row["latest_item_age_sec"] = max(0, round((now-published).total_seconds())) if published else None
+            if source in publication_times:
+                row.update(self._sample_age_counts(row, publication_times[source], now))
+        return result
+
+    @staticmethod
+    def _sample_age_counts(row, publication_times, now):
+        if row.get("publication_precision") == "DATE":
+            today = now.astimezone(ZoneInfo(row.get("publication_timezone", "UTC"))).date()
+            lower, upper = (today-timedelta(days=1)).isoformat(), today.isoformat()
+            fresh = sum(bool(value) and lower <= value <= upper for value in publication_times)
+        else:
+            dates = [parse_ts(value) for value in publication_times]
+            fresh = sum(date is not None and -120 <= (now-date).total_seconds() <= 48*3600 for date in dates)
+        return {"fresh_items": fresh, "rejected_date_items": max(0, row.get("fetched_items", 0)-fresh)}
+
+    def _ingest_rows(self, rows):
+        """Bounded batches: preserve publication order and recompute scores once."""
+        accepted = 0
+        minimum = datetime.min.replace(tzinfo=UTC)
+        for row in sorted(rows, key=lambda x: parse_ts(x.get("ts")) or minimum):
+            if self.ingest(row["source"], row.get("headline", ""), row.get("summary", ""),
+                           row.get("url", ""), row.get("symbols", []), row.get("ts"),
+                           row.get("raw_id"), recompute=False):
+                accepted += 1
+        if accepted:
+            self._recompute_news_scores()
+        return accepted
 
     def _event_symbol_adjustment(self, symbol: str, text: str) -> float:
         event = classify(text)
@@ -652,10 +741,18 @@ class IntelligenceEngine:
         with self.lock:
             items = list(self.items)
         clusters = cluster_events([asdict(x) for x in items], now)
+        # Corroboration belongs to the cluster's actual representative article.
+        # Matching a headline alone lets a conflicting-URL copy borrow another
+        # publisher's evidence and inject its own symbols or summary into scores.
+        representatives = {(canonical_url(item.url), item.headline[:300], item.ts): item
+                           for item in items}
         seen_events = set()
-        for item in items:
-            event = next((c for c in clusters if c["headline"] == item.headline[:300]), None)
-            if event is None or event["id"] in seen_events:
+        for event in clusters:
+            if not event.get("usable_evidence", True) or event["id"] in seen_events:
+                continue
+            item = representatives.get((canonical_url(event.get("url")), event["headline"],
+                                        event["published_at"]))
+            if item is None:
                 continue
             seen_events.add(event["id"])
             ts = parse_ts(item.ts) or now
@@ -678,20 +775,31 @@ class IntelligenceEngine:
             w = decay * item.importance * (1.0 if event["corroborated"] else 0.25)
             if w < 0.03:
                 continue
+            positive_evidence = bool(event.get("corroborated") and event.get("confidence", 0) >= .6
+                                     and event.get("freshness", 0) >= .5)
+            # An unsupported world hypothesis must not pass an entry threshold
+            # indirectly through composite scoring when the event route rejects it.
+            # Uncertain negative evidence may still contribute bounded caution.
             val = item.base_score * w
+            if val > 0 and not positive_evidence:
+                val = 0.0
             global_weighted += val
             global_w += w
             risk_peak = max(risk_peak, item.risk * min(1.0, w))
-            text = f"{item.headline} {item.summary}"
             targets = item.symbols
             if targets:
                 for sym in targets:
-                    sym_score[sym] += val + self._event_symbol_adjustment(sym, text) * w
+                    adjustment = float(event.get("impacts", {}).get(group_for_symbol(sym), 0.0)) * w
+                    if adjustment > 0 and not positive_evidence:
+                        adjustment = 0.0
+                    sym_score[sym] += val + adjustment
                     sym_count[sym] += 1
             else:
                 # World events are mapped to sector baskets rather than blindly to every ticker.
                 for sym in self.stock_symbols + self.crypto_symbols:
-                    a = self._event_symbol_adjustment(sym, text)
+                    a = float(event.get("impacts", {}).get(group_for_symbol(sym), 0.0))
+                    if a > 0 and not positive_evidence:
+                        a = 0.0
                     if a:
                         ns = normalize_symbol(sym)
                         sym_score[ns] += a * w
@@ -719,24 +827,17 @@ class IntelligenceEngine:
                 self._stop.wait(min(60, self._news_reconnect_after - time.time()))
                 continue
             ws = None
+            self._source_attempt("alpaca_news")
             try:
                 headers = [
                     f"APCA-API-KEY-ID: {self.cfg.key}",
                     f"APCA-API-SECRET-KEY: {self.cfg.secret}",
                 ]
                 ws = websocket.create_connection(url, header=headers, timeout=20)
+                self._news_stream_handshake(ws)
                 self.source_health["alpaca_news"] = "CONNECTED"
-                # consume connected/authenticated messages, then subscribe all news
-                for _ in range(3):
-                    try:
-                        raw = ws.recv()
-                        if raw:
-                            msgs = json.loads(raw)
-                            if isinstance(msgs, list) and any(m.get("msg") == "authenticated" for m in msgs if isinstance(m, dict)):
-                                break
-                    except Exception:
-                        break
-                ws.send(json.dumps({"action": "subscribe", "news": ["*"]}))
+                with self.lock:
+                    self.source_diagnostics["alpaca_news"]["state"] = "CONNECTED_WAITING_DATA"
                 ws.settimeout(30)
                 while not self._stop.is_set():
                     try:
@@ -750,13 +851,18 @@ class IntelligenceEngine:
                     if isinstance(msgs, dict):
                         msgs = [msgs]
                     for m in msgs if isinstance(msgs, list) else []:
-                        if not isinstance(m, dict) or m.get("T") != "n":
+                        if not isinstance(m, dict):
                             continue
-                        self.ingest(
-                            "alpaca", str(m.get("headline") or ""), str(m.get("summary") or ""),
-                            str(m.get("url") or ""), list(m.get("symbols") or []),
-                            str(m.get("created_at") or m.get("updated_at") or ""), m.get("id"),
-                        )
+                        if m.get("T") == "error":
+                            self._raise_news_stream_error(m)
+                        if m.get("T") != "n":
+                            continue
+                        row = {"source": "alpaca", "headline": str(m.get("headline") or ""),
+                               "summary": str(m.get("summary") or ""), "url": str(m.get("url") or ""),
+                               "symbols": list(m.get("symbols") or []), "raw_id": m.get("id"),
+                               "ts": str(m.get("created_at") or m.get("updated_at") or "")}
+                        accepted = self._ingest_rows([row])
+                        self._source_success("alpaca_news", [row], accepted)
                 self.source_health["alpaca_news"] = "RECONNECTING"
             except Exception as exc:
                 # Unavailable news entitlements are not fixed by reconnecting every 10s.
@@ -765,6 +871,8 @@ class IntelligenceEngine:
                     self.source_health["alpaca_news"] = "REST_FALLBACK:STREAM_AUTH_DENIED"
                 else:
                     self.source_health["alpaca_news"] = f"STREAM_ERR:{type(exc).__name__}"
+                self._source_failure("alpaca_news", exc,
+                                     self._news_reconnect_after if isinstance(exc, PermissionError) else time.time()+10)
             finally:
                 try:
                     if ws:
@@ -773,7 +881,50 @@ class IntelligenceEngine:
                     pass
             self._stop.wait(10)
 
+    def _news_stream_handshake(self, ws) -> None:
+        """A socket connection alone is not news authentication or subscription."""
+        authenticated = False
+        for _ in range(6):
+            raw = ws.recv()
+            messages = json.loads(raw) if raw else []
+            messages = messages if isinstance(messages, list) else [messages]
+            for message in messages:
+                if not isinstance(message, dict):
+                    continue
+                if message.get("T") == "error":
+                    self._raise_news_stream_error(message)
+                if message.get("T") == "success" and message.get("msg") == "authenticated":
+                    authenticated = True
+            if authenticated:
+                break
+        if not authenticated:
+            raise PermissionError("news_stream_auth_not_confirmed")
+        ws.send(json.dumps({"action": "subscribe", "news": ["*"]}))
+        for _ in range(6):
+            raw = ws.recv()
+            messages = json.loads(raw) if raw else []
+            messages = messages if isinstance(messages, list) else [messages]
+            for message in messages:
+                if not isinstance(message, dict):
+                    continue
+                if message.get("T") == "error":
+                    self._raise_news_stream_error(message)
+                if message.get("T") == "subscription" and message.get("news"):
+                    return
+        raise RuntimeError("news_stream_subscription_not_confirmed")
+
+    @staticmethod
+    def _raise_news_stream_error(message) -> None:
+        # 401/402 are authentication failures; 409 is insufficient entitlement.
+        # Server errors and connection limits must not receive the one-hour
+        # permission cooldown used for credentials/subscription failures.
+        code = message.get("code")
+        error = PermissionError("news_stream_access_denied") if code in {401, 402, 409} else RuntimeError("news_stream_provider_error")
+        error.provider_code = code if isinstance(code, int) else None
+        raise error
+
     def _poll_alpaca_news(self) -> None:
+        self._source_attempt("alpaca_news_rest")
         try:
             data = self.api._req(
                 "GET", f"{self.cfg.data_base}/v1beta1/news",
@@ -783,21 +934,20 @@ class IntelligenceEngine:
             arr = data.get("news")
             if not isinstance(arr, list):
                 raise ValueError("alpaca_invalid_news_response")
-            n = 0
-            for m in arr if isinstance(arr, list) else []:
-                if not isinstance(m, dict):
-                    continue
-                if self.ingest(
-                    "alpaca", str(m.get("headline") or ""), str(m.get("summary") or ""),
-                    str(m.get("url") or ""), list(m.get("symbols") or []),
-                    str(m.get("created_at") or m.get("updated_at") or ""), m.get("id"),
-                ):
-                    n += 1
+            rows = [{"source": "alpaca", "headline": str(m.get("headline") or ""),
+                     "summary": str(m.get("summary") or ""), "url": str(m.get("url") or ""),
+                     "symbols": list(m.get("symbols") or []), "raw_id": m.get("id"),
+                     "ts": str(m.get("created_at") or m.get("updated_at") or "")}
+                    for m in arr[:50] if isinstance(m, dict)]
+            if rows and not any(parse_ts(row["ts"]) for row in rows):
+                raise ValueError("alpaca_news_no_valid_publication_dates")
+            n = self._ingest_rows(rows)
             self.source_health["alpaca_news_rest"] = f"OK:{n}"
-            self.news_source_last_success["alpaca_news_rest"] = utc_now().isoformat()
+            self._source_success("alpaca_news_rest", rows, n)
             if not self.source_health.get("alpaca_news", "").startswith("CONNECTED"):
                 self.source_health["alpaca_news"] = f"REST_OK:{n}"
         except Exception as exc:
+            self._source_failure("alpaca_news_rest", exc)
             self.source_health["alpaca_news_rest"] = f"ERR:{type(exc).__name__}"
             if not str(self.source_health.get("alpaca_news", "")).startswith("CONNECTED"):
                 self.source_health["alpaca_news"] = f"ERR:{type(exc).__name__}"
@@ -1080,6 +1230,7 @@ class IntelligenceEngine:
             "timespan": "30min",
             "sort": "datedesc",
         }
+        self._source_attempt("gdelt")
         try:
             r = self._provider_get("https://api.gdeltproject.org/api/v2/doc/doc", params=params, timeout=(5, 20))
             r.raise_for_status()
@@ -1087,24 +1238,24 @@ class IntelligenceEngine:
             if not isinstance(data, dict) or not isinstance(data.get("articles"), list):
                 raise ValueError("gdelt_invalid_article_response")
             arr = data["articles"]
-            n = 0
-            for a in arr if isinstance(arr, list) else []:
+            rows = []
+            for a in arr[:75]:
                 if not isinstance(a, dict):
                     continue
                 title = str(a.get("title") or "")
                 domain = str(a.get("domain") or "").lower().strip()
                 src = f"gdelt:{domain}" if domain else "gdelt"
                 context = " ".join(str(a.get(k) or "") for k in ("sourcecountry", "language")).strip()
-                if self.ingest(
-                    src, title, context, str(a.get("url") or ""), [],
-                    str(a.get("seendate") or a.get("date") or ""), None,
-                ):
-                    n += 1
+                rows.append({"source": src, "headline": title, "summary": context,
+                             "url": str(a.get("url") or ""),
+                             "ts": str(a.get("seendate") or a.get("date") or "")})
+            n = self._ingest_rows(rows)
             self.external_retry_after.pop("gdelt", None)
             self.source_health["gdelt"] = f"OK:{n}"
-            self.news_source_last_success["gdelt"] = utc_now().isoformat()
+            self._source_success("gdelt", rows, n)
         except Exception as exc:
             self.external_retry_after["gdelt"] = time.time() + 30 * 60
+            self._source_failure("gdelt", exc, self.external_retry_after["gdelt"])
             status = getattr(getattr(exc, "response", None), "status_code", None)
             detail = f":{status}" if status is not None else ""
             self.source_health["gdelt"] = f"DEGRADED:{type(exc).__name__}{detail}:BACKOFF_30M"
@@ -1145,19 +1296,24 @@ class IntelligenceEngine:
                 return
             if time.time() < self.world_retry.get(key, 0):
                 continue
+            self._source_attempt(key)
             try:
                 count = self._poll_rss(key, url)
-                self.source_health[key] = "OK_METADATA:" + str(count)
-                self.news_source_last_success[key] = utc_now().isoformat()
+                self.source_health[key] = ("OK_CONTEXT_DATE_ONLY:" if key == "treasury" else "OK_METADATA:") + str(count)
                 self.world_retry.pop(key, None)
             except Exception as exc:
-                self.source_health[key] = "DEGRADED:" + type(exc).__name__
                 self.world_retry[key] = time.time() + 1800
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                self.source_health[key] = "DEGRADED:" + type(exc).__name__ + (":"+str(status) if status else "")
+                self._source_failure(key, exc, self.world_retry[key])
         self._recompute_news_scores()
         with self.lock:
             self.world = world_snapshot([asdict(x) for x in self.items],
                                         dict(self.regime_returns), self.market_asof,
-                                        self.source_health, market_times=dict(self.market_times))
+                                        self.source_health, market_times=dict(self.market_times),
+                                        market_windows=dict(self.market_windows))
+            self.world["source_diagnostics"] = self._source_diagnostics_snapshot()
+            self.world["dated_context"] = list(self.context_news.get("treasury", []))[:10]
             self.world["calendar"] = sorted(
                 [{"at": d.isoformat(), "name": n, "source": "BLS"} for d, n in self.macro_events[:20]]
                 + list(self.extra_calendar), key=lambda e: e["at"])[:30]
@@ -1176,46 +1332,127 @@ class IntelligenceEngine:
         print("GLOBAL_MARKET_INTELLIGENCE_V5 " + json.dumps({
             "asof": self.world["asof"], "events": len(self.world["events"]),
             "market_fresh": self.world["market_fresh"],
-            "sources": self.world["source_health"], "mode": "PAPER/SIM"}), flush=True)
+            "sources": self.world["source_health"], "mode": "PAPER/SIM",
+            "coverage": self.world.get("coverage", {}),
+            "sector_hypotheses": {k: v.get("hypothesis", 0)
+                                  for k, v in self.world.get("sectors", {}).items()
+                                  if v.get("hypothesis", 0)},
+            "source_counts": {key: {field: value for field, value in row.items()
+                                    if field in {"state", "fetched_items", "fresh_items", "accepted_items",
+                                                 "last_success_at", "latest_published_at", "publication_precision"}}
+                              for key, row in self.world["source_diagnostics"].items()
+                              if key in PUBLIC_METADATA_SOURCES or key == "treasury"},
+            "dated_context_items": len(self.world["dated_context"]),
+            "dated_context_sample": [{field: row.get(field) for field in
+                                      ("published_at", "title", "url", "publication_precision")}
+                                     for row in self.world["dated_context"][:2]]}), flush=True)
 
     def _poll_rss(self, source: str, url: str) -> int:
-        cache = self.world_http_cache if source in PUBLIC_FEEDS else {}
+        if source == "treasury":
+            return self._poll_treasury_context(url)
+        cache = self.world_http_cache
         headers = cache.get(source, {})
         r = self._provider_get(url, timeout=(4, 10), headers=headers, stream=True)
         if r.status_code == 304:
             r.close()
+            if not headers:
+                raise ValueError("rss_unexpected_304")
+            self._source_success(source, http_status=304, cached=True)
             return 0
         try:
             r.raise_for_status()
             body = bytearray()
+            deadline = time.monotonic() + 20
             for chunk in r.iter_content(16384):
                 body.extend(chunk)
                 if len(body) > 512 * 1024:
                     raise ValueError("rss_response_budget")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("rss_elapsed_budget")
             root = ET.fromstring(body)
         finally:
             r.close()
         if root.tag.split("}")[-1].lower() not in {"rss", "feed", "rdf"}:
             raise ValueError("invalid_rss")
-        if source in PUBLIC_FEEDS:
-            cache[source] = {k: v for k, v in {
-                "If-None-Match": r.headers.get("ETag"),
-                "If-Modified-Since": r.headers.get("Last-Modified")}.items() if v}
-        count = 0
-        # RSS and Atom compatible enough for title/link/date extraction
-        for node in [n for n in root.iter() if n.tag.split("}")[-1] in {"item", "entry"}][:40]:
-            fields = {c.tag.split("}")[-1]: c for c in node}
+        rows = []
+        # Atom can contain several link elements. Prefer the article's alternate
+        # link, never the Atom self link, and handle XHTML titles/DC dates.
+        for node in [n for n in root.iter() if n.tag.split("}")[-1].lower() in {"item", "entry"}][:200]:
+            fields = {c.tag.split("}")[-1].lower(): c for c in node}
             def value(*keys):
-                return next((fields[k].text for k in keys if k in fields and fields[k].text), "")
+                return next(("".join(fields[k].itertext()).strip() for k in keys
+                             if k in fields and "".join(fields[k].itertext()).strip()), "")
             title = value("title")
-            desc = value("description", "summary")
-            link = value("link")
-            if not link and "link" in fields:
-                link = fields["link"].attrib.get("href", "")
-            dt = value("pubDate", "published", "updated", "date")
-            if self.ingest(source, re.sub("<[^>]+>", " ", title), re.sub("<[^>]+>", " ", desc), link, [], dt):
-                count += 1
+            desc = "" if source in PUBLIC_METADATA_SOURCES else value("description", "summary")
+            links = [c for c in node if c.tag.split("}")[-1].lower() == "link"]
+            link_node = next((c for c in links if c.attrib.get("rel", "alternate") == "alternate"), None)
+            link = ((link_node.text or "").strip() or link_node.attrib.get("href", "")) if link_node is not None else ""
+            stamp = value("pubdate", "published", "updated", "date")
+            rows.append({"source": source, "headline": re.sub("<[^>]+>", " ", title),
+                         "summary": re.sub("<[^>]+>", " ", desc), "url": link, "ts": stamp})
+        if rows and not any(parse_ts(row["ts"]) for row in rows):
+            raise ValueError("rss_no_valid_publication_dates")
+        minimum = datetime.min.replace(tzinfo=UTC)
+        # Publisher front-page feeds are often editorially ordered, not chronological.
+        rows.sort(key=lambda row: parse_ts(row["ts"]) or minimum, reverse=True)
+        selected = rows[:40]
+        count = self._ingest_rows(selected)
+        self._source_success(source, selected, count, http_status=r.status_code)
+        # Cache validators only after validating and parsing the full response.
+        cache[source] = {k: v for k, v in {
+            "If-None-Match": r.headers.get("ETag"),
+            "If-Modified-Since": r.headers.get("Last-Modified")}.items() if v}
         return count
+
+    def _poll_treasury_context(self, url: str) -> int:
+        """Treasury listing dates have no verified time: context only, no scores."""
+        from treasury_source import parse_treasury_listing
+        source = "treasury"
+        headers = self.world_http_cache.get(source, {})
+        response = self._provider_get(url, timeout=(4, 10), headers=headers, stream=True)
+        try:
+            if response.status_code == 304:
+                if not headers:
+                    raise ValueError("treasury_unexpected_304")
+                self._source_success(source, http_status=304, cached=True)
+                return 0
+            response.raise_for_status()
+            body = bytearray()
+            deadline = time.monotonic() + 20
+            for chunk in response.iter_content(16384):
+                body.extend(chunk)
+                if len(body) > 512*1024:
+                    raise ValueError("treasury_response_budget")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("treasury_elapsed_budget")
+            now = utc_now()
+            rows = parse_treasury_listing(bytes(body), now=now, limit=20)
+        finally:
+            response.close()
+        today = now.astimezone(ZoneInfo("America/New_York")).date()
+        # Only today and yesterday are unambiguously inside 48 hours when no
+        # time is published. Expose this as a two-calendar-day window, not an
+        # invented midnight publication timestamp or exact article age.
+        recent = [row for row in rows if (today-timedelta(days=1)).isoformat() <= row["published_at"] <= today.isoformat()]
+        identities = {row["published_at"] + "|" + row["url"] for row in rows}
+        new_items = len({row["published_at"] + "|" + row["url"] for row in recent} - self._dated_context_seen)
+        with self.lock:
+            self.context_news[source] = rows[:10]
+            self._dated_context_seen = set(sorted(self._dated_context_seen | identities)[-400:])
+            self.news_source_last_success[source] = now.isoformat()
+            self._source_publication_times[source] = [row["published_at"] for row in rows]
+            diagnostic = self.source_diagnostics.setdefault(source, {})
+            diagnostic.update(state="OK_CONTEXT_DATE_ONLY", last_success_at=now.isoformat(),
+                              http_status=response.status_code, fetched_items=len(rows), fresh_items=len(recent),
+                              accepted_items=new_items, fresh_window_days=2, publication_precision="DATE",
+                              publication_timezone="America/New_York",
+                              latest_published_at=max(row["published_at"] for row in rows),
+                              rejected_date_items=len(rows)-len(recent), cached=False, error=None, next_retry_at=None)
+            diagnostic.pop("provider_code", None)
+            self.world_http_cache[source] = {key: value for key, value in {
+                "If-None-Match": response.headers.get("ETag"),
+                "If-Modified-Since": response.headers.get("Last-Modified")}.items() if value}
+        return new_items
 
     def _poll_official(self) -> None:
         # Federal Reserve monetary-policy RSS; BLS latest releases; EIA What's New RSS.
@@ -1227,12 +1464,13 @@ class IntelligenceEngine:
             ("eia", "https://www.eia.gov/about/new/WNtest3.php"),
         ]
         for key, url in sources:
+            self._source_attempt(key)
             try:
                 n = self._poll_rss(key, url)
                 self.source_health[key] = f"OK:{n}"
-                self.news_source_last_success[key] = utc_now().isoformat()
             except Exception as exc:
                 self.source_health[key] = f"ERR:{type(exc).__name__}"
+                self._source_failure(key, exc)
 
     # -------------------- scheduled macro-event radar --------------------
     def _poll_extra_calendar(self):
@@ -1344,14 +1582,17 @@ class IntelligenceEngine:
         # SEC fair-access requires a declared real operator and contact. Do not
         # invent one or rotate hosts/identities to get around a 403.
         agent = os.getenv("SEC_USER_AGENT", "").strip()
+        self._source_attempt("sec")
         if not re.search(r"[^\s@]+@[^\s@]+\.[^\s@]+", agent):
-            self.source_health["sec"] = "DEGRADED:CONTACT_REQUIRED"
+            self.source_health["sec"] = "CONFIG_REQUIRED:CONTACT_REQUIRED"
+            self._source_failure("sec", ValueError("CONTACT_REQUIRED"), state="CONFIG_REQUIRED")
+            self.source_diagnostics["sec"]["error"] = "CONTACT_REQUIRED"
             self.external_retry_after["sec"] = time.time() + 24 * 3600
             return
         try:
             self._load_sec_company_map()
             headers = {"User-Agent": os.getenv("SEC_USER_AGENT", "TradingBot-Intelligence-V4 github.com/aikongen2026/Trading-remote")}
-            count = 0
+            rows = []
             for form in ("8-k", "10-q", "10-k"):
                 url = "https://www.sec.gov/cgi-bin/browse-edgar"
                 params = {"action": "getcurrent", "type": form, "company": "", "dateb": "", "owner": "include", "start": 0, "count": 100, "output": "atom"}
@@ -1362,7 +1603,7 @@ class IntelligenceEngine:
                 for e in root.findall(".//a:entry", ns):
                     title = (e.findtext("a:title", default="", namespaces=ns) or "").strip()
                     summary = (e.findtext("a:summary", default="", namespaces=ns) or "").strip()
-                    updated = e.findtext("a:updated", default=utc_now().isoformat(), namespaces=ns)
+                    updated = e.findtext("a:updated", default="", namespaces=ns)
                     link = ""
                     ln = e.find("a:link", ns)
                     if ln is not None:
@@ -1374,15 +1615,17 @@ class IntelligenceEngine:
                             syms.append(ticker)
                     if not syms:
                         continue
-                    if self.ingest("sec", f"Form {form.upper()} - {title}", summary, link, syms, updated):
-                        count += 1
+                    rows.append({"source": "sec", "headline": f"Form {form.upper()} - {title}",
+                                 "summary": summary, "url": link, "symbols": syms, "ts": updated})
+            count = self._ingest_rows(rows)
             self.external_retry_after.pop("sec", None)
             self.source_health["sec"] = f"OK:{count}"
-            self.news_source_last_success["sec"] = utc_now().isoformat()
+            self._source_success("sec", rows, count)
         except Exception as exc:
             status = getattr(getattr(exc, "response", None), "status_code", None)
             delay = 24 * 3600 if status == 403 else 3600
             self.external_retry_after["sec"] = time.time() + delay
+            self._source_failure("sec", exc, self.external_retry_after["sec"])
             detail = f":{status}" if status is not None else ""
             self.source_health["sec"] = f"DEGRADED:{type(exc).__name__}{detail}:BACKOFF_{delay//60}M"
 
@@ -1395,14 +1638,25 @@ class IntelligenceEngine:
             bars = self.api.bars(proxies, "5Min", 50, start.isoformat(), end.isoformat(), self.cfg.stock_feed)
             ret: Dict[str, float] = {}
             market_times = {}
+            market_windows = {}
             for sym in proxies:
                 arr = bars.get(sym) or []
-                arr = [x for x in arr if parse_ts(x.get("t")) and parse_ts(x.get("t"))+timedelta(minutes=5) <= end]
-                vals = [safe_float(x.get("c")) for x in arr if safe_float(x.get("c")) > 0]
+                valid = {}
+                for row in arr:
+                    at = parse_ts(row.get("t"))
+                    close = safe_float(row.get("c"))
+                    if at and at + timedelta(minutes=5) <= end and math.isfinite(close) and close > 0:
+                        valid[at] = close
+                selected = sorted(valid.items())[-13:]
+                vals = [close for _, close in selected]
                 if len(vals) >= 2:
-                    base = vals[-min(13, len(vals))]
-                    ret[sym] = pct(base, vals[-1])
-                    market_times[sym] = (parse_ts(arr[-1]["t"])+timedelta(minutes=5)).isoformat()
+                    ret[sym] = pct(vals[0], vals[-1])
+                    start_at = selected[0][0] + timedelta(minutes=5)
+                    end_at = selected[-1][0] + timedelta(minutes=5)
+                    market_times[sym] = end_at.isoformat()
+                    market_windows[sym] = {"start": start_at.isoformat(), "end": end_at.isoformat(),
+                                           "minutes": round((end_at-start_at).total_seconds()/60, 2),
+                                           "bars": len(selected)}
             score = 50.0
             score += clamp(ret.get("SPY", 0) * 1600, -10, 10)
             score += clamp(ret.get("QQQ", 0) * 1200, -8, 8)
@@ -1426,9 +1680,11 @@ class IntelligenceEngine:
                 self.regime_label = "RISK_OFF"
             else:
                 self.regime_label = "NEUTRAL"
-            self.regime_returns = ret
-            self.market_times = market_times
-            self.market_asof = max(market_times.values(), default="")
+            with self.lock:
+                self.regime_returns = ret
+                self.market_times = market_times
+                self.market_windows = market_windows
+                self.market_asof = max(market_times.values(), default="")
             self.source_health["market_regime"] = "OK"
         except Exception as exc:
             self.source_health["market_regime"] = f"ERR:{type(exc).__name__}"
@@ -1566,7 +1822,7 @@ class IntelligenceEngine:
             def worker(k=key, task=fn):
                 try:
                     with requests.Session() as session:
-                        session.headers.update({'User-Agent':'TradingBot-Intelligence-V4/1.0'})
+                        session.headers.update({'User-Agent':'TradingBot-Intelligence-V5.1/1.0'})
                         self._provider_local.session = session
                         task()
                     print('NEWS_SOURCE_REFRESH '+k+' '+json.dumps({s:self.source_health.get(s) for s in ({'gdelt':['gdelt'],'sec':['sec'],'official':['fed','bls','eia'],'context':['ecb','norges_bank'],'world':list(PUBLIC_FEEDS),'crypto_context':['crypto_analysis']}[k])}),flush=True)
@@ -1810,10 +2066,10 @@ class IntelligenceEngine:
 
     def summary(self) -> Dict[str, Any]:
         with self.lock:
-            latest = [asdict(x) for x in list(self.items)[:8]]
+            latest = [asdict(x) for x in sorted(self.items, key=lambda item: item.ts, reverse=True)[:8]]
             return {
                 "enabled": True,
-                "version": "5.0-global-market-intelligence",
+                "version": "5.1-global-market-intelligence",
                 "world": dict(self.world),
                 "regime_score": round(self.regime_score, 1),
                 "regime_label": self.regime_label,
@@ -1824,6 +2080,7 @@ class IntelligenceEngine:
                 "last_update": self.last_update,
                 "source_health": dict(self.source_health),
                 "news_source_last_success": dict(self.news_source_last_success),
+                "source_diagnostics": self._source_diagnostics_snapshot(),
                 "context_news": dict(self.context_news),
                 "event_blackout": bool(self.event_blackout),
                 "momentum_crash_risk": bool(self.momentum_crash_risk),

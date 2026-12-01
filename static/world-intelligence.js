@@ -1,0 +1,140 @@
+/* Read-only world analysis. Missing evidence never becomes a positive signal. */
+(function () {
+  'use strict';
+  const sourceNames = {
+    alpaca_news: 'Alpaca nyhetsstrøm', alpaca_news_rest: 'Alpaca nyhetsoppslag',
+    gdelt: 'GDELT', sec: 'SEC selskapsmeldinger', treasury: 'US Treasury',
+    fed: 'Federal Reserve – renter', fed_all: 'Federal Reserve', fed_speeches: 'Fed – taler',
+    bls: 'BLS arbeidsmarked', eia: 'EIA energi', ecb: 'ECB', ecb_world: 'ECB nyheter',
+    norges_bank: 'Norges Bank', boe: 'Bank of England', rba: 'Reserve Bank of Australia',
+    statcan: 'Statistics Canada', noaa: 'NOAA', usgs: 'USGS',
+    guardian_world: 'The Guardian – verden', guardian_business: 'The Guardian – økonomi',
+    dw_world: 'DW – verden', cnbc_world: 'CNBC – verden', cnbc_top: 'CNBC – økonomi',
+    stock_stream: 'Aksjekurser', crypto_stream: 'Kryptokurser', crypto_analysis: 'Kryptoanalyse',
+    daily_factors: 'Daglige markedsfaktorer', market_regime: 'Markedsregime',
+    bls_calendar: 'BLS kalender', eia_calendar: 'EIA kalender', fomc_calendar: 'FOMC kalender'
+  };
+  const sectorNames = {ENERGY:'Energi', TECH:'Teknologi', BANKS:'Bank', AIRLINES:'Flyselskaper',
+    DEFENSE:'Forsvar', MATERIALS:'Råvarer og materialer', CONSUMER_DISCRETIONARY:'Syklisk forbruk',
+    RATES:'Lange renter / obligasjoner', GOLD:'Gull'};
+  const kindNames = {context:'Bakgrunn', deescalation:'Nedtrapping', escalation:'Konflikt',
+    supply_disruption:'Tilbudsforstyrrelse', supply_cut:'Produksjonskutt', demand_down:'Svakere etterspørsel',
+    demand_up:'Sterkere etterspørsel', oil_supply_cut:'Produksjonskutt', oil_supply_up:'Økt oljetilbud',
+    oil_demand_down:'Svakere oljeetterspørsel', refinery_disruption:'Raffineri / drivstoff',
+    inflation:'Inflasjon', rate_hike:'Renteøkning', rate_cut:'Rentekutt', tariffs:'Handel og toll',
+    bank_stress:'Bankuro', crypto_hack:'Kryptosikkerhet', crypto_adoption:'Kryptoadopsjon',
+    supply_increase:'Økt tilbud', supply_decrease:'Redusert tilbud', refining_disruption:'Raffineri / drivstoff',
+    demand_increase:'Økt etterspørsel', demand_decrease:'Svakere etterspørsel', easing:'Lavere renter',
+    tightening:'Strammere pengepolitikk', trade_restriction:'Handelsbegrensning', defense_spending:'Forsvarsutgifter', crypto_risk:'Kryptorisiko'};
+  const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const numeric = value => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value));
+  const percent = value => numeric(value) ? (Number(value)>0?'+':'')+(Number(value)*100).toFixed(2)+' %' : 'Utilgjengelig';
+  function localTime(value) {
+    if (!value) return 'Ikke registrert';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(String(value))) return value+' (tid ikke oppgitt)';
+    const date = new Date(value);
+    if (!Number.isFinite(date.getTime())) return 'Ukjent tidspunkt';
+    return date.toLocaleString('nb-NO',{timeZone:'Europe/Oslo',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
+  }
+  function elapsed(value, now) {
+    const stamp = new Date(value || '').getTime();
+    if (!Number.isFinite(stamp) || stamp > now+120000) return null;
+    return Math.max(0, (now-stamp)/1000);
+  }
+  function ageText(seconds) {
+    if (seconds == null) return 'alder ukjent';
+    if (seconds < 60) return 'under ett minutt';
+    if (seconds < 3600) return Math.floor(seconds/60)+' min';
+    return (seconds/3600).toFixed(1)+' t';
+  }
+  function sourceDescription(key, raw, diagnostics) {
+    const d = diagnostics || {}, status = String(raw || 'UNKNOWN'), state = String(d.state || '');
+    let level='unknown', label='Venter på kontroll';
+    if (/CONTACT_REQUIRED|CONFIG_REQUIRED|CONFIGURATION_REQUIRED/.test(status+' '+state)) {
+      level='warn'; label='Mangler kontaktoppsett – må konfigureres';
+    } else if (/DEGRADED|ERR|FAILED|UNAVAILABLE/.test(status+' '+state)) {
+      level='warn'; label=d.http_status?'Kilden svarte HTTP '+d.http_status:/Timeout/.test(status+' '+d.error)?'Kilden svarte ikke i tide':'Kilde utilgjengelig';
+    } else if (state==='NO_RECENT_ITEMS') {
+      level='neutral'; label='Svar mottatt – ingen ferske saker';
+    } else if (state==='EMPTY') {
+      level='neutral'; label='Gyldig svar uten daterte saker';
+    } else if (state==='UNCHANGED' || d.cached) {
+      level='ok'; label='Kontrollert – uendret innhold';
+    } else if (/CONNECTED/.test(status)) {
+      level='ok'; label='Strøm tilkoblet';
+    } else if (/^OK|REST_OK/.test(status) || state==='OK') {
+      level='ok'; label='Siste innhenting lyktes';
+    }
+    return {key, name:sourceNames[key]||key, raw:status, diagnostics:d, level, label};
+  }
+  function model(intelligence, now=Date.now()) {
+    const ii=intelligence||{}, w=ii.world||{}, coverage=w.coverage||{};
+    const health={...(w.source_health||{}),...(ii.source_health||{})};
+    const diagnostics={...(w.source_diagnostics||{}),...(ii.source_diagnostics||{})};
+    const sources=Object.keys({...health,...diagnostics}).sort().map(key=>sourceDescription(key,health[key],diagnostics[key]));
+    const age=elapsed(w.asof,now), interval=Number(w.interval_sec)||600;
+    const stale=age===null || age>Math.max(interval*1.5,900);
+    const events=Array.isArray(w.events)?w.events.slice(0,12):[];
+    const relevant=coverage.relevant_events ?? events.filter(e=>e.kind!=='context'&&!e.url_conflict).length;
+    const issues=sources.filter(s=>s.level==='warn');
+    return {w,coverage,events,relevant,sources,issues,age,stale,interval,now};
+  }
+  function link(url,label) {
+    try { const u=new URL(url); if (u.protocol==='https:'||u.protocol==='http:') return '<a href="'+esc(u.href)+'" target="_blank" rel="noopener noreferrer">'+esc(label)+'</a>'; } catch (_) {}
+    return '';
+  }
+  function periodLabel(row) {
+    const window=row.reaction_window||row.return_window||{};
+    if (numeric(window.minutes) && Number(window.minutes)>0) return Number(window.minutes).toFixed(0)+' min';
+    if (typeof row.reaction_period==='object' && numeric(row.reaction_period?.minutes)) return Number(row.reaction_period.minutes).toFixed(0)+' min';
+    return 'siste tilgjengelige 5-minuttersbarer';
+  }
+  function evidenceLabel(event) {
+    if (event.url_conflict || event.evidence_status==='URL_CONFLICT') return 'Motstridende kildelenke – utelatt fra signal';
+    if (event.corroborated) return 'Flere opphav – ikke en garanti for riktighet';
+    if (Number(event.primary_sources)>0 || Number(event.source_types?.OFFICIAL_PRIMARY)>0) return 'Primærkilde – én kilde';
+    return 'Én kilde – ikke uavhengig bekreftet';
+  }
+  function render(intelligence, doc, now) {
+    doc=doc || document;
+    const m=model(intelligence,now), w=m.w;
+    const set=(id,content,html=false)=>{const el=doc.getElementById(id);if(el)el[html?'innerHTML':'textContent']=content;};
+    const status=doc.getElementById('worldStatus');
+    if (status) status.className='worldNotice '+(m.stale?'worldWarn':m.issues.length?'worldPartial':'');
+    set('worldStatus',(m.stale?'Analysen venter eller er forsinket. ':'Siste analyse ')+localTime(w.asof)+
+      ' · '+ageText(m.age)+' siden · planlagt hvert '+Math.round(m.interval/60)+' minutt. Tidspunkter vises i norsk tid.');
+    const confirmed=m.coverage.corroborated_events ?? m.events.filter(e=>e.corroborated).length;
+    set('worldCoverage','<div class="worldMetric"><span>Relevante hendelser</span><b>'+esc(m.relevant)+'</b></div>'+
+      '<div class="worldMetric"><span>Hendelser med flere opphav</span><b>'+esc(confirmed)+'</b></div>'+
+      '<div class="worldMetric"><span>Kilder med feil / oppsettbehov</span><b>'+m.issues.length+'</b></div>',true);
+    set('worldExplanation',m.relevant===0?'Ingen relevante verdenshendelser i det mottatte grunnlaget fra siste 24 timer. Sektorscore 0 betyr manglende retningsgrunnlag, og sier ikke at markedet er risikofritt.':
+      'Hendelser fra siste 24 timer. Nyhetsscoren viser en vurdert retning. Kursendringen viser hva sektorens fond faktisk har gjort i perioden. De kan peke hver sin vei; samvariasjon beviser ikke årsak.');
+    const sectors=Object.entries(w.sectors||{}).map(([key,row])=>{
+      const n=Number(row.evidence_events)||0;
+      const evidence=String(row.evidence_status||'');
+      const note=(!n && (evidence==='NO_EVENT_EVIDENCE'||Number(row.hypothesis)===0))?'Ingen retningsgrunnlag':row.benchmark_scope==='BROAD_INDUSTRIAL_PROXY'?'Bredt industrifond – bekrefter ikke denne sektoren':row.reaction_confirmed?'Retning samsvarer med kursen':'Avventer samsvar / mer belegg';
+      return '<article class="worldSector"><h4>'+esc(sectorNames[key]||key)+'</h4><div class="worldSectorNumbers"><span>Nyhetsscore <b>'+esc(row.hypothesis??'Ukjent')+'</b></span><span>Kurs <b class="'+(Number(row.reaction)>0?'worldPositive':Number(row.reaction)<0?'worldNegative':'')+'">'+esc(percent(row.reaction))+'</b></span></div><p>'+esc(note)+'</p><small>'+esc(row.benchmark||'')+' · '+esc(periodLabel(row))+' · til '+esc(localTime(row.market_asof))+'</small></article>';
+    });
+    set('worldSectors',sectors.join('')||'<p>Venter på sektorgrunnlag.</p>',true);
+    set('worldEvents',m.events.map(e=>{
+      const articles=Array.isArray(e.source_articles)?e.source_articles:[];
+      const links=e.url_conflict?'':articles.length?articles.slice(0,3).map(a=>link(a.url,a.publisher||a.origin||a.source||'Kilde')).filter(Boolean).join(' · '):link(e.url,'Åpne kilden');
+      return '<article class="worldEvent"><div class="worldEventMeta">'+esc(kindNames[e.kind]||e.kind||'Bakgrunn')+' · '+esc(localTime(e.published_at))+'</div><h4>'+esc(e.headline)+'</h4><p>'+esc(evidenceLabel(e))+' · '+esc(e.independent_sources??1)+' opphav</p><div>'+links+'</div></article>';
+    }).join('')||'<p>Ingen ferske hendelser med gyldig publiseringstid er tilgjengelige.</p>',true);
+    set('worldSources',m.sources.map(s=>{
+      const d=s.diagnostics;
+      const windowLabel=numeric(d.fresh_window_days)?d.fresh_window_days+' kalenderdager':(d.fresh_window_hours??48)+' t';
+      let counts=numeric(d.fetched_items)?d.fetched_items+' lest / '+(d.fresh_items??'?')+' innen '+windowLabel+' / '+(d.accepted_items??0)+' nye':'Antall ikke rapportert';
+      return '<div class="worldSource"><div><strong>'+esc(s.name)+'</strong><span class="worldSourceState '+(s.level==='warn'?'worldNegative':'')+'">'+esc(s.label)+'</span></div><div>'+esc(counts)+'<br><small>Sist lyktes: '+esc(localTime(d.last_success_at))+' · nyeste sak: '+esc(localTime(d.latest_published_at))+'</small>'+(d.next_retry_at?'<br><small>Neste forsøk tidligst '+esc(localTime(d.next_retry_at))+'</small>':'')+'<details class="worldRaw"><summary>Teknisk status</summary>'+esc(s.raw)+'</details></div></div>';
+    }).join(''),true);
+    set('worldSourceSummary','Kildestatus · '+m.sources.length+' datakilder · '+m.issues.length+' trenger oppfølging');
+    set('worldProxies',Object.entries(w.proxies||{}).map(([symbol,p])=>'<div class="worldProxy"><strong>'+esc(symbol)+' · '+esc(p.underlying)+'</strong><b>'+esc(percent(p.return))+'</b><small>Fond som følger markedet (ETF) · '+esc(periodLabel(p))+' · '+esc(localTime(p.asof))+'</small><small>'+esc(p.data_label)+'</small></div>').join(''),true);
+    set('worldCrypto',Object.entries(w.crypto?.market||{}).map(([s,row])=>'<div class="worldProxy"><strong>'+esc(s)+'</strong><b>'+esc(percent(row.return_15m))+' / 15 min</b><small>'+(row.fresh?'Fersk kurs':'Utdatert eller ukjent kurs')+' · spread '+(numeric(row.spread_bps)?Number(row.spread_bps).toFixed(1):'ukjent')+' bp · '+esc(localTime(row.quote_asof))+'</small></div>').join('')||'<p>Venter på ferske kryptodata.</p>',true);
+    const upcoming=(w.calendar||[]).filter(e=>/^\d{4}-\d{2}-\d{2}$/.test(e.at||'')?e.at>=new Date(m.now).toISOString().slice(0,10):new Date(e.at).getTime()>=m.now-3600000).slice(0,10);
+    set('worldCalendar',upcoming.map(e=>'<li><time>'+esc(localTime(e.at))+'</time><span>'+esc(e.name)+'</span></li>').join('')||'<li>Ingen kommende kalenderhendelser er tilgjengelige.</li>',true);
+    set('worldDatedContext',(w.dated_context||[]).slice(0,10).map(e=>'<article class="worldEvent"><div class="worldEventMeta">'+esc(sourceNames[e.source]||e.source||'Offisiell kilde')+' · '+esc(localTime(e.published_at))+'</div><h4>'+esc(e.title||e.headline)+'</h4>'+link(e.url,'Åpne kilden')+'</article>').join('')||'<p>Ingen slike meldinger er tilgjengelige fra siste vellykkede innhenting.</p>',true);
+  }
+  const api={render,model,sourceDescription,percent,periodLabel,localTime,link,evidenceLabel};
+  if(typeof module!=='undefined'&&module.exports)module.exports=api;
+  else window.TradingWorldPanel=api;
+})();

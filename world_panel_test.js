@@ -1,0 +1,41 @@
+const assert = require('node:assert/strict');
+const panel = require('./static/world-intelligence.js');
+const now = Date.parse('2026-12-01T18:00:00Z');
+const stamp = '2026-12-01T17:59:00Z';
+
+const data = {
+  source_health: {gdelt:'DEGRADED:ReadTimeout:BACKOFF_30M',sec:'CONFIG_REQUIRED:CONTACT_REQUIRED',fed:'OK:0',treasury:'OK_CONTEXT_DATE_ONLY:1'},
+  source_diagnostics: {fed:{state:'OK',fetched_items:14,fresh_items:3,accepted_items:0,last_success_at:stamp},
+    treasury:{state:'OK_CONTEXT_DATE_ONLY',fetched_items:20,fresh_items:1,accepted_items:1,fresh_window_days:2,latest_published_at:'2026-11-30'}},
+  world:{asof:stamp,interval_sec:600,coverage:{relevant_events:0},events:[],sectors:{ENERGY:{hypothesis:0,reaction:null,evidence_events:0,evidence_status:'NO_EVENT_EVIDENCE'}}}
+};
+const model = panel.model(data,now);
+assert.equal(model.stale,false);
+assert.equal(model.issues.length,2);
+assert.equal(model.sources.find(s=>s.key==='fed').level,'ok');
+assert.match(model.sources.find(s=>s.key==='sec').label,/konfigureres/);
+assert.match(model.sources.find(s=>s.key==='gdelt').label,/ikke i tide/);
+assert.equal(panel.percent(null),'Utilgjengelig');
+assert.equal(panel.percent(0),'0.00 %');
+assert.equal(panel.percent(-0.0065),'-0.65 %');
+assert.equal(panel.model({world:{asof:'2026-12-01T17:00:00Z'}},now).stale,true);
+assert.equal(panel.model({world:{asof:'2026-12-01T19:00:00Z'}},now).stale,true);
+assert.equal(panel.link('javascript:alert(1)','source'),'');
+assert.equal(panel.periodLabel({reaction_window:{minutes:70}}),'70 min');
+assert.match(panel.localTime('2026-12-09'),/tid ikke oppgitt/);
+assert.match(panel.evidenceLabel({source_types:{OFFICIAL_PRIMARY:1}}),/Primærkilde/);
+
+const nodes = new Map();
+const doc = {getElementById:id=>{if(!nodes.has(id))nodes.set(id,{});return nodes.get(id)}};
+data.world.events=[{headline:'<img src=x onerror=alert(1)>',kind:'context',url:'javascript:alert(1)',source_types:{OTHER_PUBLISHER:1},independent_sources:1},
+  {headline:'Conflicting URL',kind:'context',url:'https://example.com/story',url_conflict:true,evidence_status:'URL_CONFLICT'}];
+panel.render(data,doc,now);
+assert.ok(!nodes.get('worldEvents').innerHTML.includes('<img'));
+assert.ok(!nodes.get('worldEvents').innerHTML.includes('javascript:'));
+assert.ok(!nodes.get('worldEvents').innerHTML.includes('href="https://example.com/story"'));
+assert.match(nodes.get('worldEvents').innerHTML,/utelatt fra signal/);
+assert.match(nodes.get('worldSources').innerHTML,/14 lest \/ 3 innen 48 t \/ 0 nye/);
+assert.match(nodes.get('worldSources').innerHTML,/20 lest \/ 1 innen 2 kalenderdager \/ 1 nye/);
+assert.match(nodes.get('worldExplanation').textContent,/manglende retningsgrunnlag/);
+assert.match(nodes.get('worldSectors').innerHTML,/Utilgjengelig/);
+console.log('World panel: source states, freshness, zero counts, periods, provenance and injection checks passed.');

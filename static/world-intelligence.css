@@ -1,0 +1,29 @@
+.worldCard{grid-column:1/-1;min-width:0;margin:12px 0 !important}
+#worldPanel{max-width:100%;overflow-wrap:anywhere;font-size:13px;line-height:1.55}
+#worldPanel>summary{cursor:pointer;font-size:17px;font-weight:700;padding:4px 0}
+#worldPanel h3{font-size:14px;margin:18px 0 8px;color:#c8efff}
+#worldPanel h4{font-size:13px;margin:0 0 6px;line-height:1.5}
+#worldPanel p{margin:5px 0 10px}
+#worldPanel small,.worldEventMeta{font-size:11px;color:#97b5c7}
+#worldPanel a{color:#8ae0ff;text-decoration:underline;text-underline-offset:3px}
+.worldNotice{margin:12px 0;padding:10px 12px;border-left:3px solid #56c4e4;background:#0a263c}
+.worldWarn,.worldPartial{border-left-color:#e4b253}
+.worldCoverage{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:12px 0}
+.worldMetric{background:#092036;border:1px solid #1e4965;border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:4px}
+.worldMetric span{font-size:12px;color:#a8c5d7}.worldMetric b{font-size:23px;line-height:1.3}
+.worldSectorGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:10px}
+.worldSector{border:1px solid #21455b;border-radius:8px;padding:12px;background:#071d2e;min-width:0}
+.worldSectorNumbers{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px}
+.worldSector p{font-size:11px;color:#b7cfdf}.worldPositive{color:#72e0be}.worldNegative{color:#ffc4a1}
+.worldEventGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:10px}
+.worldEvent{border:1px solid #21455b;border-radius:8px;background:#071d2e;padding:12px;min-width:0}
+.worldEvent p{font-size:11px;color:#aec5d5}.worldEventMeta{margin-bottom:6px}
+.worldDetail{margin-top:15px;border-top:1px solid #22455a;padding-top:10px}
+.worldDetail>summary{cursor:pointer;font-weight:650;font-size:13px}
+.worldSource{display:grid;grid-template-columns:minmax(190px,.7fr) minmax(0,1.3fr);gap:12px;border-bottom:1px solid #15394e;padding:10px 0}
+.worldSourceState{display:block;font-size:12px;margin-top:3px}.worldRaw{font-size:11px;color:#9bb5c6;margin-top:4px}
+.worldRaw summary{cursor:pointer}.worldProxyGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:10px;margin-top:10px}
+.worldProxy{display:flex;flex-direction:column;gap:4px;border:1px solid #1a4058;padding:10px;border-radius:8px;min-width:0}
+.worldCalendar{padding:0;list-style:none}.worldCalendar li{display:grid;grid-template-columns:minmax(145px,.4fr) minmax(0,1fr);gap:12px;padding:7px 0;border-bottom:1px solid #15394e}
+.worldFooter{color:#a7c1d2;margin-top:15px !important;font-size:12px}
+@media(max-width:640px){.worldCoverage{grid-template-columns:minmax(0,1fr)}.worldMetric{flex-direction:row;align-items:center;justify-content:space-between}.worldSource,.worldCalendar li{grid-template-columns:minmax(0,1fr);gap:4px}#worldPanel>summary{font-size:15px}}
