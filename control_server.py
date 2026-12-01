@@ -2339,31 +2339,107 @@ HTML = r"""\n<!doctype html>
         overflow:auto !important;
       }
     }
-    /* V4.14: nine KPI cards and SIM details need intrinsic row heights. */
+    /* Intrinsic dashboard layout: no fixed-height cards or inaccessible overlay. */
+    html,body{
+      width:100% !important;max-width:100% !important;
+      height:auto !important;min-height:100% !important;
+      overflow-x:hidden !important;overflow-y:auto !important;
+    }
+    .wrap{
+      display:flex !important;flex-direction:column !important;
+      box-sizing:border-box !important;
+      width:calc(100% - 64px) !important;max-width:none !important;
+      min-width:0 !important;height:auto !important;min-height:100vh !important;
+      margin:0 0 0 64px !important;padding:10px 14px 24px 4px !important;
+      gap:10px !important;overflow:visible !important;
+    }
+    .wrap>*{min-width:0;max-width:100%;flex-shrink:0}
+    .topbar{
+      display:flex !important;flex-wrap:wrap !important;align-items:center !important;
+      height:auto !important;min-height:86px !important;overflow:visible !important;
+      margin:0 !important;gap:10px !important;
+    }
+    .brand,.brandCopy,.brandTitleRow,.navActions{min-width:0 !important;max-width:100% !important}
+    .brandTitleRow,.navActions{flex-wrap:wrap !important}
+    .navActions{margin-right:0 !important;position:relative !important;z-index:6 !important}
+    .headerTagline{display:none !important}
+    .headerHeroArt,.headerHeroArt *,body:before,.wrap:before{pointer-events:none !important}
+    .headerHeroArt{overflow:hidden !important;max-width:100% !important}
+    .kpiStrip{
+      height:auto !important;min-height:0 !important;margin:0 !important;
+      grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr)) !important;
+      grid-auto-rows:auto !important;gap:8px !important;align-items:stretch !important;
+    }
+    .kpiCard{height:auto !important;min-height:84px !important;min-width:0 !important;overflow-wrap:anywhere}
+    .kpiCard:after,.kpiCard:before{pointer-events:none !important}
+    .saxoKpi{grid-column:span 2;display:block !important}
     #saxoDetails{overflow-wrap:anywhere}
-    @media (min-width:1081px){
-      html,body{height:auto !important;overflow-y:auto !important}
-      .wrap{
-        display:grid !important;
-        width:calc(100vw - 60px) !important;
-        min-width:0 !important;
-        margin:0 0 0 58px !important;
-        height:auto !important;
-        min-height:100vh !important;
-        grid-template-rows:minmax(82px,9.5vh) auto minmax(330px,43vh) minmax(210px,30vh) 30px !important;
-        overflow:visible !important;
-      }
-      .kpiStrip{height:auto !important;grid-template-columns:repeat(7,minmax(0,1fr)) !important;grid-auto-rows:minmax(84px,auto) !important}
-      .kpiCard{height:auto !important;min-height:84px !important}
-      .saxoKpi{
-        grid-column:span 6;
-        display:grid;
-        grid-template-columns:160px minmax(0,1fr);
-        column-gap:16px;
-        align-content:center;
-      }
-      .saxoKpi .kpiHead,.saxoKpi .kpiValue{grid-column:1}
-      .saxoKpi #saxoDetails{grid-column:2;grid-row:1/span 2;align-self:center}
+    #saxoConnectLink{max-width:100%;white-space:normal}
+    .mainGrid{
+      display:grid !important;height:auto !important;min-height:0 !important;
+      grid-template-columns:minmax(0,1.05fr) minmax(0,1fr) minmax(220px,.65fr) !important;
+      align-items:start !important;gap:10px !important;margin:0 !important;
+    }
+    .mainGrid>.card,.sideCard,.sideRail,.ordersDetails{
+      height:auto !important;min-height:0 !important;max-height:none !important;
+      min-width:0 !important;overflow:visible !important;
+    }
+    .sideRail{grid-template-columns:minmax(0,1fr) !important;grid-template-rows:auto !important;align-content:start !important}
+    .card{height:auto !important;max-height:none !important;overflow:visible !important}
+    .cardTitle,.cardHead,.statusVal,.statusNotes,.profitDetails,.utilityBody{min-width:0;overflow-wrap:anywhere}
+    .statusItem,.statusItem.wide{grid-template-columns:minmax(85px,40%) minmax(0,1fr) !important;min-height:28px !important;height:auto !important}
+    .statusGrid{grid-template-columns:minmax(0,1fr) !important}
+    .utilityBody,.profitDetails{max-height:none !important;height:auto !important;overflow:visible !important}
+    .row,.filterArea,.tableHead{flex-wrap:wrap !important;min-width:0 !important}
+    .strategyRow{grid-template-columns:minmax(0,1fr) minmax(0,165px) !important}
+    .strategyRow select,.row input,.row button,.filterArea input{max-width:100% !important;min-width:0 !important}
+    .btn,.filterBtn{white-space:normal !important;overflow-wrap:anywhere;max-width:100%}
+    .heroControls{grid-template-columns:repeat(2,minmax(0,1fr)) !important}
+    .heroControls .danger{grid-column:1/-1}
+    .tableCard{
+      display:block !important;height:auto !important;min-height:0 !important;
+      overflow:visible !important;margin:0 !important;
+    }
+    .tableCard>.tableWrap,.ordersDetails .tableWrap,.card .tableWrap{
+      height:auto !important;max-height:min(60vh,560px) !important;
+      min-height:0 !important;max-width:100% !important;overflow:auto !important;
+      scrollbar-width:auto !important;scrollbar-color:#159edd #031321;
+      -webkit-overflow-scrolling:touch;
+    }
+    .symbolsTable{min-width:1120px !important;width:100% !important}
+    .symbolsTable th,.symbolsTable td{padding:7px 8px !important;line-height:1.3 !important}
+    .ordersDetails,.ordersDetails[open]{
+      position:static !important;inset:auto !important;height:auto !important;
+      min-height:0 !important;max-height:none !important;margin:0 !important;overflow:visible !important;
+    }
+    .ordersDetails summary{height:auto !important;min-height:36px !important;cursor:pointer}
+    .hudRailActual{
+      display:flex !important;pointer-events:auto !important;box-sizing:border-box !important;
+      left:8px !important;top:10px !important;bottom:10px !important;
+      width:48px !important;padding:7px 5px !important;gap:7px !important;
+      overflow-y:auto !important;overflow-x:hidden !important;overscroll-behavior:contain;
+      scrollbar-width:thin;
+    }
+    .hudRailActual>div{flex:0 0 34px !important;min-height:34px !important;width:34px !important;cursor:pointer;pointer-events:auto !important}
+    .hudRailActual>div:focus-visible,.btn:focus-visible,.filterBtn:focus-visible,summary:focus-visible,select:focus-visible{outline:2px solid #8cf5ff !important;outline-offset:2px}
+    #hudQuickPanel{top:12px !important;bottom:auto !important;left:64px !important;max-height:calc(100vh - 24px) !important;max-height:calc(100dvh - 24px) !important;overflow:auto !important}
+    @media(max-width:1240px){
+      .mainGrid{grid-template-columns:repeat(2,minmax(0,1fr)) !important}
+      .sideRail{grid-column:1/-1 !important;grid-template-columns:repeat(2,minmax(0,1fr)) !important}
+    }
+    @media(max-width:850px){
+      .wrap{width:100% !important;margin:0 !important;padding:8px 10px 18px !important}
+      .hudRailActual{position:sticky !important;top:0 !important;left:auto !important;bottom:auto !important;width:auto !important;height:auto !important;max-height:none !important;flex-direction:row !important;justify-content:flex-start !important;margin:0 8px !important;overflow-x:auto !important;overflow-y:hidden !important}
+      #hudQuickPanel{left:10px !important;top:64px !important;width:min(460px,calc(100% - 20px)) !important;max-height:calc(100dvh - 76px) !important}
+      .mainGrid{grid-template-columns:minmax(0,1fr) !important}
+      .sideRail{grid-column:auto !important;grid-template-columns:repeat(2,minmax(0,1fr)) !important}
+    }
+    @media(max-width:480px){
+      .kpiStrip{grid-template-columns:repeat(2,minmax(0,1fr)) !important}
+      .saxoKpi{grid-column:1/-1 !important}
+      .heroControls,.strategyRow,.sideRail{grid-template-columns:minmax(0,1fr) !important}
+      .heroControls .danger{grid-column:auto}
+      .statusItem,.statusItem.wide{grid-template-columns:minmax(80px,38%) minmax(0,1fr) !important}
     }
 </style>
 </head>
@@ -2443,7 +2519,7 @@ HTML = r"""\n<!doctype html>
       <details class="utility" id="controlDetails" ontoggle="document.getElementById('controlToggle').setAttribute('aria-expanded',String(this.open))">
         <summary>Avansert og ordrekontroll</summary>
         <div class="utilityBody">
-          <div class="row"><button class="btn ghost" onclick="toggleBool('extended_hours')">Extended av/på</button><button class="btn ghost" onclick="toggleBool('test_mode')">TestMode av/på</button><button class="btn ghost" onclick="postControl('/api/control',{kill:false})">Nullstill nødstop</button></div>
+          <div class="row"><button class="btn ghost" onclick="toggleBool('extended_hours')">Extended av/på</button><button class="btn ghost" onclick="toggleBool('test_mode')">TestMode av/på</button><button class="btn ghost" onclick="toggleBool('paper_edge_research')">PAPER-læring av/på</button><button class="btn ghost" onclick="postControl('/api/control',{kill:false})">Nullstill nødstop</button></div>
           <div id="paperTests"><h3>Ordrekontroll – PAPER, ingen ordre sendes</h3><div class="row"><input id="buySym" value="AAPL" style="width:110px"><input id="buyQty" type="number" value="1" step="0.001" style="width:90px"><button class="btn good" onclick="testBuy()">KONTROLLER KJØP</button><input id="sellSym" value="AAPL" style="width:110px"><button class="btn danger" onclick="testSellAll()">KONTROLLER POSISJON</button></div></div>
         </div>
       </details>
@@ -2674,6 +2750,11 @@ function hudNavigate(target){
       add('Siste utførte ordre (UTC)',activity.last_fill_utc||'Ukjent');
       const shadow=st.adaptive_edge?.shadow?.models||{};
       add('Positive signaler',diag.positive_signals??0);
+      add('PAPER-læring',diag.paper_edge_research===true?'PÅ (eksperimentell)':'AV');
+      for(const [market,x] of Object.entries(diag.edge_admission||{})){
+        add(market+' Edge: alle / strenge / læring',x.total_pass+' / '+x.strict_pass+' / '+x.research_pass+' av '+x.positive);
+        if(market==='STOCK')add('Aksjer: Edge + øvrige rangeringskrav',x.other_gates_and_edge_pass+' av '+x.other_gates_pass);
+      }
       const audit=st.order_audit||{};for(const [label,key] of [['Avviste ordre 24t','rejected_24h'],['Delvis fylte','partially_filled_open'],['Dupliserte klient-ID','duplicate_client_ids'],['Meglerposisjoner','broker_positions']])add(label,audit.verified?audit[key]:'Ukjent');add('Motorsyklus',st.cycle_duration_sec??'Ukjent');
       for(const [reason,n] of Object.entries(diag.blocker_counts||{}))add('Blokkert: '+reason,n);
       for(const [model,stats] of Object.entries(shadow)){
@@ -2699,7 +2780,7 @@ async function fetchDashboardStatus(){const r=await apiFetch('/api/status?compac
 function updateKpis(s,running,cr,guardBad,guardPending){const p=s.profit_summary||{};const cls=v=>Number(v)>0?'pos':Number(v)<0?'neg':'';setKpi('kpi_today',money(p.today_usd??s.day_pnl_usd),cls(p.today_usd??s.day_pnl_usd));setKpi('kpi_3d',p.days3_usd==null?'-':money(p.days3_usd),cls(p.days3_usd));setKpi('kpi_7d',p.days7_usd==null?'-':money(p.days7_usd),cls(p.days7_usd));const _unmanaged=Object.values((s.risk_supervision||{}).unmanaged_positions||{});const _risky=_unmanaged.some(x=>x?.protection_status!=='STOP_ORDER_PRESENT')||(s.risk_supervision||{}).broker_data_fresh===false;setKpi('kpi_guard',_risky?'UKJENT':guardBad?'AVSTEM':_unmanaged.length?'MANUELL':guardPending?'EXIT':'OK',_risky||guardBad?'neg':_unmanaged.length?'warn':'pos');setKpi('kpi_cloud',cr.render?(cr.always_on_expected?'24/7 OK':'FREE'):'LOKAL',cr.always_on_expected?'pos':cr.render?'warn':'');const ru=s.render_usage||{};const rup=String(ru.policy||'UNMETERED').toUpperCase();const usage=ru.percent==null?'IKKE KOBLET':Number(ru.used_gb||0).toFixed(2)+'/'+Number(ru.cap_gb||5).toFixed(0)+' GB';setKpi('kpi_usage',usage,(rup==='HARD'||rup==='OVER')?'neg':rup==='NORMAL'?'pos':'');dashboardRefreshMs=(rup==='HARD'||rup==='OVER')?120000:rup==='STRONG'?90000:rup==='SAVE'?75000:rup==='WARN'?60000:10000;setKpi('kpi_alpaca',s.auth_ok===true?'Tilkoblet':s.auth_ok===false?'Feil':'Venter',s.auth_ok===true?'pos':s.auth_ok===false?'neg':'');const sx=s.saxo_sim||{};const sxState=String(sx.state||'DISABLED');const saxoButton=document.getElementById('saxoConnectLink');if(saxoButton){const connected=sx.account_connected===true&&sx.oauth_refresh_ready===true&&sx.token_persisted===true;saxoButton.style.display=connected?'none':'inline-block';saxoButton.textContent=sx.account_connected===true?'Saxo SIM er tilkoblet':'Koble til Saxo SIM';}setKpi('kpi_saxo',sxState==='DATA_ACCESS_DENIED'?'KONTO OK – DATA NEKTET':sxState==='ACCOUNT_ACCESS_DENIED'?'KONTO NEKTET':sxState==='RUNNING_SIM'?'SIM AKTIV':sxState==='DISABLED'?'AV':sxState==='WAITING_FOR_SIM_TOKEN'?'VENTER TOKEN':sxState,sxState==='RUNNING_SIM'?'pos':sxState==='ERROR'?'neg':'');document.getElementById('saxoDetails').textContent='State: '+sxState+' • konto: '+(sx.account_connected===true?'tilkoblet':'ikke bekreftet')+'\nSymboler: '+Number(sx.symbols_resolved||0)+'/'+Number(sx.symbols_requested||0)+' • posisjoner: '+Number(sx.positions||0)+'\nTrafikk: '+Number(sx.traffic_day_mb||0).toFixed(2)+' MB i dag / '+Number(sx.traffic_month_mb||0).toFixed(2)+' MB måned\nSiste poll: '+(sx.last_successful_poll||'ingen')+'\n'+(sx.error||sx.note||'');const raw=String(s.last_update||'');let t='-';try{const d=new Date(raw);if(!Number.isNaN(d.getTime()))t=d.toLocaleTimeString('no-NO',{hour:'2-digit',minute:'2-digit',second:'2-digit'})}catch(e){}setKpi('kpi_updated',t);const chip=document.getElementById('headerRunChip');if(chip){chip.textContent=!running?'TRADING PAUSET':s.render_usage?.new_entries_blocked?'KJØP SPERRET – TRAFIKK':s.storage_budget?.new_entries_blocked?'KJØP SPERRET – DISK':'PAPER AKTIV';chip.className='runChip '+(running&&!s.render_usage?.new_entries_blocked&&!s.storage_budget?.new_entries_blocked?'on':'off')}}
 async function refresh(force=false){try{const s=await fetchDashboardStatus();hudLatestStatus=s;const live=Boolean(s.auth_ok)&&String(s.engine_state||'').toUpperCase()==='RUNNING';document.getElementById('liveDot').className='dot '+(live?'ok':'bad');document.getElementById('liveText').textContent=live?'ONLINE':'IKKE KLAR';const running=Boolean(s.armed)&&!Boolean(s.paused)&&!Boolean(s.kill);document.getElementById('st_engine').textContent=s.engine_state||'-';document.getElementById('st_version').textContent=s.version||'-';document.getElementById('st_auth').innerHTML=pill(s.auth_ok);document.getElementById('st_running').innerHTML=pill(running);const cr=s.cloud_runtime||{};const cloudEl=document.getElementById('st_cloud');if(cr.render){cloudEl.innerHTML=cr.always_on_expected?'<span class="pill good">24/7 OK</span>':'<span class="pill bad">RENDER FREE</span>'}else{cloudEl.innerHTML='<span class="pill neutral">LOKAL</span>'}const eg=s.execution_guard||{};const riskSupervision=s.risk_supervision||{};const unmanaged=riskSupervision.unmanaged_positions||{};const unmanagedSymbols=Object.keys(unmanaged);const unverified=unmanagedSymbols.filter(x=>unmanaged[x]?.protection_status!=='STOP_ORDER_PRESENT');const guardBad=Number(eg.reconcile_required||0)>0||unverified.length>0||riskSupervision.broker_data_fresh===false;const guardPending=Number(eg.active_exits||0)>0;document.getElementById('st_guard').innerHTML=guardBad?'<span class="pill bad">'+(unverified.length?'UBESKYTTET/UKJENT '+unverified.length:riskSupervision.broker_data_fresh===false?'MEGLERDATA UKJENT':'AVSTEM '+Number(eg.reconcile_required||0))+'</span>':unmanagedSymbols.length?'<span class="pill neutral">MANUELL STOPP '+unmanagedSymbols.length+'</span>':guardPending?'<span class="pill neutral">EXIT '+Number(eg.active_exits||0)+'</span>':'<span class="pill good">OK</span>';updateKpis(s,running,cr,guardBad,guardPending);document.getElementById('st_market').textContent=(s.market_mode||'auto').toUpperCase();document.getElementById('st_session').textContent=s.stock_session||'-';document.getElementById('st_crypto').innerHTML=pill(s.crypto_24_7);document.getElementById('st_paper').innerHTML=pill(s.paper);const currentStrategy=(s.market_mode==='crypto'?(s.crypto_strategy_mode||s.strategy_mode):s.strategy_mode)||'-';
 const selectedStrategy=(s.market_mode==='crypto'?(s.selected_crypto_strategy_mode||s.selected_strategy_mode):(s.selected_strategy_mode||s.strategy_mode))||'-';
-document.getElementById('st_strategy').textContent=(currentStrategy===selectedStrategy?currentStrategy:currentStrategy+' (bytter til '+selectedStrategy+')')+(s.market_mode==='auto'?' / krypto '+(s.crypto_strategy_mode||'-'):'');const ii=s.intelligence||{};document.getElementById('st_intel').innerHTML=pill(ii.enabled!==false);const pe=s.profit_engine||{};document.getElementById('st_edge').innerHTML=pill(pe.enabled!==false);const ah=s.audit_health||{},lh=s.learning_health||{},bh=s.broker_history||{},sb=s.storage_backup||{};const storageLabel=sb.configured?(sb.last_error?'backupfeil':sb.last_success_utc?'databasebackup hver 5. min':'backup venter'):ah.persistent===false?'midlertidig lagring':'lokal lagring';document.getElementById('auditSummary').textContent='Historikk: '+((ah.last_error||lh.last_error)?'lagringsfeil':storageLabel)+' • Alpaca '+(bh.stream||'starter')+' • '+(bh.sync_complete?'historikk hentet':'historikk venter');const ae=s.adaptive_edge||{},md=s.market_data||{};const sh=ae.shadow?.models||{};const shN=Object.values(sh).reduce((a,x)=>a+Number(x?.samples||0),0);document.getElementById('st_adaptive').textContent=`${String(md.stock_feed||'iex').toUpperCase()} • router ${ae.router?'ON':'OFF'} • univers ${s.stock_session==='CLOSED'?'stengt':s.market_mode==='crypto'?'av':`${Number(ae.active_symbols||0)}/${Number(ae.total_symbols||0)}`} • shadow ${shN}`;document.getElementById('st_regime').textContent=(ii.regime_label||'-')+' '+(ii.regime_score??'');document.getElementById('st_risk').textContent=(ii.global_risk??'-')+'/100';document.getElementById('st_news').textContent=ii.last_headline||'-';document.getElementById('st_pnl').textContent=fmt(s.day_pnl_usd);renderProfit(s.profit_summary||{today_usd:s.day_pnl_usd});document.getElementById('st_last').textContent=s.last_update||'';document.getElementById('st_notes').textContent=s.notes||'';const act=s.trade_activity||{};document.getElementById('st_filled_24h').textContent=act.filled_orders_24h==null?'Ukjent':(act.history_may_be_capped?'Minst ':'')+act.filled_orders_24h;document.getElementById('st_last_fill').textContent=act.last_fill_utc||'Ukjent';if(!strategySaving&&!strategyChoiceDirty){
+document.getElementById('st_strategy').textContent=(currentStrategy===selectedStrategy?currentStrategy:currentStrategy+' (bytter til '+selectedStrategy+')')+(s.market_mode==='auto'?' / krypto '+(s.crypto_strategy_mode||'-'):'');const ii=s.intelligence||{};document.getElementById('st_intel').innerHTML=pill(ii.enabled!==false);const pe=s.profit_engine||{};document.getElementById('st_edge').innerHTML=pill(pe.enabled!==false)+(s.entry_diagnostics?.paper_edge_research===true?' • PAPER-læring':'');const ah=s.audit_health||{},lh=s.learning_health||{},bh=s.broker_history||{},sb=s.storage_backup||{};const storageLabel=sb.configured?(sb.last_error?'backupfeil':sb.last_success_utc?'databasebackup hver 5. min':'backup venter'):ah.persistent===false?'midlertidig lagring':'lokal lagring';document.getElementById('auditSummary').textContent='Historikk: '+((ah.last_error||lh.last_error)?'lagringsfeil':storageLabel)+' • Alpaca '+(bh.stream||'starter')+' • '+(bh.sync_complete?'historikk hentet':'historikk venter');const ae=s.adaptive_edge||{},md=s.market_data||{};const sh=ae.shadow?.models||{};const shN=Object.values(sh).reduce((a,x)=>a+Number(x?.samples||0),0);document.getElementById('st_adaptive').textContent=`${String(md.stock_feed||'iex').toUpperCase()} • router ${ae.router?'ON':'OFF'} • univers ${s.stock_session==='CLOSED'?'stengt':s.market_mode==='crypto'?'av':`${Number(ae.active_symbols||0)}/${Number(ae.total_symbols||0)}`} • shadow ${shN}`;document.getElementById('st_regime').textContent=(ii.regime_label||'-')+' '+(ii.regime_score??'');document.getElementById('st_risk').textContent=(ii.global_risk??'-')+'/100';document.getElementById('st_news').textContent=ii.last_headline||'-';document.getElementById('st_pnl').textContent=fmt(s.day_pnl_usd);renderProfit(s.profit_summary||{today_usd:s.day_pnl_usd});document.getElementById('st_last').textContent=s.last_update||'';document.getElementById('st_notes').textContent=s.notes||'';const act=s.trade_activity||{};document.getElementById('st_filled_24h').textContent=act.filled_orders_24h==null?'Ukjent':(act.history_may_be_capped?'Minst ':'')+act.filled_orders_24h;document.getElementById('st_last_fill').textContent=act.last_fill_utc||'Ukjent';if(!strategySaving&&!strategyChoiceDirty){
   const select=document.getElementById('strategySel');
   const saved=s.selected_strategy_mode||s.strategy_mode||'scalp';
   if(['scalp','hype','trend','cross'].includes(saved))select.value=saved;
@@ -2834,12 +2915,12 @@ def api_control_post():
         "take_profit_pct","stop_loss_pct","trailing_activate_pct","trailing_stop_pct","max_hold_sec","refresh_bars_every_sec",
         "crypto_cooldown_sec","crypto_take_profit_pct","crypto_stop_loss_pct","crypto_trailing_activate_pct","crypto_trailing_stop_pct",
         "crypto_max_hold_sec","crypto_max_spread_bps","crypto_taker_fee_bps","crypto_min_net_edge_bps","crypto_entry_confirm_bars",
-        "activity_profile","intelligence_enabled","intelligence_entry_score","intelligence_exit_score",
+        "activity_profile","intelligence_enabled","intelligence_entry_score","intelligence_exit_score","paper_edge_research",
         "soft_exit_min_hold_sec","soft_exit_confirm_sec","entry_require_signal_reset","stock_entry_cutoff_min","stock_flatten_before_close_min","stock_loss_streak_window_sec","stock_loss_streak_count","stock_loss_streak_cooldown_sec","decision_log_interval_sec",
         "adaptive_router_enabled","dynamic_universe_enabled","dynamic_universe_top_n","sector_confirmation_enabled","champion_challenger_enabled","shadow_log_interval_sec"
     }
     enums = {'market_mode': {'auto','stocks','crypto'}, 'activity_profile': {'active','balanced'}, 'strategy_mode': {'scalp','hype','trend','cross'}, 'crypto_strategy_mode': {'scalp','trend','cross'}}
-    bools = {'paused','kill','armed','extended_hours','test_mode','intelligence_enabled','entry_require_signal_reset','adaptive_router_enabled','dynamic_universe_enabled','sector_confirmation_enabled','champion_challenger_enabled'}
+    bools = {'paused','kill','armed','extended_hours','test_mode','intelligence_enabled','entry_require_signal_reset','adaptive_router_enabled','dynamic_universe_enabled','sector_confirmation_enabled','champion_challenger_enabled','paper_edge_research'}
     if set(patch)-allowed:
         return jsonify(ok=False,error='unknown_control'),400
     for key,value in patch.items():

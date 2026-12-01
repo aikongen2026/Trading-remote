@@ -132,10 +132,11 @@ def order_audit(orders, positions, now, broker_fresh):
             "note": "Snapshot only; not a full execution/ownership audit."}
 
 
-def entry_control_allows(control, market, expected_mode):
+def entry_control_allows(control, market, expected_mode, *, research_entry=False):
     """Recheck current user controls directly before submitting a new entry."""
     return (isinstance(control, dict) and control.get("armed") is True
             and not control.get("paused") and not control.get("kill") and not control.get("test_mode")
+            and (not research_entry or (control.get("paper_edge_research", True) is True and control.get("activity_profile", "active") == "active"))
             and control.get("market_mode", "auto") == expected_mode
             and expected_mode in (("auto", "stocks") if market == "STOCK" else ("auto", "crypto")))
 
@@ -173,3 +174,51 @@ def rank_gate_summary(symbols_state):
             group["rank_qualified"] += 1
     return {"positive_flat_stocks": positive, "independent_failures": dict(failures),
             "first_actions": dict(first), "by_strategy": {k:dict(v) for k,v in strategies.items()}}
+
+def paper_stock_research_selection(rows, fraction=5/7):
+    """Target 45/63 positive signals without replacing hard execution gates.
+
+    Strict passes never lose admission. Rank only plans already permitted by
+    the bounded research policy. No fabricated positives, no order quota.
+    """
+    positive = [(s, r) for s, r in rows.items()
+                if r[4] > 0 and float(r[0].get("pos_qty") or 0) <= 0]
+    target = math.ceil(len(positive) * fraction)
+    strict = [(s, r) for s, r in positive if r[6] is not None and r[6].strict_allowed]
+    research = [(s, r) for s, r in positive if r[6] is not None
+                and r[6].allowed and r[6].entry_policy == "paper_stock_exploration"]
+    # Prefer stronger estimates. Symbol tie-break makes equal scores deterministic.
+    def rank(item):
+        trace = item[1][0].get("debug", {}).get("rank_gate_trace", {})
+        executable = all(trace.get(k) for k in ("fresh", "spread_ok", "intel_ok"))
+        return (not executable, -item[1][6].expected_value_bps, -item[1][6].score, item[0])
+    research.sort(key=rank)
+    selected = {s for s, _ in research[:max(0, target-len(strict))]}
+    return selected, {"positive": len(positive), "target": target, "strict": len(strict),
+                      "research_available": len(research), "research_selected": len(selected),
+                      "admission_shortfall": max(0, target-len(strict)-len(selected))}
+
+
+def edge_admission_summary(symbols_state):
+    """Compare strict and actual admission, without conflating admission with orders."""
+    result = {}
+    for st in symbols_state.values():
+        if st.get("market") not in ("STOCK", "CRYPTO") or int(st.get("signal") or 0) <= 0 or float(st.get("pos_qty") or 0) > 0:
+            continue
+        d = st.get("debug") or {}
+        m = result.setdefault(st["market"], {"positive": 0, "planned": 0, "strict_pass": 0,
+            "research_pass": 0, "total_pass": 0, "other_gates_pass": 0, "other_gates_and_edge_pass": 0})
+        m["positive"] += 1
+        planned = d.get("strict_edge_allowed") is not None
+        strict = d.get("strict_edge_allowed") is True
+        research = d.get("edge_policy") in ("paper_stock_exploration", "paper_crypto_positive_edge")
+        m["planned"] += int(planned)
+        m["strict_pass"] += int(strict)
+        m["research_pass"] += int(research)
+        m["total_pass"] += int(strict or research)
+        if st["market"] == "STOCK":
+            t = d.get("rank_gate_trace") or {}
+            other = all(t.get(k) for k in ("fresh", "spread_ok", "intel_ok"))
+            m["other_gates_pass"] += int(other)
+            m["other_gates_and_edge_pass"] += int(other and bool(t.get("edge_ok")))
+    return result

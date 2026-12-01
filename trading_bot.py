@@ -24,7 +24,7 @@ import math
 import traceback
 import threading
 import socket
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any, Dict, List, Optional, Tuple
@@ -195,6 +195,7 @@ DEFAULT_CONTROL: Dict[str, Any] = {
     "intelligence_exit_score": 38.0,
     # V4 research-edge profit engine. Existing static TP/SL remain fallback only.
     "profit_engine_enabled": True,
+    "paper_edge_research": True,
     "broker_bracket_enabled": True,
     "stock_slippage_bps": 2.5,
     "crypto_slippage_bps": 4.0,
@@ -1846,6 +1847,8 @@ def main() -> None:
             intelligence_exit_score = float(control.get("intelligence_exit_score", 38 if activity_profile == "active" else 42) or 38)
 
             profit_engine_enabled = bool(control.get("profit_engine_enabled", True))
+            paper_edge_research = (cfg.paper is True and cfg.trading_base.rstrip("/") == "https://paper-api.alpaca.markets"
+                                   and control.get("paper_edge_research", True) is True)
             broker_bracket_enabled = bool(control.get("broker_bracket_enabled", True))
             stock_slippage_bps = max(0.0, float(control.get("stock_slippage_bps", 2.5) or 0.0))
             crypto_slippage_bps = max(0.0, float(control.get("crypto_slippage_bps", 4.0) or 0.0))
@@ -1914,6 +1917,7 @@ def main() -> None:
             positions_map: Dict[str, Dict[str, Any]] = {}
             orders: List[Dict[str, Any]] = []
             stock_ok = False
+            stock_research_target = {}
             mark_phase('control')
             now_api = time.time()
 
@@ -2340,6 +2344,7 @@ def main() -> None:
                                     max_stock_notional_usd=max_stock_notional_usd,
                                     stock_max_position_pct_equity=stock_max_position_pct_equity,
                                     stock_risk_pct_equity=stock_risk_pct_equity,
+                                    paper_research=paper_edge_research and sig > 0,
                                 )
                                 pd = profit_plan.to_dict()
                                 st["debug"].update({
@@ -2352,6 +2357,10 @@ def main() -> None:
                                     "estimated_rt_cost_bps": pd.get("estimated_cost_bps"),
                                     "planned_qty": pd.get("qty"),
                                     "profit_plan_reason": pd.get("reason"),
+                                     "edge_policy": pd.get("entry_policy"),
+                                     "strict_edge_allowed": pd.get("strict_allowed"),
+                                     "strict_edge_reason": pd.get("strict_reason"),
+                                     "research_minimum_ev_bps": pd.get("research_minimum_ev_bps"),
                                      "edge_thresholds": {k: pd.get(k) for k in ("minimum_direction_probability", "minimum_target_probability", "minimum_net_edge_bps", "minimum_reward_risk", "breakeven_target_probability", "calibration_samples", "target_probability_validated")},
                                 })
                             except Exception as e:
@@ -2390,6 +2399,20 @@ def main() -> None:
                         priority_stock_symbols.add(sym)
                     if tier == 2:
                         qualified_stock_symbols.add(sym)
+                if paper_edge_research:
+                    from trade_health import paper_stock_research_selection
+                    selected_research, stock_research_target = paper_stock_research_selection(analysis_rows)
+                    for sym, row in list(analysis_rows.items()):
+                        st, pos, closes, strategy, sig, intel, plan, stale = row
+                        if plan is None or plan.entry_policy != "paper_stock_exploration" or sig <= 0 or st.get("pos_qty", 0) > 0 or sym in selected_research:
+                            continue
+                        plan = replace(plan, allowed=False, reason="WAIT_PAPER_SELECTION", entry_policy="paper_stock_not_selected")
+                        analysis_rows[sym] = (st, pos, closes, strategy, sig, intel, plan, stale)
+                        st["debug"].update({"edge_policy": plan.entry_policy, "profit_plan_reason": plan.reason})
+                        st["debug"]["rank_gate_trace"].update({"edge_ok": False, "edge_reason": plan.reason})
+                        if rank_tiers[sym] == 2:
+                            rank_tiers[sym] = 1
+                        qualified_stock_symbols.discard(sym)
                 if dynamic_universe_enabled:
                     active_universe, universe_scores = dynamic_universe(
                         stocks, closes_map, quotes_by_sym, intelligence,
@@ -2779,7 +2802,7 @@ def main() -> None:
                             elif qty < 1:
                                 st["action"] = "SIZE_TOO_SMALL"
                             else:
-                                if not entry_control_allows(safe_read_json(CONTROL_PATH, {}), "STOCK", market_mode):
+                                if not entry_control_allows(safe_read_json(CONTROL_PATH, {}), "STOCK", market_mode, research_entry=profit_plan is not None and profit_plan.entry_policy != "strict"):
                                     st["action"] = "WAIT_CONTROL_CHANGED"
                                     symbols_state[sym] = st
                                     continue
@@ -2889,7 +2912,7 @@ def main() -> None:
                                 research.submit_periodic(("shadow", "STOCK", sym), shadow_log_interval_sec, shadow_lab.observe,
                                     observed_at=utc_now_iso(), symbol=sym, price=float(st["price"]), signal=int(sig or 0), intel=intel, plan=_pd,
                                     router_mode=str(effective_strategy), sector=_sector,
-                                    champion_allowed=bool(intel.get("entry_allowed")) and bool(_pd.get("allowed")),
+                                    champion_allowed=bool(intel.get("entry_allowed")) and bool(_pd.get("strict_allowed")),
                                     bot_version=runtime_bot_version(), min_interval_sec=shadow_log_interval_sec,
                                 )
                             except Exception as e:
@@ -3086,6 +3109,9 @@ def main() -> None:
                                         max_crypto_notional_usd=max_crypto_notional_usd,
                                         crypto_max_position_pct_equity=crypto_max_position_pct_equity,
                                         crypto_risk_pct_equity=crypto_risk_pct_equity,
+                                        paper_research=paper_edge_research and sig > 0,
+                                        crypto_tier=crypto_tier,
+                                        crypto_tier2_ev_bonus_bps=crypto_tier2_ev_bonus_bps,
                                     )
                                     pd = profit_plan.to_dict()
                                     st["debug"].update({
@@ -3098,6 +3124,10 @@ def main() -> None:
                                         "estimated_rt_cost_bps": pd.get("estimated_cost_bps"),
                                         "planned_notional_usd": pd.get("notional_usd"),
                                         "profit_plan_reason": pd.get("reason"),
+                                     "edge_policy": pd.get("entry_policy"),
+                                     "strict_edge_allowed": pd.get("strict_allowed"),
+                                     "strict_edge_reason": pd.get("strict_reason"),
+                                     "research_minimum_ev_bps": pd.get("research_minimum_ev_bps"),
                                      "edge_thresholds": {k: pd.get(k) for k in ("minimum_direction_probability", "minimum_target_probability", "minimum_net_edge_bps", "minimum_reward_risk", "breakeven_target_probability", "calibration_samples", "target_probability_validated")},
                                     })
                                 except Exception as e:
@@ -3128,7 +3158,7 @@ def main() -> None:
                                             intel=intel, plan=profit_plan.to_dict(),
                                             router_mode=str(crypto_strategy_mode),
                                             sector={"ok": True, "score": 0.0},
-                                            champion_allowed=bool(intel.get("entry_allowed")) and bool(profit_plan.allowed),
+                                            champion_allowed=bool(intel.get("entry_allowed")) and bool(profit_plan.strict_allowed),
                                             bot_version=runtime_bot_version(),
                                             min_interval_sec=shadow_log_interval_sec,
                                         )
@@ -3287,6 +3317,7 @@ def main() -> None:
                                     else:
                                         st["action"] = f"WAIT_INTEL:{float(intel.get('score', 0)):.0f}"
                                 elif (profit_engine_enabled and profit_plan is not None and crypto_tier == 2
+                                      and not (paper_edge_research and profit_plan.entry_policy == "paper_crypto_positive_edge" and profit_plan.allowed)
                                       and float(profit_plan.expected_value_bps or -999.0) < (crypto_min_net_edge_bps + crypto_tier2_ev_bonus_bps)):
                                     st["action"] = f"WAIT_TIER2_EDGE:{profit_plan.expected_value_bps:+.0f}bp"
                                 elif profit_engine_enabled and (profit_plan is None or not bool(profit_plan.allowed)):
@@ -3319,7 +3350,7 @@ def main() -> None:
                                 elif crypto_position_count >= crypto_max_positions:
                                     st["action"] = "MAX_CRYPTO_POSITIONS"
                                 else:
-                                    if not entry_control_allows(safe_read_json(CONTROL_PATH, {}), "CRYPTO", market_mode):
+                                    if not entry_control_allows(safe_read_json(CONTROL_PATH, {}), "CRYPTO", market_mode, research_entry=profit_plan is not None and profit_plan.entry_policy != "strict"):
                                         st["action"] = "WAIT_CONTROL_CHANGED"
                                         symbols_state[sym] = st
                                         continue
@@ -3330,10 +3361,14 @@ def main() -> None:
                                     notional = float(profit_plan.notional_usd) if profit_engine_enabled and profit_plan is not None else crypto_notional_usd
                                     if crypto_tier == 2:
                                         notional *= crypto_tier2_notional_factor
+                                    if not math.isfinite(notional) or notional < 10.0:
+                                        st["action"] = "SIZE_TOO_SMALL"
+                                        symbols_state[sym] = st
+                                        continue
                                     from execution_guard import make_client_order_id as _make_cid
                                     entry_cid = _make_cid("tbe-", "CRYPTO", sym)
                                     execution_guard.block_entry("CRYPTO", sym, "entry_submitting", entry_cid)
-                                    api.submit_notional_order(sym, "buy", notional, tif="gtc", order_type="market", client_order_id=entry_cid)
+                                    entry_response = api.submit_notional_order(sym, "buy", notional, tif="gtc", order_type="market", client_order_id=entry_cid)
                                     execution_guard.block_entry("CRYPTO", sym, "entry_submitted", entry_cid)
                                     plan_to_save = profit_plan.to_dict() if profit_plan is not None else {
                                         "take_profit_pct": crypto_take_profit_pct, "stop_loss_pct": crypto_stop_loss_pct,
@@ -3343,7 +3378,8 @@ def main() -> None:
                                     plan_to_save["notional_usd"] = notional
                                     plan_to_save["crypto_tier"] = crypto_tier
                                     plan_to_save.update({"broker_bracket": False, "created_at": utc_now_iso(), "strategy": crypto_strategy_mode,
-                                                         "entry_client_order_id": entry_cid})
+                                                         "entry_client_order_id": entry_cid, "order_id": (entry_response or {}).get("id"),
+                                                         "entry_filled_at": (entry_response or {}).get("filled_at")})
                                     trade_plans[k] = plan_to_save
                                     save_trade_plans(trade_plans)
                                     popup_trade(f"CRYPTO BUY {sym} ${notional:.0f}")
@@ -3411,6 +3447,8 @@ def main() -> None:
             blocker_top = sorted(blocker_counts.items(), key=lambda kv: (-kv[1], kv[0]))
             from trade_health import rank_gate_summary
             rank_audit = rank_gate_summary(symbols_state)
+            from trade_health import edge_admission_summary
+            edge_admission = edge_admission_summary(symbols_state)
             confirmation_audit = {s: dict(st["debug"]["entry_confirmation"]) for s, st in symbols_state.items()
                                   if st.get("action") == "WAIT_ENTRY_CONFIRMATION" and st.get("debug", {}).get("entry_confirmation")}
             crypto_blockers = {}
@@ -3465,6 +3503,9 @@ def main() -> None:
                     "positive_signals": positive_signal_count,
                     "rank_audit": rank_audit,
                     "confirmation_audit": confirmation_audit,
+                    "edge_admission": edge_admission,
+                    "stock_research_target": stock_research_target,
+                    "paper_edge_research": paper_edge_research,
                     "crypto_blockers": crypto_blockers,
                     "effective_config": {"profile": activity_profile, "entry_score": intelligence_entry_score, "exit_score": intelligence_exit_score, "universe_top_n": dynamic_universe_top_n, "spread_bps": max_spread_bps, "spread_usd": max_spread_usd, "quote_age_limit": quote_stale_sec, "profit_engine": profit_engine_enabled, "intelligence": intelligence_enabled, "sector_confirmation": sector_confirmation_enabled, "paper": cfg.paper},
                     "blocker_counts": dict(blocker_top),
@@ -3536,6 +3577,7 @@ def main() -> None:
                     f"filled_24h={trade_activity['filled_orders_24h']} cycle_sec={out['cycle_duration_sec']} "
                     f"cycle_id={cycle_id} phases={phases} research={research.summary()} "
                     f"confirmation_audit={confirmation_audit} crypto_blockers={crypto_blockers} "
+                    f"edge_admission={edge_admission} stock_research_target={stock_research_target} paper_edge_research={paper_edge_research} "
                     f"rank_audit={rank_audit} config={out['entry_diagnostics']['effective_config']} "
                     f"order_audit={out['order_audit']} notes={out['notes']}"
                 )

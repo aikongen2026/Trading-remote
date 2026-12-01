@@ -140,6 +140,10 @@ class TradePlan:
     minimum_target_probability: float = 0.0
     minimum_reward_risk: float = 0.0
     calibration: Dict[str, Any] = field(default_factory=dict)
+    strict_allowed: bool = False
+    strict_reason: str = ""
+    entry_policy: str = "strict"
+    research_minimum_ev_bps: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -330,6 +334,9 @@ class ProfitEngine:
         crypto_max_position_pct_equity: float = 0.0075,
         stock_risk_pct_equity: float = 0.0005,
         crypto_risk_pct_equity: float = 0.00035,
+        paper_research: bool = False,
+        crypto_tier: int = 1,
+        crypto_tier2_ev_bonus_bps: float = 10.0,
     ) -> TradePlan:
         market = str(market or "STOCK").upper()
         profile = str(profile or "active").lower()
@@ -368,6 +375,9 @@ class ProfitEngine:
         min_tp_from_cost = (cost_bps + min_ev_bps + 8.0) / 10000.0
         tp = max(tp, min_tp_from_cost)
         rr = tp / max(sl, 1e-9)
+        # Align the strict model with the downstream tier-2 execution gate.
+        if market == "CRYPTO" and crypto_tier == 2:
+            min_ev_bps = max(min_ev_bps, crypto_min_net_edge_bps + max(0.0, crypto_tier2_ev_bonus_bps))
 
         p_up, samples, cal = self.calibrator.estimate(market, symbol, score, horizon, profile=profile)
         # Intelligence risk and market regime adjust probability slightly, not explosively.
@@ -487,10 +497,49 @@ class ProfitEngine:
         if market == "CRYPTO" and notional < 10.0:
             allowed = False; reasons.append("size")
 
+        if not all(math.isfinite(x) for x in (price, spread_bps, equity, score, risk, p_up, p_tp_before_sl, ev_bps, tp, sl, qty, notional)) or price <= 0 or spread_bps < 0:
+            allowed = False; reasons.append("invalid_data")
+        strict_allowed = allowed
+        strict_reason = "OK" if allowed else "WAIT_" + "+".join(reasons)
+        entry_policy = "strict"
+        research_minimum_ev = None
+        # Explicit, bounded PAPER-only experiment. The broker independently
+        # refuses live endpoints. Keep all non-statistical gates unchanged.
+        statistical = {"direction_probability", "tp_before_sl", "negative_ev"}
+        eligible_research = (
+            paper_research is True and profile == "active"
+            and bool(intelligence.get("entry_allowed"))
+            and equity > 0 and risk < 80.0 and not crash_risk
+            and math.isfinite(price) and price > 0
+            and math.isfinite(spread_bps) and spread_bps >= 0
+            and len(closes) >= 30 and all(math.isfinite(x) and x > 0 for x in closes[-30:])
+            and p_up >= 0.50
+        )
+        if eligible_research and market == "STOCK" and not allowed and reasons and set(reasons) <= statistical:
+            # One-share experiment, not a positive-EV claim. The capped model
+            # shortfall must be small; existing size, spread, daily loss,
+            # sector, position and execution guards still apply.
+            research_minimum_ev = -10.0
+            if ev_bps >= research_minimum_ev and cost_bps <= tp * 10000.0 / 3.0:
+                allowed = True
+                qty = min(qty, 1.0)
+                notional = qty * price
+                entry_policy = "paper_stock_exploration"
+        elif eligible_research and market == "CRYPTO":
+            # Include the tier-2 premium in strict admission accounting.
+            # An experimental crypto entry MUST retain strictly positive
+            # estimated net EV after both taker fees, spread and slippage.
+            research_minimum_ev = 1.0 if crypto_tier == 1 else 3.0
+            if not strict_allowed and set(reasons) <= statistical:
+                if ev_bps >= research_minimum_ev and p_tp_before_sl > breakeven_p:
+                    allowed = True
+                    notional = min(notional, base_crypto_notional)
+                    entry_policy = "paper_crypto_positive_edge"
+
         trail_activate = clamp(tp * 0.55, sl * 0.65, tp * 0.85)
         trail_stop = clamp(sl * 0.70, 0.0015 if market == "STOCK" else 0.0035, sl)
 
-        reason = "OK" if allowed else "WAIT_" + "+".join(reasons)
+        reason = ("OK" if entry_policy == "strict" else "PAPER_RESEARCH") if allowed else "WAIT_" + "+".join(reasons)
         plan = TradePlan(
             allowed=allowed,
             reason=reason,
@@ -519,5 +568,9 @@ class ProfitEngine:
             minimum_target_probability=round(min_p_tp, 6),
             minimum_reward_risk=round(min_rr, 6),
             calibration=cal,
+            strict_allowed=strict_allowed,
+            strict_reason=strict_reason,
+            entry_policy=entry_policy,
+            research_minimum_ev_bps=research_minimum_ev,
         )
         return plan
