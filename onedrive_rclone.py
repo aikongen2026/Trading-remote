@@ -210,6 +210,8 @@ class RcloneBackup:
                 if target.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                     raise OneDriveBackupError('SQLITE_INTEGRITY_FAILED')
             digest = hashlib.sha256()
+            from archive_safety import verify_no_credentials
+            verify_no_credentials(copied)
             with copied.open('rb') as raw, gzip.open(destination, 'wb', compresslevel=3) as packed:
                 while data := raw.read(256*1024):
                     digest.update(data)

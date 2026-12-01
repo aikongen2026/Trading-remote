@@ -14,18 +14,25 @@
 - Skill testordre fra strategigenererte handler og resultatmåling.
 - Ikke opprett, nullstill eller slett kontohistorikk eller produksjonstilstand som del av vanlig testing.
 
-## Oppsett og verifiserte CI-kommandoer
-- Python-avhengigheter står i requirements.txt. Bruk et isolert virtuelt miljø.
-- Installer med `python -m pip install -r requirements.txt`.
-- Eksisterende CI bruker Python 3.12 og 3.13 i ulike jobber; kontroller kompatibiliteten ved endringer i avhengigheter eller syntaks.
-- Den eksisterende PAPER-jobben kjører blant annet:
-  - `python -m compileall -q .`
-  - `python -m unittest discover -s tests -p 'test*.py' -v`
-  - `python -m unittest onedrive_backup_test -v`
-- Stabilitetsjobben bruker også Node.js til `node sw_test.js` og flere Python-regresjonsskript. Les aktuell .github/workflows/stability.yml før du rapporterer full dekning.
-- Bekreft oppstartsmetoden i cloud_app.py, Dockerfile og render.yaml før du starter tjenesten. Oppstart kan starte bakgrunnsarbeid og eksterne forbindelser.
-- Ikke importer eller start handelsmotoren ukritisk bare for å inspisere en funksjon. Undersøk oppstartsbivirkninger og testisolasjon først.
-- Ikke legg inn produksjonsnøkler i utviklings- eller CI-miljøet for å få vanlige tester til å bestå.
+## Lokalt utviklingsmiljø og CI
+
+Bruk Python 3.12 for utvikling, Node.js 22 for JavaScript-kontrollene og Bash for testskriptet. Docker-oppsettet bruker Python 3.13, som også dekkes av PAPER-sikkerhetsjobben. Fra repoets rot i et utviklingsmiljø uten meglernøkler:
+
+```sh
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+python -m playwright install --with-deps chromium
+bash scripts/check-paper.sh
+python browser/test_dashboard.py -v
+python scripts/dev_dashboard.py
+```
+
+Åpne http://127.0.0.1:5050 og sjekk `/healthz` og `/api/status`. Bruk `--port` for å endre port. Nettlesertesten starter dashboardet selv og verifiserer PC- og mobilprofil i Chromium. `CHROMIUM_EXECUTABLE` kan peke på en installert Chromium.
+
+Det lokale dashboardet starter bare webdelen på loopback, dropper arvede miljøvariabler, sperrer utgående nettverk og skriveforespørsler og bruker en midlertidig tilstandsmappe. Testskriptet starter med tomt miljø, en egen midlertidig mappe og PAPER/SIM-innstillinger. Det avviser konfigurasjonsfiler som kan inneholde meglernøkler. Testene bruker simulerte svar og lokale testdata.
+
+Render starter `python cloud_app.py`, som også starter bakgrunnsprosesser og motoren. Den ordinære driften bruker Alpaca PAPER. Saxo SIM, Render-måling, PostgreSQL og backup er valgfrie integrasjoner. Bruk separat Render Environment eller Secret Files til driftens nøkler. Bruk aldri driftsnøkler, eksisterende meglerhistorikk eller produksjonstilstand i utviklingsmiljøet.
 
 ## Feilsøking av handelsaktivitet
 - Skill mellom driftsfeil, dataproblemer, signalberegning, utvalgsfiltre, poengkrav, risikokontroll, ordreinnsending og utførelse.
@@ -56,8 +63,8 @@
 - Reproduser bekreftede feil, rett rotårsaken og legg til målrettede regresjonstester når nyttig.
 - Kjør relevante eksisterende testpakker og kontroller egne kodeendringer. Ikke svekk tester for å få grønt resultat.
 - Test berørte dashboardfunksjoner på mobil og PC: rulling, nedtrekk, kolonner, synlige og trykkbare kontroller.
-- main kan utløse eksisterende Render-publisering. Kontroller dette før push/merge.
-- Fullfør relevante kontroller før autorisert produksjonspublisering. Ikke endre drift bare for å klargjøre utviklingsmiljøet.
+- Render-tjenesten **Trading-remote** følger `main`. Velg **After CI Checks Pass** under **Settings → Auto-Deploy** på den eksisterende tjenesten før klargjørings-PR-en flettes. Kontroller innstillingen i Render. `render.yaml` har et annet tjenestenavn og skal ikke synkroniseres for å endre denne tjenesten.
+- `stability.yml` kjører isolerte PAPER- og dashboardkontroller på PR og push. Kontroller at alle relevante GitHub-jobber har bestått for aktuell commit før godkjent produksjonspublisering. En manuell Render-publisering omgår automatikkens testkrav.
 - Ved publisering: bekreft commit, PAPER/SIM, oppstartslogger og flere relevante driftssykluser. Oppgi datagrunnlaget for eventuelle påstander om handler.
 - Beskytt nøkler, tokens, passord og kontoinformasjon. Ikke skriv dem til kildekode, tester, logger eller rapporter.
 - Ikke kjøp tjenester, øk abonnement eller slett historikk uten autorisasjon.
