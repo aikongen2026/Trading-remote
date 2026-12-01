@@ -2352,6 +2352,7 @@ def main() -> None:
                                     "estimated_rt_cost_bps": pd.get("estimated_cost_bps"),
                                     "planned_qty": pd.get("qty"),
                                     "profit_plan_reason": pd.get("reason"),
+                                     "edge_thresholds": {k: pd.get(k) for k in ("minimum_direction_probability", "minimum_target_probability", "minimum_net_edge_bps", "minimum_reward_risk", "breakeven_target_probability", "calibration_samples", "target_probability_validated")},
                                 })
                             except Exception as e:
                                 st["debug"]["profit_engine_error"] = str(e)
@@ -3097,6 +3098,7 @@ def main() -> None:
                                         "estimated_rt_cost_bps": pd.get("estimated_cost_bps"),
                                         "planned_notional_usd": pd.get("notional_usd"),
                                         "profit_plan_reason": pd.get("reason"),
+                                     "edge_thresholds": {k: pd.get(k) for k in ("minimum_direction_probability", "minimum_target_probability", "minimum_net_edge_bps", "minimum_reward_risk", "breakeven_target_probability", "calibration_samples", "target_probability_validated")},
                                     })
                                 except Exception as e:
                                     st["debug"]["profit_engine_error"] = str(e)
@@ -3409,6 +3411,13 @@ def main() -> None:
             blocker_top = sorted(blocker_counts.items(), key=lambda kv: (-kv[1], kv[0]))
             from trade_health import rank_gate_summary
             rank_audit = rank_gate_summary(symbols_state)
+            confirmation_audit = {s: dict(st["debug"]["entry_confirmation"]) for s, st in symbols_state.items()
+                                  if st.get("action") == "WAIT_ENTRY_CONFIRMATION" and st.get("debug", {}).get("entry_confirmation")}
+            crypto_blockers = {}
+            for st in symbols_state.values():
+                if st.get("market") == "CRYPTO" and int(st.get("signal") or 0) > 0:
+                    reason = str(st.get("action") or "NONE").split(":", 1)[0]
+                    crypto_blockers[reason] = crypto_blockers.get(reason, 0) + 1
             trade_activity = order_activity(flatten_orders(orders), time.time(), broker_fresh,
                                             history_may_be_capped=len(orders) >= 500)
 
@@ -3455,6 +3464,8 @@ def main() -> None:
                 "entry_diagnostics": {
                     "positive_signals": positive_signal_count,
                     "rank_audit": rank_audit,
+                    "confirmation_audit": confirmation_audit,
+                    "crypto_blockers": crypto_blockers,
                     "effective_config": {"profile": activity_profile, "entry_score": intelligence_entry_score, "exit_score": intelligence_exit_score, "universe_top_n": dynamic_universe_top_n, "spread_bps": max_spread_bps, "spread_usd": max_spread_usd, "quote_age_limit": quote_stale_sec, "profit_engine": profit_engine_enabled, "intelligence": intelligence_enabled, "sector_confirmation": sector_confirmation_enabled, "paper": cfg.paper},
                     "blocker_counts": dict(blocker_top),
                     "active_universe_size": len(active_universe_set) if trade_stocks and stock_ok else 0,
@@ -3524,6 +3535,7 @@ def main() -> None:
                     f"positive_signals={positive_signal_count} qualified_stock={out['entry_diagnostics']['qualified_stock_symbols']} blockers={dict(blocker_top[:8])} "
                     f"filled_24h={trade_activity['filled_orders_24h']} cycle_sec={out['cycle_duration_sec']} "
                     f"cycle_id={cycle_id} phases={phases} research={research.summary()} "
+                    f"confirmation_audit={confirmation_audit} crypto_blockers={crypto_blockers} "
                     f"rank_audit={rank_audit} config={out['entry_diagnostics']['effective_config']} "
                     f"order_audit={out['order_audit']} notes={out['notes']}"
                 )
