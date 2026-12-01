@@ -497,6 +497,8 @@ class ProfitEngine:
         if market == "CRYPTO" and notional < 10.0:
             allowed = False; reasons.append("size")
 
+        if not all(math.isfinite(x) for x in (price, spread_bps, equity, score, risk, p_up, p_tp_before_sl, ev_bps, tp, sl, qty, notional)) or price <= 0 or spread_bps < 0:
+            allowed = False; reasons.append("invalid_data")
         strict_allowed = allowed
         strict_reason = "OK" if allowed else "WAIT_" + "+".join(reasons)
         entry_policy = "strict"
