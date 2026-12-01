@@ -25,6 +25,69 @@ STRATEGIES = ('sma_reference', 'trend_pullback', 'donchian_breakout', 'range_rev
 _LAST_SAVE = {}
 
 
+def validate_news_decisions(rows, *, asof, split_at, min_samples=30):
+    """Fixed chronological holdout, 24h embargo, net-of-cost label report.
+
+    No policy is fitted to the holdout and no result can promote a strategy.
+    Submitted ENTRY events are not represented as broker-confirmed fills.
+    Missing, overlapping and not-yet-matured labels are explicitly excluded.
+    """
+    from global_intelligence import HORIZONS, dt
+    end, split = dt(asof), dt(split_at)
+    if end is None or split is None or split >= end:
+        raise ValueError('INVALID_VALIDATION_DATES')
+    report = {'asof': end.isoformat(), 'split_at': split.isoformat(),
+              'embargo_minutes': 1440, 'automatic_promotion': False,
+              'note': 'Candidate mark returns minus estimated round-trip costs; not fill PnL',
+              'groups': {}, 'excluded': 0}
+    seen = set()
+    for row in sorted(rows, key=lambda r: str(r.get('ts', ''))):
+        at = dt(row.get('ts'))
+        if at is None or at > end or int(row.get('signal') or 0) <= 0:
+            report['excluded'] += 1
+            continue
+        context = row.get('context_json') or {}
+        if isinstance(context, str):
+            try:
+                context = json.loads(context)
+            except ValueError:
+                context = {}
+        world_at = dt(context.get('world_asof'))
+        if world_at is None or world_at > at or not context.get('event_ids'):
+            report['excluded'] += 1
+            continue
+        partition = 'development' if at.timestamp()+1440*60 <= split.timestamp() else 'holdout' if at >= split else None
+        if partition is None:
+            report['excluded'] += 1
+            continue
+        # One candidate per symbol/day removes overlapping horizon duplicates.
+        key = (row.get('symbol'), at.date(), partition)
+        if key in seen:
+            report['excluded'] += 1
+            continue
+        seen.add(key)
+        action = str(row.get('action', ''))
+        cohort = 'submitted' if row.get('event_type') == 'ENTRY' and action.startswith('BUY') else 'rejected' if action.startswith(('WAIT', 'BLOCK', 'QUOTE')) else 'observed'
+        for horizon in HORIZONS:
+            outcome = row.get(f'outcome_{horizon}m')
+            cost = row.get('estimated_cost_bps')
+            if outcome is None or cost is None or at.timestamp()+horizon*60+120 > end.timestamp():
+                continue
+            outcome, cost = float(outcome), float(cost)
+            if not math.isfinite(outcome) or not math.isfinite(cost) or cost < 0:
+                continue
+            k = f'{partition}:{cohort}:{horizon}m'
+            report['groups'].setdefault(k, []).append(outcome*10000-cost)
+    for key, values in list(report['groups'].items()):
+        n = len(values)
+        mean = statistics.mean(values)
+        error = 1.96*statistics.stdev(values)/math.sqrt(n) if n > 1 else None
+        report['groups'][key] = {'samples': n, 'mean_net_bps': round(mean, 4),
+                                 'mean_lower_95_bps': round(mean-error, 4) if error is not None else None,
+                                 'status': 'DESCRIPTIVE_ONLY' if n >= min_samples else 'INSUFFICIENT_SAMPLES'}
+    return report
+
+
 def timestamp(value):
     if isinstance(value, (int, float)):
         return float(value)

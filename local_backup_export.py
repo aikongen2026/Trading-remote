@@ -71,6 +71,8 @@ def make_archive(state_dir):
                                 raise EvidenceArchiveError("EVIDENCE_DATABASE_INVALID")
                     except sqlite3.Error as exc:
                         raise EvidenceArchiveError("EVIDENCE_SNAPSHOT_FAILED") from exc
+                    from archive_safety import verify_no_credentials
+                    verify_no_credentials(temp_db)
                     digest, size = _file_hash(temp_db)
                     output.write(temp_db, arcname=name)
                     temp_db.unlink()

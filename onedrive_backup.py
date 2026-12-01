@@ -237,6 +237,9 @@ class OneDriveBackup:
             raise OneDriveBackupError("SQLITE_SNAPSHOT_FAILED") from exc
         if len(raw) > MAX_DB_BYTES:
             raise OneDriveBackupError("DATABASE_TOO_LARGE")
+        from archive_safety import PATTERN
+        if PATTERN.search(raw):
+            raise OneDriveBackupError("ARCHIVE_CREDENTIAL_PATTERN_BLOCKED")
         return gzip.compress(raw, compresslevel=3, mtime=0), hashlib.sha256(raw).hexdigest()
 
     def _upload_verified(self, access, folder_id, filename, data, content_type):

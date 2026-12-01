@@ -171,7 +171,7 @@ class OutcomeCalibrator:
     def _query(self, market: str, outcome_col: str, limit: int = 1200) -> List[Tuple[Any, ...]]:
         if not os.path.exists(self.db_path):
             return []
-        if outcome_col not in {"outcome_5m", "outcome_15m", "outcome_60m"}:
+        if outcome_col not in {"outcome_5m", "outcome_15m", "outcome_60m", "outcome_240m", "outcome_1440m"}:
             outcome_col = "outcome_15m"
         key = (market, outcome_col, int(limit))
         cached = self._cache.get(key)
@@ -184,9 +184,10 @@ class OutcomeCalibrator:
                     f"""SELECT ts,symbol,composite,probability_up,{outcome_col},action
                         FROM decisions
                         WHERE market=? AND {outcome_col} IS NOT NULL
+                          AND julianday(ts) + (? / 1440.0) <= julianday('now')
                           AND signal>0 AND action LIKE 'BUY%' AND event_type='ENTRY'
                         ORDER BY id DESC LIMIT ?""",
-                    (market, int(limit)),
+                    (market, int(outcome_col.split("_")[1][:-1])+2, int(limit)),
                 ).fetchall()
             self._cache[key] = (now, rows)
             return rows

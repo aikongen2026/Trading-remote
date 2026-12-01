@@ -71,10 +71,12 @@ class AdaptiveRouter:
             group = "DEFAULT"
         gm = sf(getattr(i, "group_momentum", {}).get(group, 0.0))
 
+        from global_intelligence import event_route
+        world_route = event_route(getattr(i, "world", {}), group)
         mode = base
         reason = "base"
         # Fresh symbol-specific event information gets its own momentum/event route.
-        if abs(news) >= 8.0 and risk < 88.0:
+        if abs(news) >= 8.0 and risk < 88.0 and world_route["eligible"]:
             mode, reason = "event", "symbol_news"
         # Neutral markets are where a bounded mean-reversion setup is most useful.
         elif 43.0 <= regime <= 57.0 and risk < 80.0:
@@ -92,6 +94,7 @@ class AdaptiveRouter:
 
         return mode, {
             "mode": mode, "reason": reason, "regime": round(regime, 2),
+            "world_evidence": world_route,
             "global_risk": round(risk, 2), "news": round(news, 2),
             "factor": round(factor, 2), "group_momentum": round(gm, 5),
         }
@@ -163,6 +166,11 @@ def dynamic_universe(
         # Long-only sector rotation must be directional: reward leading groups
         # and penalize lagging groups instead of using absolute momentum.
         score += clamp(gm_raw * 700.0, -9.0, 9.0)
+        from global_intelligence import event_route
+        world = getattr(intelligence, "world", {})
+        if event_route(world, group)["eligible"]:
+            # At most two ranking points; eligibility, costs and risk still gate entry.
+            score += clamp(sf(world.get("sectors", {}).get(group, {}).get("hypothesis"))*0.1, 0, 2)
         score -= clamp(max(0.0, spread_bps - 8.0) / 5.0, 0.0, 18.0)
         if age > 20.0:
             score -= 20.0
