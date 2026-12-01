@@ -336,6 +336,7 @@ class ProfitEngine:
         crypto_risk_pct_equity: float = 0.00035,
         paper_research: bool = False,
         crypto_tier: int = 1,
+        crypto_tier2_ev_bonus_bps: float = 10.0,
     ) -> TradePlan:
         market = str(market or "STOCK").upper()
         profile = str(profile or "active").lower()
@@ -374,6 +375,9 @@ class ProfitEngine:
         min_tp_from_cost = (cost_bps + min_ev_bps + 8.0) / 10000.0
         tp = max(tp, min_tp_from_cost)
         rr = tp / max(sl, 1e-9)
+        # Align the strict model with the downstream tier-2 execution gate.
+        if market == "CRYPTO" and crypto_tier == 2:
+            min_ev_bps = max(min_ev_bps, crypto_min_net_edge_bps + max(0.0, crypto_tier2_ev_bonus_bps))
 
         p_up, samples, cal = self.calibrator.estimate(market, symbol, score, horizon, profile=profile)
         # Intelligence risk and market regime adjust probability slightly, not explosively.
@@ -524,9 +528,6 @@ class ProfitEngine:
             # An experimental crypto entry MUST retain strictly positive
             # estimated net EV after both taker fees, spread and slippage.
             research_minimum_ev = 1.0 if crypto_tier == 1 else 3.0
-            if crypto_tier == 2 and strict_allowed and ev_bps < crypto_min_net_edge_bps + 10.0:
-                strict_allowed = False
-                strict_reason = "WAIT_TIER2_EDGE"
             if not strict_allowed and set(reasons) <= statistical:
                 if ev_bps >= research_minimum_ev and p_tp_before_sl > breakeven_p:
                     allowed = True
