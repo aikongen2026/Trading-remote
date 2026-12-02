@@ -22,8 +22,9 @@ from state_storage import FILES
 # Live evidence journals can grow far beyond the 64MB limit used for
 # small PostgreSQL checkpoints. Keep this export independent of that limit.
 EVIDENCE_FILES = tuple(dict.fromkeys((*FILES, "alpaca_edge_v49.sqlite")))
+OPTIONAL_EVIDENCE_FILES = ('market_discovery.sqlite',)
 MAX_EVIDENCE_DB_BYTES = 768 * 1024 * 1024
-MAX_ARCHIVE_BYTES = len(EVIDENCE_FILES) * MAX_EVIDENCE_DB_BYTES + 8 * 1024 * 1024
+MAX_ARCHIVE_BYTES = (len(EVIDENCE_FILES) + len(OPTIONAL_EVIDENCE_FILES)) * MAX_EVIDENCE_DB_BYTES + 8 * 1024 * 1024
 
 
 class EvidenceArchiveError(Exception):
@@ -51,7 +52,8 @@ def make_archive(state_dir):
             with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED,
                                  compresslevel=2, allowZip64=True) as output:
                 items = []
-                for name in EVIDENCE_FILES:
+                names = EVIDENCE_FILES + tuple(name for name in OPTIONAL_EVIDENCE_FILES if (root / name).is_file())
+                for name in names:
                     source = root / name
                     if not source.is_file():
                         raise EvidenceArchiveError("EVIDENCE_DATABASE_MISSING")

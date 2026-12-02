@@ -4,7 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from google_drive_rclone import GoogleDriveBackup, GoogleDriveBackupError
 from state_storage import FILES
@@ -70,8 +70,10 @@ class GoogleDriveBackupTests(unittest.TestCase):
             if args[0] == "copyto":
                 remote[args[2]] = Path(args[1]).read_bytes()
                 return b""
-            if args[0] == "cat":
-                return remote[args[1]]
+            if args[0] == "check":
+                name = args[args.index('--include')+1].lstrip('/')
+                self.assertEqual(Path(args[1], name).read_bytes(), remote[args[2] + '/' + name])
+                return b""
             raise AssertionError(args)
         self.backup._run = fake_run
         self.assertTrue(self.backup.backup_once())
@@ -80,6 +82,35 @@ class GoogleDriveBackupTests(unittest.TestCase):
         for name in FILES:
             self.assertTrue((self.root / name).is_file())
         self.assertEqual(self.backup.status()["files_verified"], len(FILES))
+
+    def test_verification_does_not_capture_or_read_whole_archive(self):
+        local = self.root / 'archive.gz'
+        local.write_bytes(b'bounded fixture')
+        self.backup._run = Mock(return_value=b'')
+        with patch.object(Path, 'read_bytes', side_effect=AssertionError('whole-file read')):
+            self.backup._verified_upload(local, self.backup.folder + '/' + local.name)
+        commands = [call.args[1] for call in self.backup._run.call_args_list]
+        self.assertEqual([args[0] for args in commands], ['copyto', 'check'])
+        self.assertIn('--download', commands[1])
+        self.assertNotIn('cat', [args[0] for args in commands])
+
+    def test_remote_verification_failure_preserves_all_local_snapshots(self):
+        self.backup.path.write_text('[tradingbot_google]\ntype=drive\n')
+        snapshots = self.root / 'evidence_snapshots'
+        snapshots.mkdir()
+        for name in FILES:
+            with sqlite3.connect(self.root / name) as db:
+                db.execute('create table evidence (value integer)')
+            for index in range(4):
+                (snapshots / f'{name}.{index:04d}.gz').write_bytes(b'retain')
+        def failed_check(config, args, timeout=120):
+            if args[0] == 'check':
+                raise GoogleDriveBackupError('GOOGLE_DRIVE_COMMAND_FAILED')
+            return b''
+        self.backup._run = failed_check
+        self.assertFalse(self.backup.backup_once())
+        self.assertEqual(len(list(snapshots.glob('*.gz'))), 4 * len(FILES))
+        self.assertIsNone(self.backup.status()['last_success_utc'])
 
     def test_failure_never_prunes(self):
         root = self.root / "evidence_snapshots"

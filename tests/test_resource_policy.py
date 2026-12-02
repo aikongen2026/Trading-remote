@@ -119,6 +119,45 @@ class DashboardTests(unittest.TestCase):
         response = self.client.get('/api/status', headers={'Accept-Encoding': 'gzip;q=0'})
         self.assertNotIn('Content-Encoding', response.headers)
 
+    def test_market_data_compression_preserves_complete_payload_and_private_cache(self):
+        payload = {'ok': True, 'paper': True, 'symbol': 'SPY',
+                   'candles': [{'time': 1000 + n, 'open': 100, 'high': 102, 'low': 99,
+                                'close': 101, 'volume': 1200} for n in range(600)],
+                   'markers': [{'id': 'fixture-fill', 'side': 'buy', 'time': 1001}], 'summary': {}}
+        chart = self.server.app.extensions['market_chart']
+        scanner = SimpleNamespace(query=Mock(return_value=payload))
+        with patch.object(chart, 'get', return_value=(payload, 200)), patch.dict(
+                self.server.app.extensions, {'market_discovery': scanner}):
+            for endpoint in ('/api/market-chart?symbol=SPY', '/api/market-discovery'):
+                with self.subTest(endpoint=endpoint):
+                    plain = self.client.get(endpoint)
+                    compressed = self.client.get(endpoint, headers={'Accept-Encoding': 'gzip'})
+                    self.assertEqual(compressed.headers['Content-Encoding'], 'gzip')
+                    self.assertEqual(json.loads(gzip.decompress(compressed.data)), plain.json)
+                    self.assertLess(len(compressed.data), len(plain.data) * .3)
+                    self.assertIn('private', compressed.headers['Cache-Control'])
+                    self.assertIn('Accept-Encoding', compressed.headers['Vary'])
+                    declined = self.client.get(endpoint, headers={'Accept-Encoding': 'gzip;q=0'})
+                    self.assertNotIn('Content-Encoding', declined.headers)
+
+    def test_market_data_errors_and_unchanged_chart_do_not_compress_or_leak(self):
+        chart = self.server.app.extensions['market_chart']
+        with patch.object(chart, 'get', return_value=({'ok': True, 'paper': True, 'candles': []}, 200)):
+            first = self.client.get('/api/market-chart?symbol=SPY')
+            unchanged = self.client.get('/api/market-chart?symbol=SPY', headers={
+                'If-None-Match': first.headers['ETag'], 'Accept-Encoding': 'gzip'})
+            self.assertEqual(unchanged.status_code, 304)
+            self.assertEqual(unchanged.data, b'')
+        with patch.object(chart, 'get', return_value=({'ok': False, 'error': 'unavailable' * 300}, 503)):
+            error = self.client.get('/api/market-chart?symbol=SPY', headers={'Accept-Encoding': 'gzip'})
+            self.assertEqual(error.status_code, 503)
+            self.assertNotIn('Content-Encoding', error.headers)
+        with patch.object(self.server, 'AUTH_REQUIRED', True):
+            for endpoint in ('/api/market-chart?symbol=SPY', '/api/market-discovery'):
+                error = self.client.get(endpoint, headers={'Accept-Encoding': 'gzip'})
+                self.assertEqual(error.status_code, 401)
+                self.assertNotIn('Content-Encoding', error.headers)
+
     def test_public_status_still_requires_login(self):
         with patch.object(self.server, 'AUTH_REQUIRED', True):
             self.assertEqual(self.client.get('/api/status').status_code, 401)

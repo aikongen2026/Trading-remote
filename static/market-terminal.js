@@ -2,7 +2,7 @@
  * the browser renders charts only while this dialog is open. No order controls. */
 (function () {
   'use strict';
-  const MAX_BARS = 600, MAX_MARKERS = 120, REFRESH_MS = 60000;
+  const MAX_BARS = 600, MAX_MARKERS = 120, REFRESH_MS = 60000, MAX_RETRY_MS = 3600000, STATUS_MAX_AGE_MS = 120000;
   const INTERVALS = Object.freeze(Object.assign(Object.create(null),{'1m':60, '5m':300, '15m':900, '1h':3600, '1d':86400}));
   const STORAGE_KEY = 'trading-market-terminal-v1';
   const LIBRARY_URL = '/static/vendor/lightweight-charts.standalone.production.js';
@@ -124,17 +124,57 @@
     }
     return result.sort((a,b)=>a.time-b.time || a.fill_epoch-b.fill_epoch).slice(-MAX_MARKERS);
   }
-  function rowValues(status) {
+  function configuredUniverse(status) {
+    const info=status?.market_chart_universe;
+    const names=(values,market)=>Array.isArray(values)?new Set(values.slice(0,500).map(value=>symbolName(value,market)).filter(Boolean)):null;
+    return {stocks:names(info?.stock_symbols,'STOCK'),crypto:names(info?.crypto_symbols,'CRYPTO')};
+  }
+  function rowValues(status,now=Date.now()) {
     const symbols=status && typeof status.symbols === 'object' && status.symbols ? status.symbols : {};
-    const result=[], seen=new Set();
+    const result=[], seen=new Set(), universe=configuredUniverse(status);
+    const current=freshAt(status?.last_update||status?.market_chart_universe?.asof,STATUS_MAX_AGE_MS,now);
     for (const [key,value] of Object.entries(symbols).slice(0,500)) {
       if (!value || typeof value !== 'object') continue;
       const symbol=symbolName(key,value.market);
       if (!symbol || seen.has(symbol) || String(value.market).toUpperCase() === 'OPTION') continue;
       seen.add(symbol);
-      result.push({symbol,row:value,market:String(value.market).toUpperCase() === 'CRYPTO' || symbol.includes('/') ? 'CRYPTO' : 'STOCK'});
+      const market=String(value.market).toUpperCase() === 'CRYPTO' || symbol.includes('/') ? 'CRYPTO' : 'STOCK';
+      const configured=market==='CRYPTO'?universe.crypto:universe.stocks;
+      result.push({symbol,row:value,market,configured:configured?configured.has(symbol):value.display_only!==true,
+        active:current && market==='STOCK'?value.debug?.universe_active===true:null});
+    }
+    for(const [names,market] of [[universe.stocks,'STOCK'],[universe.crypto,'CRYPTO']])for(const symbol of names||[]){
+      if(seen.has(symbol) || result.length>=500)continue;
+      seen.add(symbol);result.push({symbol,market,configured:true,active:null,row:{market,configured_only:true,pnl:{}}});
     }
     return result;
+  }
+  function freshAt(value,maxAge,now=Date.now()) {
+    const at=Date.parse(value||''),age=now-at;
+    return Number.isFinite(at) && age>=0 && age<=maxAge;
+  }
+  function hasPosition(row,now=Date.now()) {
+    return row?.pnl?.open_state==='OK' && freshAt(row.pnl.open_asof,15000,now) && number(row.pos_qty)!==null && number(row.pos_qty)!==0;
+  }
+  function hasClosedTrades(row,now=Date.now()) {
+    return ['OK','INCOMPLETE'].includes(row?.pnl?.realized_state) && number(row.pnl.closed_count)>0 && freshAt(row.pnl.realized_asof,660000,now);
+  }
+  function universeSummary(status,rows=rowValues(status),now=Date.now()) {
+    const universe=configuredUniverse(status),diagnostics=status?.entry_diagnostics||{},adaptive=status?.adaptive_edge||{};
+    const count=value=>{const n=number(value);return Number.isInteger(n) && n>=0?n:null;};
+    const observed=rows.filter(item=>item.row.configured_only!==true);
+    const positionsKnown=observed.length>0 && observed.every(item=>(item.row.pnl?.open_state==='FLAT' ||
+      (item.row.pnl?.open_state==='OK' && number(item.row.pos_qty)!==null)) && freshAt(item.row.pnl.open_asof,15000,now));
+    const tradesKnown=observed.length>0 && observed.every(item=>['OK','NO_CLOSED_TRADES'].includes(item.row.pnl?.realized_state) &&
+      count(item.row.pnl.closed_count)!==null && freshAt(item.row.pnl.realized_asof,660000,now));
+    const asof=status?.last_update||status?.market_chart_universe?.asof||null,current=freshAt(asof,STATUS_MAX_AGE_MS,now);
+    return {stocks:universe.stocks?universe.stocks.size:count(adaptive.total_symbols),
+      crypto:universe.crypto?universe.crypto.size:null,
+      active:current?(count(diagnostics.active_universe_size)??count(adaptive.active_symbols)):null,
+      target:count(diagnostics.configured_dynamic_top_n),
+      positions:positionsKnown?observed.filter(item=>hasPosition(item.row,now)).length:null,
+      traded:tradesKnown?observed.filter(item=>hasClosedTrades(item.row,now)).length:null,
+      state:current?String(diagnostics.universe_state||''):'UNKNOWN',asof,current};
   }
   function sortRows(rows, sort) {
     const known=(a,b,desc) => a === null ? (b === null ? 0 : 1) : b === null ? -1 : desc ? b-a : a-b;
@@ -158,7 +198,11 @@
     const search=String(query || '').trim().toUpperCase().slice(0,40);
     return rows.filter(item => (!search || item.symbol.includes(search)) &&
       (filter !== 'stocks' || item.market === 'STOCK') && (filter !== 'crypto' || item.market === 'CRYPTO') &&
-      (filter !== 'positions' || (number(item.row.pos_qty) !== null && number(item.row.pos_qty) !== 0)));
+      (filter !== 'bot' || item.configured===true) &&
+      (filter !== 'active' || (item.market==='STOCK' && item.configured===true && item.active===true)) &&
+      (filter !== 'positions' || hasPosition(item.row)) &&
+      (filter !== 'closed' || hasClosedTrades(item.row)) &&
+      (filter !== 'traded' || hasPosition(item.row) || hasClosedTrades(item.row)));
   }
   function visibleLevels(data,now=Date.now()) {
     const position=data?.position,at=Date.parse(position?.asof||''),age=now-at;
@@ -172,7 +216,11 @@
         ['new','accepted','partially_filled'].includes(level.order_status) && number(level.remaining_qty)>0;
     });
   }
-  const pure = {number,symbolName,normalizeCandles,normalizeMarkers,indicators,unexpectedGap,rowValues,sortRows,filterRows,visibleLevels,MAX_BARS,MAX_MARKERS};
+  function retryDelay(value,fallback=15000) {
+    const seconds=number(value);
+    return seconds!==null && seconds>=0?Math.min(MAX_RETRY_MS,Math.max(1000,Math.ceil(seconds*1000))):fallback;
+  }
+  const pure = {number,symbolName,normalizeCandles,normalizeMarkers,indicators,unexpectedGap,configuredUniverse,rowValues,universeSummary,hasPosition,hasClosedTrades,sortRows,filterRows,visibleLevels,retryDelay,MAX_BARS,MAX_MARKERS};
   if (typeof module !== 'undefined' && module.exports) module.exports=pure;
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
 
@@ -180,7 +228,7 @@
     opened:false,bound:false,status:null,symbol:'',interval:'5m',data:null,bars:[],markers:[],
     selection:0,request:0,chartAbort:null,statusAbort:null,timer:null,libraryPromise:null,
     charts:[],series:null,markerPlugin:null,priceLines:[],observer:null,previousFocus:null,
-    previousOverflow:'',fit:true,rangeBusy:false,prefs:null,paneObserver:null,levelTimer:null,levelKey:''
+    previousOverflow:'',fit:true,rangeBusy:false,prefs:null,paneObserver:null,levelTimer:null,levelKey:'',cooldowns:new Map(),statusTimer:null
   };
   const $=id=>document.getElementById(id);
   const text=(id,value)=>{const element=$(id); if(element)element.textContent=String(value ?? '');};
@@ -229,9 +277,17 @@
   function cancelTimer() { if(state.timer !== null){window.clearTimeout(state.timer);state.timer=null;} }
   function abortChart() { if(state.chartAbort){state.chartAbort.abort();state.chartAbort=null;}state.request++; }
   function active() { return state.opened && !$('mtOverlay')?.hidden && !$('mtChartWorkspace')?.hidden && !document.hidden; }
-  function schedule() {
+  function cooldownKey() { return state.symbol+':'+state.interval; }
+  function cooldownRemaining() { return Math.max(0,(state.cooldowns.get(cooldownKey())||0)-Date.now()); }
+  function setCooldown(delay) {
+    const key=cooldownKey();state.cooldowns.delete(key);
+    if(delay>0)state.cooldowns.set(key,Date.now()+delay);
+    while(state.cooldowns.size>16)state.cooldowns.delete(state.cooldowns.keys().next().value);
+  }
+  const waitText=delay=>delay>=60000?Math.ceil(delay/60000)+' minutt'+(Math.ceil(delay/60000)===1?'':'er'):Math.ceil(delay/1000)+' sekunder';
+  function schedule(delay=REFRESH_MS) {
     cancelTimer();
-    if(active())state.timer=window.setTimeout(()=>{state.timer=null;refresh(false);},REFRESH_MS);
+    if(active())state.timer=window.setTimeout(()=>{state.timer=null;refresh(false);},Math.max(delay,cooldownRemaining(),1000));
   }
   function library() {
     if(window.LightweightCharts)return Promise.resolve(window.LightweightCharts);
@@ -254,9 +310,37 @@
       open:{label:'Åpen',text:'Ukjent',className:'symbolPnlUnknown',detail:'Venter på verifisert posisjon.'}};
   }
   function currentRow() { return rowValues(state.status).find(item=>item.symbol===state.symbol)?.row || null; }
+  function cancelStatusTimer() { if(state.statusTimer!==null){window.clearTimeout(state.statusTimer);state.statusTimer=null;} }
+  function scheduleStatusExpiry(rows) {
+    cancelStatusTimer();if(!state.opened || document.hidden)return;
+    const now=Date.now(),deadlines=[];
+    const add=(value,age)=>{const at=Date.parse(value||'')+age+1;if(Number.isFinite(at) && at>now)deadlines.push(at);};
+    add(state.status?.last_update||state.status?.market_chart_universe?.asof,STATUS_MAX_AGE_MS);
+    for(const item of rows){add(item.row.pnl?.open_asof,15000);add(item.row.pnl?.realized_asof,660000);}
+    if(deadlines.length)state.statusTimer=window.setTimeout(()=>{state.statusTimer=null;renderWatchlist();},Math.max(1,Math.min(...deadlines)-now));
+  }
+  function renderUniverseSummary(all) {
+    const summary=universeSummary(state.status,all),counts=[];
+    const add=(label,value,detail)=>{const node=make('span','mtUniverseCount');node.title=detail;
+      node.append(make('strong','',value===null?'Ukjent':pretty(value,0)),make('span','',label));counts.push(node);};
+    add('aksjer / ETF i botens univers',summary.stocks,'Hele listen boten er konfigurert til å analysere. Dette er ikke antall kjøp.');
+    add('i aktivt aksjeutvalg',summary.active,'Botens dynamiske utvalg. Åpne posisjoner kan komme i tillegg til grunnstørrelsen. Alle øvrige handelsvilkår gjelder fortsatt.');
+    add('kryptopar i botens univers',summary.crypto,'Kryptopar i botens konfigurasjon. Markedsmodus og risikokontroller avgjør om de handles.');
+    add('åpne posisjonssymboler',summary.positions,'Bekreftede åpne posisjoner i siste tilgjengelige kontosnapshot, også eventuelle manuelle handler.');
+    add('symboler avsluttet siste 7 d',summary.traded,'Symboler med bekreftede helt eller delvis avsluttede handler i kontoens siste syvdagersrapport.');
+    replace($('mtUniverseCounts'),counts);
+    const notes=['TradingView-treff er en separat markedsoversikt. Botens utvalg og kontoens handler vises her.'];
+    if(summary.state==='MARKET_CLOSED')notes.push('Aksjemarkedet er stengt for botens nåværende sesjon.');
+    else if(summary.state==='DISABLED')notes.push('Aksjehandel er av i valgt markedsmodus.');
+    if(!summary.current)notes.push('Det aktive utvalget er ukjent til en fersk motorstatus er tilgjengelig.');
+    if(summary.target!==null)notes.push('Grunnutvalg: '+summary.target+' aksjer; eksisterende posisjoner kan komme i tillegg.');
+    if(summary.asof)notes.push('Status '+timeText(summary.asof)+' (Oslo).');
+    text('mtUniverseNote',notes.join(' '));
+  }
   function renderWatchlist() {
     if(!state.opened)return;
     const all=rowValues(state.status), rows=sortRows(filterRows(all,$('mtFilter')?.value,$('mtSearch')?.value),$('mtSort')?.value);
+    renderUniverseSummary(all);scheduleStatusExpiry(all);text('mtListCount','Viser '+rows.length+' av '+all.length+' symboler');
     const list=$('mtWatchlist'), elements=[];
     const focused=list?.contains(document.activeElement)?document.activeElement?.dataset?.symbol:null;
     for(const item of rows){
@@ -268,8 +352,10 @@
       realized.title=model.realized.detail;
       const opened=make('span','mtWatchMeta '+model.open.className,model.open.label+': '+model.open.text);opened.title=model.open.detail;
       const score=number(item.row.debug?.intel_score), spread=number(item.row.debug?.spread_bps);
-      const meta=make('span','mtWatchMeta',(item.market==='CRYPTO'?'Krypto':'Aksje')+' · score '+pretty(score,1)+' · spread '+pretty(spread,1)+' bp');
-      button.append(heading,realized,opened,meta);button.addEventListener('click',()=>select(item.symbol));elements.push(button);
+      const membership=item.active===true && item.configured?'Aktivt aksjeutvalg':item.configured?'Botens univers':'Kontoposisjon / historikk';
+      const badge=make('span','mtWatchMembership',membership+(item.row.configured_only?' · status mangler':''));
+      const meta=make('span','mtWatchMeta',(item.market==='CRYPTO'?'Krypto':'Aksje / ETF')+' · score '+pretty(score,1)+' · spread '+pretty(spread,1)+' bp');
+      button.append(heading,badge,realized,opened,meta);button.addEventListener('click',()=>select(item.symbol));elements.push(button);
     }
     if(!elements.length)elements.push(make('p','mtMuted',all.length?'Ingen symboler passer filteret.':'Symbollisten er ikke tilgjengelig ennå. Du kan skrive et symbol over grafen.'));
     replace(list,elements);
@@ -335,14 +421,20 @@
     fill_records_invalid:'Ugyldige utførelser er utelatt fra grafen.',
     market_data_not_configured:'Markedsdata er ikke konfigurert for denne visningen.',
     chart_resource_budget:'Grafen er midlertidig begrenset for å beskytte serverressursene.',
-    chart_api_budget:'Grensen for kursforespørsler er nådd. Prøv igjen senere.',
+    chart_api_budget:'Botens kursforespørsler har prioritet. Grafen venter på ledig kapasitet.',
     chart_api_budget_unavailable:'Budsjettet for kursforespørsler kan ikke bekreftes. Ny kurshenting er satt på pause.',
     chart_memory_pressure:'Ny kurshenting er satt på pause fordi serverminnet er høyt.',
     chart_refresh_limited:'Kurshenting er begrenset. Et tidligere utsnitt vises.',
     market_data_invalid:'Ugyldige kurser ble avvist.',
     market_data_unavailable:'Meglerens markedsdata er midlertidig utilgjengelige.',
+    chart_service_unavailable:'Grafserveren er midlertidig utilgjengelig.',
     cached_chart_fallback:'Et tidligere kursutsnitt vises fordi nye kurser ikke kunne hentes.',
-    chart_busy:'En annen graf lastes. Et tidligere kursutsnitt vises.'
+    chart_busy:'En annen graf lastes. Et tidligere kursutsnitt vises.',
+    local_chart_partial_history:'Grafen bruker det tilgjengelige lokale kursutdraget. Indikatorer trenger nok prisbarer før de kan vises.',
+    local_chart_aggregated:'Prisbarene er samlet fra botens eksisterende minuttdata uten nye markedsdataforespørsler.',
+    local_chart_gaps:'Ufullstendige intervaller i de lokale kursdataene er utelatt. Manglende prisbarer er ikke fylt inn.',
+    local_chart_timeframe_unavailable:'Tidsintervallet i det lokale kursutdraget kunne ikke bekreftes.',
+    chart_provider_rate_limited:'Dataleverandøren har bedt om en kort pause. Grafen prøver automatisk igjen.'
   };
   function renderMetadata() {
     const data=state.data;if(!data)return;
@@ -350,7 +442,8 @@
     const session=String(data.market_session||'Ukjent').slice(0,30);
     text('mtSource',sourceLabel+(source.fallback?' · reservekilde':'')+' · '+state.interval+' · '+state.bars.length+'/'+MAX_BARS+' barer · tidssone Europe/Oslo');
     const notes=[];
-    if(data.stale)notes.push('Siste prisbar er '+timeText(data.last_bar_at)+'. Kursene er eldre enn intervallet tilsier; børsstenging kan være årsaken.');
+    if(data.refresh_failed)notes.push('Oppdateringen av kursene er satt på pause. Forrige verifiserte prisutsnitt beholdes, og posisjonslinjene er skjult.');
+    else if(data.stale)notes.push('Siste prisbar er '+timeText(data.last_bar_at)+'. Kursene er eldre enn intervallet tilsier; børsstenging kan være årsaken.');
     if(coverage.history_complete===false)notes.push('Begrenset tidsutsnitt. Dette er ikke hele pris- eller handelshistorikken.');
     if(number(coverage.invalid_bars)>0)notes.push(pretty(coverage.invalid_bars,0)+' ugyldige prisbarer er utelatt.');
     if(number(coverage.invalid_fills)>0 || number(coverage.markers_omitted)>0)notes.push('Noen utførelser kan ikke plasseres sikkert og er utelatt fra grafen.');
@@ -486,7 +579,13 @@
       state.markerPlugin?.setMarkers([]);
       for(const line of state.priceLines)state.series.candles.removePriceLine(line);state.priceLines=[];
     }
-    text('mtOhlc','');text('mtSource','');text('mtWarnings','');renderFills();renderPosition();
+    text('mtOhlc','');text('mtSource','');text('mtWarnings','');setAlternative(null);renderFills();renderPosition();
+  }
+  function setAlternative(data) {
+    const count=number(data?.available_bars),enabled=state.interval!=='1m' &&
+      Array.isArray(data?.available_intervals) && data.available_intervals.includes('1m') && Number.isInteger(count) && count>0 && count<=MAX_BARS;
+    const node=$('mtAlternative');if(node)node.hidden=!enabled;
+    text('mtAlternativeNote',enabled?'Boten har '+count+' verifiserte minuttbarer. Det er ikke nok sammenhengende data til dette intervallet ennå.':'');
   }
   const errors={
     ...warningText,
@@ -499,13 +598,21 @@
     unauthorized:'Økten er utløpt. Logg inn i appen på nytt.',
     library_unavailable:'Grafbiblioteket kunne ikke lastes. Prøv Oppdater.'
   };
+  const transientErrors=new Set(['chart_busy','chart_api_budget','chart_api_budget_unavailable','chart_memory_pressure',
+    'chart_resource_budget','chart_refresh_limited','chart_provider_rate_limited','market_data_unavailable']);
   async function refresh(manual) {
     if(!active() || !state.symbol)return;
+    const remaining=cooldownRemaining();
+    if(remaining>0){
+      const message='Grafen prøver automatisk igjen om '+waitText(remaining)+'.';
+      setStatus(message);if(!state.bars.length)setEmpty(message);schedule(remaining);return;
+    }
     cancelTimer();abortChart();
     const request=state.request, selection=state.selection, symbol=state.symbol, interval=state.interval;
     const controller=new AbortController();state.chartAbort=controller;
     const valid=()=>active() && selection===state.selection && request===state.request && !controller.signal.aborted;
     if($('mtRefresh'))$('mtRefresh').disabled=true;
+    let nextDelay=REFRESH_MS;
     setStatus('Henter '+symbol+' · '+interval+' …');
     if(!state.bars.length)setEmpty('Laster verifiserte kurser …');
     try{
@@ -514,21 +621,52 @@
         {method:'GET',credentials:'same-origin',cache:'no-store',signal:controller.signal,headers:{Accept:'application/json'}});
       if(!valid())return;
       if(response.status===401)throw new Error('unauthorized');
-      const data=await response.json();if(!valid())return;
-      if(!response.ok || !data || data.ok!==true)throw new Error(typeof data?.error==='string'?data.error:'market_data_unavailable');
+      let data;
+      try{data=await response.json();}
+      catch(_){
+        const temporary=response.status===429 || response.status>=500;
+        const error=new Error(temporary?'chart_service_unavailable':'market_data_invalid');
+        error.temporary=temporary;error.retryMs=retryDelay(response.headers?.get?.('Retry-After'),response.status===429?60000:15000);
+        throw error;
+      }
+      if(!valid())return;
+      if(!response.ok || !data || data.ok!==true){
+        const error=new Error(typeof data?.error==='string'?data.error:'market_data_unavailable');
+        error.temporary=response.status===429 || response.status>=500;
+        error.available=data;
+        const header=response.headers?.get?.('Retry-After');
+        error.retryMs=retryDelay(data?.retry_after_sec??header,response.status===429?60000:15000);
+        throw error;
+      }
       if(data.paper!==true)throw new Error('paper_only_required');
       if(symbolName(data.symbol,data.market)!==symbol || data.interval!==interval)throw new Error('market_data_invalid');
       const bars=normalizeCandles(data.candles), markers=normalizeMarkers(data.markers,bars);
       state.data={...data,candles:undefined,markers:undefined};state.bars=bars;state.markers=markers;
+      setCooldown(0);setAlternative(null);
       renderCharts();renderMetadata();renderPosition();renderFills();
       setEmpty(bars.length?'':'Ingen verifiserte prisbarer i dette utsnittet.');
     }catch(error){
       if(!valid() || error?.name==='AbortError')return;
       const message=errors[error?.message]||'Grafen kunne ikke oppdateres. Prøv igjen om litt.';
-      // Do not leave unlabelled old prices or position levels after a failed refresh.
-      clearData();setEmpty(message);setStatus(message,true);
+      const temporary=error?.temporary || transientErrors.has(error?.message) || error?.name==='TypeError';
+      if(temporary){
+        nextDelay=error.retryMs||15000;setCooldown(nextDelay);
+        const retry='Nytt forsøk automatisk om '+waitText(nextDelay)+'.';
+        if(state.data && state.bars.length){
+          // Historical candles/executions remain useful; position/order levels
+          // cannot inherit freshness from a failed request.
+          state.data={...state.data,stale:true,cached:true,refresh_failed:true,position:{...state.data.position,state:'UNAVAILABLE'},
+            warnings:Array.from(new Set([...(state.data.warnings||[]),'cached_chart_fallback']))};
+          renderLevels();renderMetadata();renderPosition();renderFills();setEmpty('');
+          setStatus(message+' Viser forrige verifiserte kursutsnitt. '+retry,true);
+        }else{clearData();setEmpty(message+' '+retry);setStatus(message+' '+retry,true);}
+        setAlternative(error.available);
+      }else{
+        setCooldown(0);clearData();setEmpty(message);setStatus(message,true);
+        if(['unauthorized','paper_only_required','invalid_symbol','invalid_interval','unsupported_chart_market'].includes(error?.message))nextDelay=null;
+      }
     }finally{
-      if(request===state.request){state.chartAbort=null;if($('mtRefresh'))$('mtRefresh').disabled=false;schedule();}
+      if(request===state.request){state.chartAbort=null;if($('mtRefresh'))$('mtRefresh').disabled=false;if(nextDelay!==null)schedule(nextDelay);}
     }
   }
   function select(value) {
@@ -542,6 +680,13 @@
     state.selection++;abortChart();cancelTimer();state.symbol=symbol;state.fit=true;clearData();savePrefs();
     const anchor=$('mtTradingView');if(anchor){anchor.href=publicLink(symbol);anchor.target='_blank';anchor.rel='noopener noreferrer';}
     renderWatchlist();refresh(true);
+  }
+  function selectInterval(interval) {
+    if(!INTERVALS[interval] || interval===state.interval)return;
+    state.interval=interval;if($('mtInterval'))$('mtInterval').value=interval;
+    state.selection++;state.fit=true;abortChart();clearData();savePrefs();
+    for(const item of state.charts)item.chart.applyOptions({timeScale:{timeVisible:interval!=='1d'}});
+    refresh(true);
   }
   async function ensureStatus() {
     if(state.status || !active())return;
@@ -581,13 +726,8 @@
     $('mtRefresh')?.addEventListener('click',()=>refresh(true));
     $('mtSymbol')?.addEventListener('change',()=>select($('mtSymbol').value));
     $('mtSymbol')?.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();select($('mtSymbol').value);}});
-    $('mtInterval')?.addEventListener('change',()=>{
-      const interval=$('mtInterval').value;if(!INTERVALS[interval])return;
-      if(interval===state.interval)return;
-      state.interval=interval;state.selection++;state.fit=true;abortChart();clearData();savePrefs();
-      for(const item of state.charts)item.chart.applyOptions({timeScale:{timeVisible:interval!=='1d'}});
-      refresh(true);
-    });
+    $('mtInterval')?.addEventListener('change',()=>selectInterval($('mtInterval').value));
+    $('mtOneMinute')?.addEventListener('click',()=>{if(!$('mtAlternative')?.hidden)selectInterval('1m');});
     for(const id of ['mtSma','mtBands','mtRsi','mtMacd'])$(id)?.addEventListener('change',()=>{savePrefs();renderCharts();});
     for(const id of ['mtSearch','mtFilter','mtSort'])$(id)?.addEventListener(id==='mtSearch'?'input':'change',renderWatchlist);
     $('mtFullscreen')?.addEventListener('click',async()=>{
@@ -601,20 +741,21 @@
     document.addEventListener('keydown',keydown);
     document.addEventListener('visibilitychange',()=>{
       if(!state.opened)return;
-      if(document.hidden){cancelTimer();abortChart();if(state.statusAbort)state.statusAbort.abort();if($('mtRefresh'))$('mtRefresh').disabled=false;}
+      if(document.hidden){cancelTimer();cancelStatusTimer();abortChart();if(state.statusAbort)state.statusAbort.abort();if($('mtRefresh'))$('mtRefresh').disabled=false;}
       else {ensureStatus();renderWatchlist();renderPosition();renderLevels();refresh(false);}
     });
     if(typeof window.MutationObserver==='function' && $('mtChartWorkspace')){
       state.paneObserver=new window.MutationObserver(()=>{
         if(!state.opened)return;
         if(!active()){cancelTimer();abortChart();if($('mtRefresh'))$('mtRefresh').disabled=false;}
-        else {ensureStatus();resizeCharts();refresh(false);}
+        else {ensureStatus();resizeCharts();if(!state.chartAbort)refresh(false);}
       });
       state.paneObserver.observe($('mtChartWorkspace'),{attributes:true,attributeFilter:['hidden']});
     }
   }
   function open(value) {
     if(!$('mtOverlay'))return;
+    window.TradingMarketViews?.show('chart');
     bind();
     if(state.opened){if(value)select(value);$('mtSymbol')?.focus();return;}
     const preferred=prefs();
@@ -629,7 +770,7 @@
   }
   function close() {
     if(!state.opened)return;
-    state.opened=false;state.selection++;cancelTimer();abortChart();
+    state.opened=false;state.selection++;cancelTimer();cancelStatusTimer();abortChart();
     if(state.statusAbort){state.statusAbort.abort();state.statusAbort=null;}
     if(document.fullscreenElement===$('mtOverlay') && document.exitFullscreen)document.exitFullscreen().catch(()=>{});
     disposeCharts();state.data=null;state.bars=[];state.markers=[];

@@ -2871,20 +2871,69 @@ function renderOrders(o){const b=document.getElementById('tblOrders');b.innerHTM
 function setKpi(id,value,kind=''){const el=document.getElementById(id);if(!el)return;el.textContent=value??'-';el.className='kpiValue '+kind}
 let dashboardRefreshMs=10000;
 let statusEtag=null,previousStatus=null;
+// Dashboard GET polling pauses in hidden tabs; control POSTs remain independent.
+let dashboardPollTimer=null,dashboardLoopPromise=null,dashboardStatusRequest=null,dashboardStatusAbort=null;
+let dashboardStatusGeneration=0,dashboardLoginRequired=false;
+function dashboardAbortError(){const error=new Error('status_cancelled');error.name='AbortError';return error}
+function stopDashboardPolling(){
+ if(dashboardPollTimer!==null){clearTimeout(dashboardPollTimer);dashboardPollTimer=null;}
+ dashboardLoopPromise=null;dashboardStatusGeneration++;
+ if(dashboardStatusAbort)dashboardStatusAbort.abort();
+ dashboardStatusAbort=null;dashboardStatusRequest=null;
+}
 function renderWorld(ii){
  if(window.TradingWorldPanel)window.TradingWorldPanel.render(ii);
  else document.getElementById('worldStatus').textContent='Kunne ikke laste analysevisningen. Oppdater siden.';
 }
-async function fetchDashboardStatus(){const r=await apiFetch('/api/status?compact=1',{headers:statusEtag?{'If-None-Match':statusEtag}:{}});if(r.status===304&&previousStatus)return previousStatus;if(!r.ok)throw new Error('status_failed');statusEtag=r.headers.get('ETag');previousStatus=await r.json();return previousStatus;}
+async function fetchDashboardStatus(force=false){
+ if(dashboardStatusRequest){
+  if(!force)return dashboardStatusRequest;
+  // A successful control POST must not reuse a GET started before that POST.
+  try{await dashboardStatusRequest}catch(error){if(error.message==='login_required')throw error}
+ }
+ if(document.hidden)throw dashboardAbortError();
+ if(dashboardLoginRequired)throw new Error('login_required');
+ if(dashboardStatusRequest)return dashboardStatusRequest;
+ const controller=new AbortController(),generation=++dashboardStatusGeneration;
+ dashboardStatusAbort=controller;
+ const current=()=>!controller.signal.aborted&&generation===dashboardStatusGeneration;
+ const pending=(async()=>{
+  const r=await apiFetch('/api/status?compact=1',{signal:controller.signal,headers:statusEtag?{'If-None-Match':statusEtag}:{}});
+  if(!current())throw dashboardAbortError();
+  if(r.status===304&&previousStatus)return previousStatus;
+  if(!r.ok)throw new Error('status_failed');
+  const data=await r.json();if(!current())throw dashboardAbortError();
+  statusEtag=r.headers.get('ETag');previousStatus=data;return data;
+ })();
+ dashboardStatusRequest=pending;
+ try{return await pending}finally{if(dashboardStatusRequest===pending){dashboardStatusRequest=null;dashboardStatusAbort=null;}}
+}
 function updateKpis(s,running,cr,guardBad,guardPending){const p=s.profit_summary||{};const cls=v=>Number(v)>0?'pos':Number(v)<0?'neg':'';setKpi('kpi_today',money(p.today_usd??s.day_pnl_usd),cls(p.today_usd??s.day_pnl_usd));setKpi('kpi_3d',p.days3_usd==null?'-':money(p.days3_usd),cls(p.days3_usd));setKpi('kpi_7d',p.days7_usd==null?'-':money(p.days7_usd),cls(p.days7_usd));const _unmanaged=Object.values((s.risk_supervision||{}).unmanaged_positions||{});const _risky=_unmanaged.some(x=>x?.protection_status!=='STOP_ORDER_PRESENT')||(s.risk_supervision||{}).broker_data_fresh===false;setKpi('kpi_guard',_risky?'UKJENT':guardBad?'AVSTEM':_unmanaged.length?'MANUELL':guardPending?'EXIT':'OK',_risky||guardBad?'neg':_unmanaged.length?'warn':'pos');setKpi('kpi_cloud',cr.render?(cr.always_on_expected?'24/7 OK':'FREE'):'LOKAL',cr.always_on_expected?'pos':cr.render?'warn':'');const ru=s.render_usage||{};const rup=String(ru.policy||'UNMETERED').toUpperCase();const usage=ru.percent==null?'IKKE KOBLET':Number(ru.used_gb||0).toFixed(2)+'/'+Number(ru.cap_gb||5).toFixed(0)+' GB';setKpi('kpi_usage',usage,(rup==='HARD'||rup==='OVER')?'neg':rup==='NORMAL'?'pos':'');dashboardRefreshMs=(rup==='HARD'||rup==='OVER')?120000:rup==='STRONG'?90000:rup==='SAVE'?75000:rup==='WARN'?60000:10000;setKpi('kpi_alpaca',s.auth_ok===true?'Tilkoblet':s.auth_ok===false?'Feil':'Venter',s.auth_ok===true?'pos':s.auth_ok===false?'neg':'');const sx=s.saxo_sim||{};const sxState=String(sx.state||'DISABLED');const saxoButton=document.getElementById('saxoConnectLink');if(saxoButton){const connected=sx.account_connected===true&&sx.oauth_refresh_ready===true&&sx.token_persisted===true;saxoButton.style.display=connected?'none':'inline-block';saxoButton.textContent=sx.account_connected===true?'Saxo SIM er tilkoblet':'Koble til Saxo SIM';}setKpi('kpi_saxo',sxState==='DATA_ACCESS_DENIED'?'KONTO OK – DATA NEKTET':sxState==='ACCOUNT_ACCESS_DENIED'?'KONTO NEKTET':sxState==='RUNNING_SIM'?'SIM AKTIV':sxState==='DISABLED'?'AV':sxState==='WAITING_FOR_SIM_TOKEN'?'VENTER TOKEN':sxState,sxState==='RUNNING_SIM'?'pos':sxState==='ERROR'?'neg':'');document.getElementById('saxoDetails').textContent='State: '+sxState+' • konto: '+(sx.account_connected===true?'tilkoblet':'ikke bekreftet')+'\nSymboler: '+Number(sx.symbols_resolved||0)+'/'+Number(sx.symbols_requested||0)+' • posisjoner: '+Number(sx.positions||0)+'\nTrafikk: '+Number(sx.traffic_day_mb||0).toFixed(2)+' MB i dag / '+Number(sx.traffic_month_mb||0).toFixed(2)+' MB måned\nSiste poll: '+(sx.last_successful_poll||'ingen')+'\n'+(sx.error||sx.note||'');const raw=String(s.last_update||'');let t='-';try{const d=new Date(raw);if(!Number.isNaN(d.getTime()))t=d.toLocaleTimeString('no-NO',{hour:'2-digit',minute:'2-digit',second:'2-digit'})}catch(e){}setKpi('kpi_updated',t);const chip=document.getElementById('headerRunChip');if(chip){chip.textContent=!running?'TRADING PAUSET':s.render_usage?.new_entries_blocked?'KJØP SPERRET – TRAFIKK':s.storage_budget?.new_entries_blocked?'KJØP SPERRET – DISK':'PAPER AKTIV';chip.className='runChip '+(running&&!s.render_usage?.new_entries_blocked&&!s.storage_budget?.new_entries_blocked?'on':'off')}}
-async function refresh(force=false){try{const s=await fetchDashboardStatus();hudLatestStatus=s;const live=Boolean(s.auth_ok)&&String(s.engine_state||'').toUpperCase()==='RUNNING';document.getElementById('liveDot').className='dot '+(live?'ok':'bad');document.getElementById('liveText').textContent=live?'ONLINE':'IKKE KLAR';const running=Boolean(s.armed)&&!Boolean(s.paused)&&!Boolean(s.kill);document.getElementById('st_engine').textContent=s.engine_state||'-';document.getElementById('st_version').textContent=s.version||'-';document.getElementById('st_auth').innerHTML=pill(s.auth_ok);document.getElementById('st_running').innerHTML=pill(running);const cr=s.cloud_runtime||{};const cloudEl=document.getElementById('st_cloud');if(cr.render){cloudEl.innerHTML=cr.always_on_expected?'<span class="pill good">24/7 OK</span>':'<span class="pill bad">RENDER FREE</span>'}else{cloudEl.innerHTML='<span class="pill neutral">LOKAL</span>'}const eg=s.execution_guard||{};const riskSupervision=s.risk_supervision||{};const unmanaged=riskSupervision.unmanaged_positions||{};const unmanagedSymbols=Object.keys(unmanaged);const unverified=unmanagedSymbols.filter(x=>unmanaged[x]?.protection_status!=='STOP_ORDER_PRESENT');const guardBad=Number(eg.reconcile_required||0)>0||unverified.length>0||riskSupervision.broker_data_fresh===false;const guardPending=Number(eg.active_exits||0)>0;document.getElementById('st_guard').innerHTML=guardBad?'<span class="pill bad">'+(unverified.length?'UBESKYTTET/UKJENT '+unverified.length:riskSupervision.broker_data_fresh===false?'MEGLERDATA UKJENT':'AVSTEM '+Number(eg.reconcile_required||0))+'</span>':unmanagedSymbols.length?'<span class="pill neutral">MANUELL STOPP '+unmanagedSymbols.length+'</span>':guardPending?'<span class="pill neutral">EXIT '+Number(eg.active_exits||0)+'</span>':'<span class="pill good">OK</span>';updateKpis(s,running,cr,guardBad,guardPending);document.getElementById('st_market').textContent=(s.market_mode||'auto').toUpperCase();document.getElementById('st_session').textContent=s.stock_session||'-';document.getElementById('st_crypto').innerHTML=pill(s.crypto_24_7);document.getElementById('st_paper').innerHTML=pill(s.paper);const currentStrategy=(s.market_mode==='crypto'?(s.crypto_strategy_mode||s.strategy_mode):s.strategy_mode)||'-';
+async function refresh(force=false){if(document.hidden||dashboardLoginRequired)return;try{const s=await fetchDashboardStatus(force);if(document.hidden)return;hudLatestStatus=s;const live=Boolean(s.auth_ok)&&String(s.engine_state||'').toUpperCase()==='RUNNING';document.getElementById('liveDot').className='dot '+(live?'ok':'bad');document.getElementById('liveText').textContent=live?'ONLINE':'IKKE KLAR';const running=Boolean(s.armed)&&!Boolean(s.paused)&&!Boolean(s.kill);document.getElementById('st_engine').textContent=s.engine_state||'-';document.getElementById('st_version').textContent=s.version||'-';document.getElementById('st_auth').innerHTML=pill(s.auth_ok);document.getElementById('st_running').innerHTML=pill(running);const cr=s.cloud_runtime||{};const cloudEl=document.getElementById('st_cloud');if(cr.render){cloudEl.innerHTML=cr.always_on_expected?'<span class="pill good">24/7 OK</span>':'<span class="pill bad">RENDER FREE</span>'}else{cloudEl.innerHTML='<span class="pill neutral">LOKAL</span>'}const eg=s.execution_guard||{};const riskSupervision=s.risk_supervision||{};const unmanaged=riskSupervision.unmanaged_positions||{};const unmanagedSymbols=Object.keys(unmanaged);const unverified=unmanagedSymbols.filter(x=>unmanaged[x]?.protection_status!=='STOP_ORDER_PRESENT');const guardBad=Number(eg.reconcile_required||0)>0||unverified.length>0||riskSupervision.broker_data_fresh===false;const guardPending=Number(eg.active_exits||0)>0;document.getElementById('st_guard').innerHTML=guardBad?'<span class="pill bad">'+(unverified.length?'UBESKYTTET/UKJENT '+unverified.length:riskSupervision.broker_data_fresh===false?'MEGLERDATA UKJENT':'AVSTEM '+Number(eg.reconcile_required||0))+'</span>':unmanagedSymbols.length?'<span class="pill neutral">MANUELL STOPP '+unmanagedSymbols.length+'</span>':guardPending?'<span class="pill neutral">EXIT '+Number(eg.active_exits||0)+'</span>':'<span class="pill good">OK</span>';updateKpis(s,running,cr,guardBad,guardPending);document.getElementById('st_market').textContent=(s.market_mode||'auto').toUpperCase();document.getElementById('st_session').textContent=s.stock_session||'-';document.getElementById('st_crypto').innerHTML=pill(s.crypto_24_7);document.getElementById('st_paper').innerHTML=pill(s.paper);const currentStrategy=(s.market_mode==='crypto'?(s.crypto_strategy_mode||s.strategy_mode):s.strategy_mode)||'-';
 const selectedStrategy=(s.market_mode==='crypto'?(s.selected_crypto_strategy_mode||s.selected_strategy_mode):(s.selected_strategy_mode||s.strategy_mode))||'-';
 document.getElementById('st_strategy').textContent=(currentStrategy===selectedStrategy?currentStrategy:currentStrategy+' (bytter til '+selectedStrategy+')')+(s.market_mode==='auto'?' / krypto '+(s.crypto_strategy_mode||'-'):'');const ii=s.intelligence||{};renderWorld(ii);document.getElementById('st_intel').innerHTML=pill(ii.enabled!==false);const pe=s.profit_engine||{};document.getElementById('st_edge').innerHTML=pill(pe.enabled!==false)+(s.entry_diagnostics?.paper_edge_research===true?' • PAPER-læring':'');const ah=s.audit_health||{},lh=s.learning_health||{},bh=s.broker_history||{},sb=s.storage_backup||{};const storageLabel=sb.configured?(sb.last_error?'backupfeil':sb.last_success_utc?'databasebackup hver 5. min':'backup venter'):ah.persistent===false?'midlertidig lagring':'lokal lagring';document.getElementById('auditSummary').textContent='Historikk: '+((ah.last_error||lh.last_error)?'lagringsfeil':storageLabel)+' • Alpaca '+(bh.stream||'starter')+' • '+(bh.sync_complete?'historikk hentet':'historikk venter');const ae=s.adaptive_edge||{},md=s.market_data||{};const sh=ae.shadow?.models||{};const shN=Object.values(sh).reduce((a,x)=>a+Number(x?.samples||0),0);document.getElementById('st_adaptive').textContent=`${String(md.stock_feed||'iex').toUpperCase()} • router ${ae.router?'ON':'OFF'} • univers ${s.stock_session==='CLOSED'?'stengt':s.market_mode==='crypto'?'av':`${Number(ae.active_symbols||0)}/${Number(ae.total_symbols||0)}`} • shadow ${shN}`;document.getElementById('st_regime').textContent=(ii.regime_label||'-')+' '+(ii.regime_score??'');document.getElementById('st_risk').textContent=(ii.global_risk??'-')+'/100';document.getElementById('st_news').textContent=ii.last_headline||'-';document.getElementById('st_pnl').textContent=fmt(s.day_pnl_usd);renderProfit(s.profit_summary||{today_usd:s.day_pnl_usd});document.getElementById('st_last').textContent=s.last_update||'';document.getElementById('st_notes').textContent=s.notes||'';const act=s.trade_activity||{};document.getElementById('st_filled_24h').textContent=act.filled_orders_24h==null?'Ukjent':(act.history_may_be_capped?'Minst ':'')+act.filled_orders_24h;document.getElementById('st_last_fill').textContent=act.last_fill_utc||'Ukjent';if(!strategySaving&&!strategyChoiceDirty){
   const select=document.getElementById('strategySel');
   const saved=s.selected_strategy_mode||s.strategy_mode||'scalp';
   if(['scalp','hype','trend','cross'].includes(saved))select.value=saved;
-}document.getElementById('paperTests').style.display=s.paper===false?'none':'block';selectedControl(s);const aepPanel=document.getElementById('aepProtection');if(aepPanel)aepPanel.style.display=unmanaged.AEP?.protection_status==='NO_STOP_ORDER'?'block':'none';const ab=document.getElementById('authBanner');if(unverified.length){ab.className='banner bad';ab.textContent='ADVARSEL: '+unverified.map(sym=>sym+' ('+String(unmanaged[sym]?.protection_status||'ukjent')+')').join(', ')+'. Posisjonen styres ikke automatisk av boten. Sjekk Alpaca PAPER; ingen ordre er lagt inn.';}else if(unmanagedSymbols.length){ab.className='banner warn';ab.textContent='Manuell PAPER-posisjon (ikke automatisk forvaltet): '+unmanagedSymbols.join(', ')+'. Synlig stopordre er registrert, men boten forvalter den ikke.';}else if(s.auth_ok===false){ab.className='banner bad';ab.textContent='Alpaca avviser API-nøklene.'}else if(live&&cr.render&&cr.always_on_expected===false){ab.className='banner warn';ab.textContent='Trading kjører, men Render FREE kan sovne når dashboardet lukkes. Oppgrader Compute til 0.5c-512mb for ekte 24/7.'}else if(live){ab.className='banner good';ab.textContent=running?'Motor ONLINE – trading er STARTET.':'Motor ONLINE – trading er STOPPET/PAUSET.'}else{ab.className='banner warn';ab.textContent='Motoren starter eller restarter…'}renderSymbols(s.symbols||{},s.symbol_pnl);if(window.TradingMarketTerminal)window.TradingMarketTerminal.updateStatus(s);renderOrders(s.orders||[]);const lo=(s.orders||[])[0]?.id||'-';document.getElementById('lastOrderId').textContent=lo}catch(e){document.getElementById('liveDot').className='dot bad';document.getElementById('liveText').textContent='OFFLINE'}}
-async function refreshLoop(){await refresh(false);setTimeout(refreshLoop,dashboardRefreshMs)}refreshLoop();
+}document.getElementById('paperTests').style.display=s.paper===false?'none':'block';selectedControl(s);const aepPanel=document.getElementById('aepProtection');if(aepPanel)aepPanel.style.display=unmanaged.AEP?.protection_status==='NO_STOP_ORDER'?'block':'none';const ab=document.getElementById('authBanner');if(unverified.length){ab.className='banner bad';ab.textContent='ADVARSEL: '+unverified.map(sym=>sym+' ('+String(unmanaged[sym]?.protection_status||'ukjent')+')').join(', ')+'. Posisjonen styres ikke automatisk av boten. Sjekk Alpaca PAPER; ingen ordre er lagt inn.';}else if(unmanagedSymbols.length){ab.className='banner warn';ab.textContent='Manuell PAPER-posisjon (ikke automatisk forvaltet): '+unmanagedSymbols.join(', ')+'. Synlig stopordre er registrert, men boten forvalter den ikke.';}else if(s.auth_ok===false){ab.className='banner bad';ab.textContent='Alpaca avviser API-nøklene.'}else if(live&&cr.render&&cr.always_on_expected===false){ab.className='banner warn';ab.textContent='Trading kjører, men Render FREE kan sovne når dashboardet lukkes. Oppgrader Compute til 0.5c-512mb for ekte 24/7.'}else if(live){ab.className='banner good';ab.textContent=running?'Motor ONLINE – trading er STARTET.':'Motor ONLINE – trading er STOPPET/PAUSET.'}else{ab.className='banner warn';ab.textContent='Motoren starter eller restarter…'}renderSymbols(s.symbols||{},s.symbol_pnl);if(window.TradingMarketTerminal)window.TradingMarketTerminal.updateStatus(s);renderOrders(s.orders||[]);const lo=(s.orders||[])[0]?.id||'-';document.getElementById('lastOrderId').textContent=lo}catch(e){if(e?.name==='AbortError')return;if(e?.message==='login_required'){dashboardLoginRequired=true;stopDashboardPolling();}document.getElementById('liveDot').className='dot bad';document.getElementById('liveText').textContent='OFFLINE'}}
+function refreshLoop(){
+ if(document.hidden||dashboardLoginRequired)return Promise.resolve();
+ if(dashboardLoopPromise)return dashboardLoopPromise;
+ if(dashboardPollTimer!==null){clearTimeout(dashboardPollTimer);dashboardPollTimer=null;}
+ const pending=refresh(false).finally(()=>{
+  if(dashboardLoopPromise!==pending)return;
+  dashboardLoopPromise=null;
+  if(!document.hidden&&!dashboardLoginRequired)dashboardPollTimer=setTimeout(()=>{dashboardPollTimer=null;refreshLoop();},dashboardRefreshMs);
+ });
+ dashboardLoopPromise=pending;return pending;
+}
+let dashboardWasHidden=document.hidden;
+document.addEventListener('visibilitychange',()=>{
+ const hidden=document.hidden;if(hidden===dashboardWasHidden)return;dashboardWasHidden=hidden;
+ if(hidden)stopDashboardPolling();else refreshLoop();
+});
+refreshLoop();
+// End dashboard GET polling.
 </script><script src="/static/paper-research.js"></script><script src="/static/report-download.js?v={{ build_id }}"></script></body></html>\n"""
 
 
@@ -3016,10 +3065,10 @@ def api_control_post():
         "crypto_max_hold_sec","crypto_max_spread_bps","crypto_taker_fee_bps","crypto_min_net_edge_bps","crypto_entry_confirm_bars",
         "activity_profile","intelligence_enabled","intelligence_entry_score","intelligence_exit_score","paper_edge_research",
         "soft_exit_min_hold_sec","soft_exit_confirm_sec","entry_require_signal_reset","stock_entry_cutoff_min","stock_flatten_before_close_min","stock_loss_streak_window_sec","stock_loss_streak_count","stock_loss_streak_cooldown_sec","decision_log_interval_sec",
-        "adaptive_router_enabled","dynamic_universe_enabled","dynamic_universe_top_n","sector_confirmation_enabled","champion_challenger_enabled","shadow_log_interval_sec"
+        "adaptive_router_enabled","dynamic_universe_enabled","dynamic_universe_top_n","sector_confirmation_enabled","champion_challenger_enabled","shadow_log_interval_sec","market_discovery_enabled"
     }
     enums = {'market_mode': {'auto','stocks','crypto'}, 'activity_profile': {'active','balanced'}, 'strategy_mode': {'scalp','hype','trend','cross'}, 'crypto_strategy_mode': {'scalp','trend','cross'}}
-    bools = {'paused','kill','armed','extended_hours','test_mode','intelligence_enabled','entry_require_signal_reset','adaptive_router_enabled','dynamic_universe_enabled','sector_confirmation_enabled','champion_challenger_enabled','paper_edge_research'}
+    bools = {'paused','kill','armed','extended_hours','test_mode','intelligence_enabled','entry_require_signal_reset','adaptive_router_enabled','dynamic_universe_enabled','sector_confirmation_enabled','champion_challenger_enabled','paper_edge_research','market_discovery_enabled'}
     if set(patch)-allowed:
         return jsonify(ok=False,error='unknown_control'),400
     for key,value in patch.items():
@@ -3302,6 +3351,38 @@ register_market_chart(
     live_bars_provider=lambda symbol: app.extensions.get("market_chart_live_bars", lambda _: [])(symbol),
     api_budget_provider=lambda: app.extensions.get("market_chart_api_budget", lambda: {})(),
 )
+
+
+@app.get('/api/market-discovery')
+def api_market_discovery():
+    """Read the bounded local screener; browser filters never trigger a scan."""
+    if request.method == 'HEAD':
+        return Response(status=405, headers={'Allow': 'GET'})
+    status = safe_read_json(STATUS_PATH, {})
+    status = status if isinstance(status, dict) else {}
+    if (status.get('paper') is False or
+            str(os.getenv('ALPACA_PAPER', 'true')).lower() not in {'true', '1', 'yes', 'y', 'on'}):
+        return jsonify(ok=False, error='paper_only_required'), 403
+    scanner = app.extensions.get('market_discovery')
+    if scanner is None:
+        return jsonify(ok=False, error='market_discovery_starting', retry_after_sec=30), 503
+    try:
+        payload = scanner.query(request.args.to_dict())
+        universe = status.get('market_chart_universe') or {}
+        if isinstance(payload.get('summary'), dict):
+            core = universe.get('core_stock_symbols')
+            combined = universe.get('stock_symbols')
+            if isinstance(core, list):
+                payload['summary']['core_count'] = len(core)
+            if isinstance(combined, list):
+                payload['summary']['combined_count'] = len(combined)
+    except ValueError:
+        return jsonify(ok=False, error='invalid_discovery_filter'), 400
+    except Exception:
+        return jsonify(ok=False, error='market_discovery_unavailable', retry_after_sec=60), 503
+    response = jsonify(payload)
+    response.headers['Cache-Control'] = 'private, no-store'
+    return response
 
 if __name__ == "__main__":
     host = os.getenv("DASHBOARD_BIND", "127.0.0.1")

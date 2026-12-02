@@ -1,19 +1,55 @@
 'use strict';
 // A local research comparison never starts trading or changes a strategy.
 let researchPollTimer = null;
+let researchRequest = null, researchAbort = null, researchGeneration = 0;
+let researchWatch = false, researchLoginRequired = false;
+function stopResearchPolling() {
+  clearTimeout(researchPollTimer); researchPollTimer = null; researchGeneration++;
+  if (researchAbort) researchAbort.abort();
+  researchAbort = null; researchRequest = null;
+}
 function researchCell(row, text) {
   const td = document.createElement('td'); td.textContent = text; row.appendChild(td);
 }
-async function showResearch() {
-  const response = await apiFetch('/api/research');
-  if (!response.ok) return;
-  const data = await response.json();
+async function showResearch(force = false) {
+  researchWatch = true;
+  if (document.hidden || researchLoginRequired) return;
+  if (researchRequest) {
+    if (!force) return researchRequest;
+    await researchRequest;
+  }
+  if (document.hidden || researchLoginRequired) return;
+  if (researchRequest) return researchRequest;
+  clearTimeout(researchPollTimer); researchPollTimer = null;
+  const controller = new AbortController(), generation = ++researchGeneration;
+  researchAbort = controller;
+  const current = () => !document.hidden && !controller.signal.aborted && generation === researchGeneration;
+  const pending = (async () => {
+    try {
+      const response = await apiFetch('/api/research', {signal: controller.signal});
+      if (!current() || !response.ok) return;
+      const data = await response.json();
+      if (!current()) return;
+      renderResearch(data);
+      if (data.busy) researchPollTimer = setTimeout(() => { researchPollTimer = null; showResearch(); }, 3000);
+    } catch (error) {
+      if (error?.name === 'AbortError' || !current()) return;
+      if (error?.message === 'login_required') {
+        researchLoginRequired = true; stopResearchPolling();
+      }
+      document.getElementById('researchState').textContent = error?.message === 'login_required' ?
+        'Økten er utløpt. Logg inn i appen på nytt.' : 'Kunne ikke hente forskningsresultatet. Jobben fortsetter på serveren.';
+    }
+  })();
+  researchRequest = pending;
+  try { return await pending; }
+  finally { if (researchRequest === pending) { researchRequest = null; researchAbort = null; } }
+}
+function renderResearch(data) {
   const output = document.getElementById('researchState');
   const body = document.getElementById('researchRows');
   if (data.busy) {
     output.textContent = 'Tester lokale prisdata. Ingen ordre sendes.';
-    clearTimeout(researchPollTimer);
-    researchPollTimer = setTimeout(showResearch, 3000);
     return;
   }
   if (data.error) { output.textContent = 'Testen kunne ikke fullføres: ' + data.error; return; }
@@ -49,13 +85,21 @@ async function showResearch() {
   const d = results.edge_diagnostics;
   if (d) output.textContent += ' Kryptovurderinger med positiv beregnet nettofordel: ' + d.crypto_positive_net_ev + '/' + d.crypto_observations + (d.sample_limited ? ' (siste 10 000 loggrader).' : '.');
 }
+let researchWasHidden = document.hidden;
+document.addEventListener('visibilitychange', () => {
+  const hidden = document.hidden;
+  if (hidden === researchWasHidden) return;
+  researchWasHidden = hidden;
+  if (hidden) stopResearchPolling();
+  else if (researchWatch && !researchLoginRequired) showResearch();
+});
 async function runResearch() {
   const button = document.getElementById('researchRun'); button.disabled = true;
   try {
     const response = await apiFetch('/api/research/run', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'test_failed');
-    await showResearch();
+    await showResearch(true);
   } catch (error) {
     document.getElementById('researchState').textContent = error.message === 'research_cooldown' ? 'Kan testes én gang hvert 15. minutt. Forrige resultat beholdes.' : 'Kunne ikke starte testen: ' + error.message;
   } finally { button.disabled = false; }

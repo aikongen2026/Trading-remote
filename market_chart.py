@@ -91,6 +91,36 @@ def candles(rows, seconds, now):
     return [by_time[t] for t in sorted(by_time)][-MAX_BARS:], rejected
 
 
+def aggregate_minutes(rows, seconds, now):
+    """Aggregate observed 1m bars, excluding partial and missing-minute windows.
+
+    A short cache cannot establish a full trading day. Missing minutes may mean
+    no IEX trades or a delivery gap; neither warrants inventing an OHLC value.
+    """
+    if seconds == 60:
+        return rows, 0
+    if seconds >= 86400:
+        return [], 0
+    groups = {}
+    for row in rows:
+        bucket = row["time"] // seconds * seconds
+        groups.setdefault(bucket, []).append(row)
+    result, incomplete = [], 0
+    for bucket, group in sorted(groups.items()):
+        if bucket + seconds > now:
+            continue
+        expected = list(range(bucket, bucket + seconds, 60))
+        if [row["time"] for row in group] != expected:
+            incomplete += 1
+            continue
+        result.append({"time": bucket, "open": group[0]["open"],
+                       "high": max(row["high"] for row in group),
+                       "low": min(row["low"] for row in group),
+                       "close": group[-1]["close"],
+                       "volume": sum(row["volume"] for row in group)})
+    return result[-MAX_BARS:], incomplete
+
+
 def readonly_db(path, *, timeout=.6):
     db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)
     db.execute("PRAGMA query_only=ON")
@@ -114,6 +144,7 @@ class MarketChart:
         self.cache_lock = threading.Lock()
         self.collection_lock = threading.Lock()
         self.last_api_attempt = -math.inf
+        self.provider_retry_until = 0.0
         self.api = None  # One bounded client; preserve its rate-limit cooldowns.
 
     def snapshot(self, filename, maximum=4 * 1024 * 1024):
@@ -126,32 +157,67 @@ class MarketChart:
         except (OSError, ValueError, TypeError):
             return {}
 
-    def local_bars(self, symbol, market, now):
-        """Use only the injected, known-minute stream cache; never infer timeframe.
+    def local_bars(self, symbol, market, interval, now):
+        """Reuse only explicitly known minute data from the existing bot/cache.
 
         runtime_audit.bars has no interval provenance and may contain both IEX
         and SIP. Reading it as 1m would mislabel historical data. Large research
         gzip files are deliberately not loaded by this optional UI endpoint.
         """
-        rows, sources, warnings = [], [], []
+        rows, warnings = [], []
+        source, feed = "alpaca_stream", ""
         if self.live_bars_provider:
             try:
                 live = self.live_bars_provider(symbol)
-                source = "alpaca_stream"
                 if isinstance(live, dict):
                     source = str(live.get("source") or source)[:60]
+                    # Legacy stream callbacks are known-minute by contract.
+                    # An explicitly different/unknown timeframe fails closed.
+                    if str(live.get("interval", "1m")).lower() not in {"1m", "1min"}:
+                        return [], {}, 0, ["local_chart_timeframe_unavailable"]
+                    feed = str(live.get("feed") or "").lower()
                     live = live.get("bars", [])
                 for index, row in enumerate(live or []):
                     if index >= MAX_BARS:
                         break
                     rows.append(row)
-                if rows:
-                    sources.append(source)
             except Exception:  # noqa: BLE001 - injected optional cache must not expose internal errors.
                 warnings.append("live_chart_cache_unavailable")
         clean, rejected = candles(rows, 60, now)
-        return clean, {"id": "+".join(sources) or "local_cache", "label": "Alpaca · lokal minuttstrøm",
+        minute_count = len(clean)
+        clean, incomplete = aggregate_minutes(clean, INTERVALS[interval][1], now)
+        if clean:
+            warnings.append("local_chart_partial_history")
+            if interval != "1m":
+                warnings.append("local_chart_aggregated")
+            if incomplete:
+                warnings.append("local_chart_gaps")
+        label = "Alpaca" + (" " + feed.upper() if feed in {"iex", "sip", "crypto"} else "")
+        return clean, {"id": source, "label": label + " · botens kursbuffer", "feed": feed,
+                       "local": True, "base_interval": "1m", "available_1m_bars": minute_count,
                        "fallback": True}, rejected, warnings
+
+    def deferred(self, reason, code=503, local_source=None):
+        """A truthful, bounded retry hint; no transport exception data leaves us."""
+        delays = {"chart_api_budget": 15, "chart_api_budget_unavailable": 15,
+                  "chart_memory_pressure": 30, "chart_resource_budget": 60,
+                  "market_data_unavailable": 30, "no_market_data": 60}
+        delay = delays.get(reason, 5)
+        if reason == "chart_refresh_limited":
+            delay = max(1, math.ceil(5 - (time.monotonic() - self.last_api_attempt)))
+        if reason == "chart_provider_rate_limited":
+            delay = max(1, math.ceil(self.provider_retry_until - time.monotonic()))
+        data = {"ok": False, "error": reason}
+        if code == 503:
+            data["retry_after_sec"] = max(1, min(3600, delay))
+            # Offer an explicit, truthful interval change when sparse IEX data
+            # cannot establish a complete aggregate. Never silently relabel
+            # minute prices as a 5m/15m/1h/day candle.
+            local_source = local_source or {}
+            count = local_source.get("available_1m_bars", 0)
+            if local_source.get("base_interval") == "1m" and isinstance(count, int) and 0 < count <= MAX_BARS:
+                data.update(available_interval="1m", available_intervals=["1m"], available_bars=count)
+        return data, code
 
     def native_bars(self, symbol, market, interval, status, now):
         if self.api_factory is None:
@@ -173,11 +239,16 @@ class MarketChart:
             raise RuntimeError("chart_api_budget")
         if not export_memory_status(reserve_mb=64)["allowed"]:
             raise RuntimeError("chart_memory_pressure")
+        if time.monotonic() < self.provider_retry_until:
+            raise RuntimeError("chart_provider_rate_limited")
         if time.monotonic() - self.last_api_attempt < 5:
             raise RuntimeError("chart_refresh_limited")
         self.last_api_attempt = time.monotonic()
         if self.api is None:
             self.api = self.api_factory()
+            # The shared wrapper atomically reserves optional chart capacity
+            # without waiting behind the trading engine's essential calls.
+            self.api._chart_budget_reserve = 10
         api = self.api
         cfg = api.cfg
         if getattr(cfg, "paper", None) is not True or str(getattr(cfg, "trading_base", "")).rstrip("/") != "https://paper-api.alpaca.markets":
@@ -201,7 +272,8 @@ class MarketChart:
         if not isinstance(raw, list):
             raise TypeError("market_data_invalid")
         clean, rejected = candles(raw[:MAX_BARS], seconds, now)
-        source = {"id": "alpaca_" + feed, "label": "Alpaca " + ("Crypto" if market == "CRYPTO" else feed.upper()), "fallback": False}
+        source = {"id": "alpaca_" + feed, "label": "Alpaca " + ("Crypto" if market == "CRYPTO" else feed.upper()),
+                  "feed": feed, "local": False, "fallback": False}
         return clean, source, rejected, bool(result.get("next_page_token"))
 
     def fill_markers(self, symbol, chart, seconds, now, status):
@@ -342,6 +414,14 @@ class MarketChart:
     def cached_response(self, cached, symbol, interval, status, now, reason=None):
         data = deepcopy(cached[1])
         data["cached"] = True
+        # Price cache hits must not freeze execution history. Activities can
+        # arrive on the next archive sync, and a later correction/bust must
+        # invalidate an old marker even when no new price request is allowed.
+        data["markers"], marker_coverage, marker_warnings = self.fill_markers(
+            symbol, data["candles"], INTERVALS[interval][1], now, status)
+        data["coverage"].update(marker_coverage)
+        data["warnings"] = sorted(set([code for code in data["warnings"] if not code.startswith("fill_")] + marker_warnings))
+        now = time.time()
         age = max(0, now - data["candles"][-1]["time"])
         data["age_sec"] = round(age, 1)
         data["stale"] = bool(reason) or age > max(180, INTERVALS[interval][1] * 3)
@@ -372,37 +452,67 @@ class MarketChart:
         if not self.collection_lock.acquire(blocking=False):
             if cached:
                 return self.cached_response(cached, symbol, interval, status, time.time(), "chart_busy")
-            return {"ok": False, "error": "chart_busy"}, 503
+            return self.deferred("chart_busy")
         try:
             if not export_memory_status(reserve_mb=64)["allowed"]:
                 if cached:
                     return self.cached_response(cached, symbol, interval, status, time.time(), "chart_memory_pressure")
-                return {"ok": False, "error": "chart_memory_pressure"}, 503
+                return self.deferred("chart_memory_pressure")
             seconds = INTERVALS[interval][1]
-            local, local_source, local_rejected, warnings = self.local_bars(symbol, market, now) if interval == "1m" and status.get("paper") is True else ([], {}, 0, [])
-            use_local = bool(status.get("paper") is True and len(local) >= 120 and now - local[-1]["time"] <= 180)
+            local, local_source, local_rejected, local_warnings = self.local_bars(symbol, market, interval, now) if status.get("paper") is True else ([], {}, 0, [])
+            # Rich local history serves immediately without a network call.
+            # A short history can still render a useful chart when the shared
+            # REST budget is busy, without blocking or raising a paid quota.
+            wanted = max(120, len(cached[1]["candles"]) if cached else 0)
+            use_local = bool(local and len(local) >= wanted and now - local[-1]["time"] <= max(180, seconds * 3))
+            warnings, cached_view = [], False
             clipped = True
             if use_local:
                 chart, source, rejected = local, local_source, local_rejected
                 source["fallback"] = False
+                warnings.extend(local_warnings)
             else:
                 try:
                     chart, source, rejected, clipped = self.native_bars(symbol, market, interval, status, now)
                 except Exception as exc:  # noqa: BLE001 - never return transport secrets or paths to the UI.
-                    allowed = {"market_data_not_configured", "chart_resource_budget", "chart_api_budget", "chart_api_budget_unavailable", "chart_memory_pressure", "chart_refresh_limited", "paper_only_required", "market_data_invalid"}
+                    allowed = {"market_data_not_configured", "chart_resource_budget", "chart_api_budget", "chart_api_budget_unavailable", "chart_memory_pressure", "chart_refresh_limited", "paper_only_required", "market_data_invalid", "chart_provider_rate_limited"}
                     reason = str(exc) if str(exc) in allowed else "market_data_unavailable"
+                    if getattr(exc, "status_code", None) == 429:
+                        retry = getattr(exc, "payload", {})
+                        retry = number(retry.get("retry_in_sec")) if isinstance(retry, dict) else None
+                        self.provider_retry_until = max(self.provider_retry_until, time.monotonic() + max(60, retry or 60))
+                        reason = "chart_provider_rate_limited"
                     if reason == "paper_only_required":
-                        return {"ok": False, "error": reason}, 403
+                        return self.deferred(reason, 403)
                     if cached:
-                        return self.cached_response(cached, symbol, interval, status, time.time(), reason)
-                    if not local:
-                        return {"ok": False, "error": reason}, 503
-                    chart, source, rejected = local, local_source, local_rejected
-                    warnings.append(reason)
+                        # Preserve native history depth. New complete minute
+                        # aggregates may extend it only when feed provenance
+                        # matches exactly; never blend SIP with IEX prices.
+                        previous = cached[1]
+                        feed = local_source.get("feed")
+                        if local and feed in {"iex", "sip", "crypto"} and feed == previous["source"].get("feed") and local[-1]["time"] > previous["candles"][-1]["time"]:
+                            indexed = {row["time"]: row for row in previous["candles"]}
+                            indexed.update({row["time"]: row for row in local})
+                            chart = [indexed[at] for at in sorted(indexed)][-MAX_BARS:]
+                            source = {**local_source, "label": "Alpaca " + feed.upper() + " · historikk og kursbuffer"}
+                            rejected, cached_view = local_rejected, True
+                            warnings.append("cached_chart_fallback")
+                        else:
+                            return self.cached_response(cached, symbol, interval, status, time.time(), reason)
+                    elif not local:
+                        return self.deferred(reason, local_source=local_source if interval != "1m" else None)
+                    else:
+                        chart, source, rejected = local, local_source, local_rejected
+                    warnings.extend([reason, *local_warnings])
             if not chart:
-                if cached:
+                if local:
+                    chart, source, rejected = local, local_source, local_rejected
+                    warnings.extend(["no_market_data", *local_warnings])
+                    clipped = True
+                elif cached:
                     return self.cached_response(cached, symbol, interval, status, time.time(), "no_market_data")
-                return {"ok": False, "error": "no_market_data"}, 503
+                else:
+                    return self.deferred("no_market_data", local_source=local_source if interval != "1m" else None)
             markers, coverage, marker_warnings = self.fill_markers(symbol, chart, seconds, now, status)
             # Network/SQLite reads may outlast the 15-second broker freshness
             # window. Re-evaluate using observation time, never request time.
@@ -412,12 +522,12 @@ class MarketChart:
             session = "24/7" if market == "CRYPTO" else str(status.get("stock_session") or "UNKNOWN")
             coverage.update(bars_returned=len(chart), bars_limit=MAX_BARS, invalid_bars=rejected,
                             history_complete=not clipped, bounded_view=True, levels_snapshot_verified=verified,
-                            levels_complete=False)  # Existing status carries at most 30 orders.
+                            levels_complete=False, local_price_bars=len(local) if source.get("local") else 0)  # Existing status carries at most 30 orders.
             payload = {"ok": True, "paper": True, "symbol": symbol, "market": market, "interval": interval,
                        "source": source, "asof": iso(now), "last_bar_at": iso(chart[-1]["time"]), "age_sec": round(age, 1),
                        "stale": age > max(180, seconds * 3), "market_session": session, "candles": chart,
                        "markers": markers, "position": position, "levels": levels, "coverage": coverage,
-                       "warnings": sorted(set(warnings + marker_warnings)), "cached": False}
+                       "warnings": sorted(set(warnings + marker_warnings)), "cached": cached_view}
             with self.cache_lock:
                 self.cache[key] = (time.monotonic(), deepcopy(payload))
                 self.cache.move_to_end(key)
@@ -445,7 +555,7 @@ def register_market_chart(app, state_dir, read_json, api_factory=None, live_bars
             response.set_etag(hashlib.sha256(response.get_data()).hexdigest())
             response.make_conditional(request)
         elif code == 503:
-            response.headers["Retry-After"] = "5"
+            response.headers["Retry-After"] = str(payload.get("retry_after_sec", 5))
         return response
 
     return service

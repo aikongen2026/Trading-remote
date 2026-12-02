@@ -51,6 +51,7 @@ from waitress import serve
 
 import trading_bot
 from alpaca_v49 import install_v49
+from market_chart_cache import engine_chart_bars
 from control_server import app, patch_control, safe_read_json, safe_write_json, STATUS_PATH
 from render_usage_guard import RenderUsageGuard
 from saxo_sim import SaxoSimEngine
@@ -70,15 +71,8 @@ app.extensions['market_chart_api_budget'] = ALPACA_EDGE.budget.summary
 
 
 def market_chart_live_bars(symbol):
-    """Reuse bounded minute bars from the existing stream; no new subscription."""
-    intelligence = ALPACA_EDGE.intelligence_instance
-    if intelligence is None:
-        return []
-    key = str(symbol).upper().replace('/', '').replace('-', '')
-    with intelligence.lock:
-        rows = [dict(row) for row in intelligence.stream_bar_history.get(key, ())]
-    feed = 'crypto' if '/' in str(symbol) else str(getattr(intelligence.cfg, 'stock_feed', 'iex'))
-    return {'source': 'alpaca_' + feed + '_stream', 'bars': rows[-600:]}
+    """Reuse bot history plus its existing stream; no new collection/subscription."""
+    return engine_chart_bars(ALPACA_EDGE.intelligence_instance, symbol)
 
 
 app.extensions['market_chart_live_bars'] = market_chart_live_bars
@@ -189,6 +183,7 @@ def onedrive_status():
 
 
 ENGINE_THREAD: threading.Thread | None = None
+MARKET_DISCOVERY = None
 ENGINE_LOCK = threading.Lock()
 STOP_EVENT = threading.Event()
 
@@ -261,6 +256,42 @@ def memory_monitor() -> None:
     import json
     while not STOP_EVENT.wait(60):
         print('MEMORY_RUNTIME ' + json.dumps(memory_snapshot(), sort_keys=True), flush=True)
+        if MARKET_DISCOVERY is not None:
+            try:
+                summary = MARKET_DISCOVERY.status()
+                print('MARKET_DISCOVERY_STATUS ' + json.dumps({key: summary.get(key) for key in (
+                    'state', 'last_error', 'catalog_count', 'scanned_24h', 'eligible_count',
+                    'selected_count', 'database_bytes', 'last_catalog_at', 'last_scan_at')}, sort_keys=True), flush=True)
+            except Exception as exc:
+                print('MARKET_DISCOVERY_STATUS_DEFERRED ' + type(exc).__name__, flush=True)
+
+
+def start_market_discovery() -> None:
+    """Install the optional PAPER researcher after persistent state is restored."""
+    global MARKET_DISCOVERY
+    try:
+        from market_discovery import MarketDiscovery
+        def api_factory():
+            cfg = trading_bot.load_cfg()
+            cfg.stock_feed = 'iex'
+            return trading_bot.AlpacaRest(cfg)
+        MARKET_DISCOVERY = MarketDiscovery(
+            trading_bot.STATE_DIR, api_factory=api_factory,
+            budget_provider=ALPACA_EDGE.budget.summary,
+            budget_reserver=ALPACA_EDGE.budget.try_before,
+            status_provider=lambda: safe_read_json(STATUS_PATH, {}),
+            core_symbols_provider=lambda: trading_bot.symbol_universe(
+                safe_read_json(trading_bot.CONTROL_PATH, {})),
+            enabled_provider=lambda: safe_read_json(trading_bot.CONTROL_PATH, {}).get(
+                'market_discovery_enabled', True) is True,
+        )
+        app.extensions['market_discovery'] = MARKET_DISCOVERY
+        trading_bot.MARKET_DISCOVERY = MARKET_DISCOVERY
+        MARKET_DISCOVERY.start()
+        print('MARKET_DISCOVERY enabled=PAPER feed=IEX batch_limit=100 additional_analysis_limit=25', flush=True)
+    except Exception as exc:
+        # An optional researcher must not delay existing position protection.
+        print('MARKET_DISCOVERY_START_DEFERRED ' + type(exc).__name__, flush=True)
 
 
 def initialise_state() -> None:
@@ -334,6 +365,7 @@ def main() -> None:
     RENDER_USAGE_GUARD.start()
     SAXO_SIM.start()
     start_engine()
+    start_market_discovery()
     threading.Thread(target=research_worker, name="paper-research-scheduler", daemon=True).start()
     backup.start()
     ONEDRIVE_BACKUP.start()

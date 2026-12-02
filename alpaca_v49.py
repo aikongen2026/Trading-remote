@@ -115,6 +115,18 @@ class ApiBudget:
             self.rate_limited += 1
             self.last_429_utc = iso_now()
 
+    def try_before(self, url: str = '', *, reserve: int = 10) -> bool:
+        """Reserve one optional chart call atomically; never wait behind trading."""
+        with self.lock:
+            now = time.time()
+            self._trim(now)
+            if len(self.calls) >= max(0, self.soft_limit - max(0, int(reserve))):
+                return False
+            self.calls.append(now)
+            self.total += 1
+            self.last_url = str(url or '')[-180:]
+            return True
+
     def summary(self) -> Dict[str, Any]:
         with self.lock:
             self._trim(time.time())
@@ -438,7 +450,16 @@ class CorporateActionGuard:
     def _symbols(self) -> List[str]:
         try:
             raw = json.loads(Path(self.state_dir, "control.json").read_text(encoding="utf-8"))
-            return [str(x).upper() for x in (raw.get("symbols") or []) if x and "/" not in str(x)]
+            symbols = [str(x).upper() for x in (raw.get("symbols") or []) if x and "/" not in str(x)]
+            # The bounded discovery handoff is presentation/state metadata from
+            # the engine. Its extra symbols receive the same corporate vetoes.
+            try:
+                status = json.loads(Path(self.state_dir, 'status.json').read_text(encoding='utf-8'))
+                extra = (status.get('market_chart_universe') or {}).get('discovery_symbols') or []
+                symbols.extend(str(x).upper() for x in extra[:100] if x and '/' not in str(x))
+            except (OSError, ValueError, TypeError):
+                pass
+            return list(dict.fromkeys(symbols))
         except Exception:
             return []
 
@@ -748,7 +769,11 @@ class AlpacaEdgeV49:
                 # position protection or inflate the real HTTP 429 counter.
                 if time.monotonic() < api_self._cooldowns.get(url, 0):
                     return orig_req(api_self, method, url, **kwargs)
-                supervisor.budget.before(url)
+                if getattr(api_self, '_chart_budget_reserve', None) is not None:
+                    if not supervisor.budget.try_before(url, reserve=api_self._chart_budget_reserve):
+                        raise RuntimeError('chart_api_budget')
+                else:
+                    supervisor.budget.before(url)
                 try:
                     return orig_req(api_self, method, url, **kwargs)
                 except Exception as exc:

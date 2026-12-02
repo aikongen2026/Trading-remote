@@ -95,6 +95,7 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(kwargs["params"]["limit"], 600)
         self.assertNotIn("page_token", kwargs["params"])
         self.assertEqual(kwargs["timeout"], (2, 5))
+        self.assertEqual(self.api._chart_budget_reserve, 10)
         self.assertFalse((self.root / "broker_history.sqlite").exists())
         self.assertFalse(data["coverage"]["marker_history_available"])
 
@@ -177,6 +178,140 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(len(data["candles"]), 180)
         self.assertFalse(data["source"]["fallback"])
         self.api._req.assert_not_called()
+
+    def test_busy_budget_renders_default_five_minute_chart_from_bot_cache(self):
+        self.service.live_bars_provider = lambda symbol: {
+            "bars": bars(180), "source": "alpaca_iex_bot_cache", "interval": "1m", "feed": "iex"}
+        self.service.api_budget_provider = lambda: {"calls_last_60s": 175, "soft_limit_per_min": 175}
+        with patch.dict(chart.os.environ, {"RENDER": "true"}):
+            result = self.get(interval="5m")
+        self.assertEqual(result.status_code, 200)
+        data = result.json
+        self.assertEqual(len(data["candles"]), 36)
+        self.assertEqual(data["candles"][-1]["time"], NOW - 300)
+        self.assertEqual(data["candles"][-1]["volume"], sum(range(176, 181)))
+        self.assertEqual(data["source"]["id"], "alpaca_iex_bot_cache")
+        self.assertEqual(data["source"]["feed"], "iex")
+        self.assertEqual(data["coverage"]["local_price_bars"], 36)
+        self.assertFalse(data["coverage"]["history_complete"])
+        self.assertIn("chart_api_budget", data["warnings"])
+        self.assertIn("local_chart_aggregated", data["warnings"])
+        self.assertIn("local_chart_partial_history", data["warnings"])
+        self.factory.assert_not_called()
+        self.api._req.assert_not_called()
+
+    def test_local_aggregation_omits_partial_missing_and_forming_windows(self):
+        self.service.api_budget_provider = lambda: {"calls_last_60s": 175, "soft_limit_per_min": 175}
+        raw = bars(29)  # First 5m window starts before available observations.
+        del raw[5]  # A second window has a missing minute; never fill it in.
+        raw.append({**raw[-1], "t": chart.iso(NOW), "h": 9999})  # Forming minute.
+        self.service.live_bars_provider = lambda symbol: {"bars": raw, "interval": "1m", "feed": "iex"}
+        data = self.get(interval="5m").json
+        self.assertEqual(len(data["candles"]), 4)
+        self.assertEqual(data["candles"][0]["time"], NOW - 1200)
+        self.assertEqual(data["candles"][-1]["time"], NOW - 300)
+        self.assertEqual(max(row["high"] for row in data["candles"]), 102)
+        self.assertIn("local_chart_gaps", data["warnings"])
+        self.api._req.assert_not_called()
+
+    def test_local_timeframe_provenance_cannot_be_assumed_or_turned_into_a_day(self):
+        self.service.api_budget_provider = lambda: {"calls_last_60s": 175, "soft_limit_per_min": 175}
+        for supplied_interval, requested_interval in [("5m", "5m"), ("unknown", "1m"), ("1m", "1d")]:
+            self.service.live_bars_provider = lambda symbol: {"bars": bars(180), "interval": supplied_interval, "feed": "iex"}
+            result = self.get(interval=requested_interval)
+            self.assertEqual(result.status_code, 503)
+            self.assertEqual(result.json["error"], "chart_api_budget")
+            self.assertEqual(result.json["retry_after_sec"], 15)
+            self.assertEqual(result.headers["Retry-After"], "15")
+        self.api._req.assert_not_called()
+
+    def test_sparse_iex_history_offers_explicit_minute_view_without_fake_aggregates(self):
+        self.service.api_budget_provider = lambda: {"calls_last_60s": 175, "soft_limit_per_min": 175}
+        raw = bars(160, 120)  # Genuine minutes with no eligible trade in between.
+        provider = Mock(return_value={"bars": raw, "interval": "1m", "feed": "iex"})
+        self.service.live_bars_provider = provider
+        for interval in ("5m", "15m", "1h", "1d"):
+            result = self.get(interval=interval)
+            self.assertEqual(result.status_code, 503)
+            self.assertEqual(result.json["available_interval"], "1m")
+            self.assertEqual(result.json["available_intervals"], ["1m"])
+            self.assertEqual(result.json["available_bars"], 160)
+            self.assertNotIn("candles", result.json)
+        self.assertEqual(provider.call_count, 4)  # One bounded snapshot per request.
+        minute = self.get(interval="1m")
+        self.assertEqual(minute.status_code, 200)
+        self.assertEqual(minute.json["interval"], "1m")
+        self.assertEqual(len(minute.json["candles"]), 160)
+        self.assertEqual(minute.json["candles"][1]["time"] - minute.json["candles"][0]["time"], 120)
+        self.factory.assert_not_called()
+
+    def test_unknown_cache_provenance_does_not_offer_minute_fallback(self):
+        self.service.api_budget_provider = lambda: {"calls_last_60s": 175, "soft_limit_per_min": 175}
+        self.service.live_bars_provider = lambda symbol: {"bars": bars(160), "interval": "unknown", "feed": "iex"}
+        result = self.get(interval="5m")
+        self.assertEqual(result.status_code, 503)
+        self.assertNotIn("available_interval", result.json)
+        self.assertNotIn("available_bars", result.json)
+
+    def test_short_local_history_does_not_prevent_deeper_native_history_when_available(self):
+        self.service.live_bars_provider = lambda symbol: {"bars": bars(120), "interval": "1m", "feed": "iex"}
+        self.api._req.return_value = {"bars": {"AAPL": bars(600, 300)}}
+        data = self.get(interval="5m").json
+        self.assertEqual(len(data["candles"]), 600)
+        self.assertFalse(data["source"]["local"])
+        self.assertNotIn("local_chart_partial_history", data["warnings"])
+        self.api._req.assert_called_once()
+
+    def test_existing_native_history_keeps_depth_and_extends_with_same_feed_local_bars(self):
+        self.api._req.return_value = {"bars": {"AAPL": bars(100, 300)}}
+        first = self.get(interval="5m").json
+        key = ("AAPL", "5m")
+        original = self.service.cache[key]
+        self.service.cache[key] = (original[0] - 31, original[1])
+        self.wall_time.return_value = NOW + 300
+        new_minutes = [{**row, "t": chart.iso(chart.stamp(row["t"]) + 300)} for row in bars(120)]
+        self.service.live_bars_provider = lambda symbol: {"bars": new_minutes, "interval": "1m", "feed": "iex"}
+        self.service.api_budget_provider = lambda: {"calls_last_60s": 175, "soft_limit_per_min": 175}
+        self.service.last_api_attempt = -float("inf")
+        data = self.get(interval="5m").json
+        self.assertEqual(len(data["candles"]), 101)
+        self.assertEqual(data["candles"][0], first["candles"][0])
+        self.assertEqual(data["candles"][-1]["time"], NOW)
+        self.assertTrue(data["cached"])
+        self.assertIn("cached_chart_fallback", data["warnings"])
+        self.assertFalse(data["coverage"]["history_complete"])
+        self.assertEqual(self.api._req.call_count, 1)
+
+    def test_native_history_never_blends_a_different_feed_local_price(self):
+        self.api._req.return_value = {"bars": {"AAPL": bars(100, 300)}}
+        first = self.get(interval="5m").json
+        key = ("AAPL", "5m")
+        original = self.service.cache[key]
+        self.service.cache[key] = (original[0] - 31, original[1])
+        self.wall_time.return_value = NOW + 300
+        new_minutes = [{**row, "t": chart.iso(chart.stamp(row["t"]) + 300)} for row in bars(120)]
+        self.service.live_bars_provider = lambda symbol: {"bars": new_minutes, "interval": "1m", "feed": "sip"}
+        self.service.api_budget_provider = lambda: {"calls_last_60s": 175, "soft_limit_per_min": 175}
+        data = self.get(interval="5m").json
+        self.assertEqual(data["candles"], first["candles"])
+        self.assertEqual(data["source"]["feed"], "iex")
+        self.assertEqual(self.service.cache[key][0], original[0] - 31)
+
+    def test_provider_429_is_distinct_and_respects_retry_after_without_extra_requests(self):
+        class Limited(RuntimeError):
+            status_code = 429
+            payload = {"retry_in_sec": 120}
+        self.api._req.side_effect = Limited("private provider response")
+        first = self.get()
+        self.assertEqual(first.status_code, 503)
+        self.assertEqual(first.json["error"], "chart_provider_rate_limited")
+        self.assertGreaterEqual(first.json["retry_after_sec"], 119)
+        self.assertEqual(first.headers["Retry-After"], str(first.json["retry_after_sec"]))
+        self.service.last_api_attempt = -float("inf")
+        second = self.get("MSFT")
+        self.assertEqual(second.json["error"], "chart_provider_rate_limited")
+        self.assertEqual(self.api._req.call_count, 1)
+        self.assertNotIn("private", second.get_data(as_text=True))
 
     def test_archive_without_interval_provenance_is_not_mislabelled_or_changed(self):
         path = self.root / "runtime_audit.sqlite"
@@ -283,6 +418,57 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(data["markers"], [])
         self.assertIn("fill_correction_unresolved", data["warnings"])
         self.assertTrue(data["coverage"]["marker_corrections_verified"])
+
+    def test_cached_prices_refresh_later_archived_fills_even_when_budget_is_busy(self):
+        fill = {"id": "first", "order_id": "first-order", "activity_type": "FILL", "symbol": "AAPL",
+                "price": 101, "qty": 1, "side": "buy", "transaction_time": chart.iso(NOW - 150)}
+        self.activity_db([fill])
+        self.api._req.return_value = {"bars": {"AAPL": bars(5)}}
+        first = self.get().json
+        key = ("AAPL", "1m")
+        original = self.service.cache[key]
+        self.service.cache[key] = (original[0] - 31, original[1])
+        later = {**fill, "id": "late-sync", "order_id": "later-order", "side": "sell", "transaction_time": chart.iso(NOW - 90)}
+        with closing(sqlite3.connect(self.root / "broker_history.sqlite")) as db, db:
+            db.execute("INSERT INTO activities VALUES(?,?)", ("later", json.dumps(later)))
+        self.status["broker_history"]["last_sync_utc"] = chart.iso(NOW)
+        self.write("status.json", self.status)
+        self.service.api_budget_provider = lambda: {"calls_last_60s": 175, "soft_limit_per_min": 175}
+        data = self.get().json
+        self.assertEqual(data["candles"], first["candles"])
+        self.assertEqual([row["id"] for row in data["markers"]], ["first", "late-sync"])
+        self.assertEqual(data["coverage"]["marker_asof"], chart.iso(NOW))
+        self.assertEqual(self.api._req.call_count, 1)
+        self.assertEqual(self.service.cache[key][0], original[0] - 31)
+
+    def test_fresh_price_cache_hit_revalidates_later_trade_bust(self):
+        fill = {"id": "first", "order_id": "first-order", "activity_type": "FILL", "symbol": "AAPL",
+                "price": 101, "qty": 1, "side": "buy", "transaction_time": chart.iso(NOW - 150)}
+        self.activity_db([fill])
+        first = self.get().json
+        self.assertEqual([row["id"] for row in first["markers"]], ["first"])
+        at = chart.iso(NOW - 5)
+        event = {"event": "trade_bust", "timestamp": at, "order": {"id": "first-order"}}
+        with closing(sqlite3.connect(self.root / "broker_history.sqlite")) as db, db:
+            db.execute("INSERT INTO trade_events VALUES(?,?,?)", ("later-bust", at, json.dumps(event)))
+        cached = self.get().json
+        self.assertTrue(cached["cached"])
+        self.assertEqual(cached["markers"], [])
+        self.assertIn("fill_correction_unresolved", cached["warnings"])
+        self.assertEqual(self.api._req.call_count, 1)
+
+    def test_cached_position_freshness_is_rechecked_after_archive_read(self):
+        self.get()
+        original = self.service.fill_markers
+        def delayed(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.wall_time.return_value = NOW + 20
+            return result
+        with patch.object(self.service, "fill_markers", side_effect=delayed):
+            cached = self.get().json
+        self.assertEqual(cached["position"]["state"], "STALE")
+        self.assertEqual(cached["levels"], [])
+        self.assertEqual(cached["age_sec"], 80)
 
     def test_unavailable_correction_evidence_does_not_present_unverified_fill(self):
         self.activity_db([{"id": "fill", "order_id": "order", "activity_type": "FILL", "symbol": "AAPL",

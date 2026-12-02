@@ -4,11 +4,15 @@
     <header class="mtHeader">
       <div><div class="mtEyebrow">MARKED · ALPACA PAPER</div><h2 id="mtTitle">Graf og markedsoversikt</h2></div>
       <div class="mtHeaderActions">
-        <button id="mtExternal" type="button" aria-expanded="false">TradingView screener</button>
+        <nav class="mtViewTabs" aria-label="Velg markedsvisning"><button id="mtChartTab" type="button" aria-pressed="true" aria-controls="mtChartWorkspace">Graf</button><button id="mtDiscoveryTab" type="button" aria-pressed="false" aria-controls="mdPanel">Botens marked</button><button id="mtExternal" type="button" aria-pressed="false" aria-expanded="false" aria-controls="mtExternalPanel">TradingView</button></nav>
         <button id="mtFullscreen" type="button" title="Vis grafpanelet i fullskjerm" aria-label="Fullskjerm">⛶</button>
         <button id="mtClose" type="button" class="mtClose" aria-label="Lukk grafpanelet">✕</button>
       </div>
     </header>
+    <section class="mtUniverseSummary" aria-label="Botens univers og kontohandler">
+      <div id="mtUniverseCounts" class="mtUniverseCounts"></div>
+      <p id="mtUniverseNote" class="mtUniverseNote">Henter botens symbolliste og siste kontostatus …</p>
+    </section>
     <div id="mtChartWorkspace" class="mtWorkspace">
       <div class="mtToolbar">
         <label class="mtSymbolLabel">Symbol<input id="mtSymbol" list="mtSymbolOptions" value="SPY" maxlength="20" autocomplete="off" spellcheck="false" aria-label="Velg aksje, ETF eller kryptopar"><datalist id="mtSymbolOptions"></datalist></label>
@@ -25,6 +29,7 @@
       <div class="mtGrid">
         <main class="mtCharts">
           <div id="mtStatus" class="mtStatus" role="status" aria-live="polite">Velg et symbol for å hente kursgrafen.</div>
+          <div id="mtAlternative" class="mtStatusActions" hidden><button id="mtOneMinute" type="button">Vis 1-minuttsgraf fra boten</button><span id="mtAlternativeNote"></span></div>
           <div id="mtOhlc" class="mtOhlc">Kurs · åpning · høy · lav · slutt · volum</div>
           <div class="mtPriceWrap">
             <div id="mtPriceChart" class="mtPriceChart" aria-label="Kursgraf med faktiske kjøp og salg"></div>
@@ -33,38 +38,64 @@
           <div id="mtRsiChart" class="mtIndicatorChart" data-indicator="RSI 14" aria-label="Relativ styrkeindeks"></div>
           <div id="mtMacdChart" class="mtIndicatorChart" data-indicator="MACD 12 / 26 / 9" aria-label="MACD" hidden></div>
           <div class="mtChartFoot">
-            <span><span class="mtBuyDot">▲</span> Utført kjøp <span class="mtSellDot">▼</span> Utført salg</span>
+            <span><span class="mtBuyDot">▲</span> Utført kjøp <span class="mtSellDot">▼</span> Utført salg · PAPER-konto</span>
             <span>Klokkeslett: Oslo · Beløp: USD</span>
             <a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noopener noreferrer">Charts by TradingView Lightweight Charts™</a>
           </div>
           <p id="mtSource" class="mtSource"></p>
           <p id="mtWarnings" class="mtWarnings" role="status"></p>
           <details class="mtTrades">
-            <summary>Utførte handler i grafperioden <span id="mtCount"></span></summary>
+            <summary>Kontoens utførte handler i grafperioden <span id="mtCount"></span></summary>
             <div class="mtTradeScroll"><table><thead><tr><th>Tidspunkt</th><th>Side</th><th>Antall</th><th>Pris · USD</th></tr></thead><tbody id="mtFills"></tbody></table></div>
           </details>
         </main>
         <aside class="mtSidebar" aria-label="Observasjonsliste og posisjon">
-          <div class="mtSidebarHead"><h3>Observasjonsliste</h3><p>Symbolene appen følger</p></div>
+          <div class="mtSidebarHead"><h3>Botens symboler og handler</h3><p id="mtListCount">Henter symbolliste …</p></div>
           <input id="mtSearch" type="search" placeholder="Søk symbol …" aria-label="Søk i observasjonslisten" autocomplete="off">
           <div class="mtFilterRow">
-            <select id="mtFilter" aria-label="Filtrer observasjonslisten"><option value="all">Alle</option><option value="stocks">Aksjer / ETF</option><option value="crypto">Krypto</option><option value="positions">Åpne posisjoner</option></select>
+            <select id="mtFilter" aria-label="Filtrer observasjonslisten"><option value="all">Alle i appen</option><option value="bot">Botens univers</option><option value="active">Aktivt aksjeutvalg</option><option value="traded">Posisjoner / handler</option><option value="positions">Åpne posisjoner</option><option value="closed">Avsluttede siste 7 d</option><option value="stocks">Aksjer / ETF</option><option value="crypto">Krypto</option></select>
             <select id="mtSort" aria-label="Sorter observasjonslisten"><option value="results">Resultater først</option><option value="score">Høyest score</option><option value="spread">Lavest spread</option><option value="symbol">A–Å</option></select>
           </div>
           <div id="mtWatchlist" class="mtWatchlist" aria-label="Velg symbol"></div>
           <div id="mtPosition" class="mtPosition" aria-live="polite"></div>
-          <p class="mtSmallNote">Filtrene endrer visningen. Handelsmotorens valg og risikogrenser styres som før.</p>
+          <p class="mtSmallNote">Velg et symbol for å se kursgrafen og utførte kjøp/salg. Kontohistorikken kan også inneholde manuelle handler. «Posisjoner / handler» viser bekreftede åpne posisjoner og avsluttede handler siste 7 dager. Filtrene endrer bare visningen.</p>
         </aside>
       </div>
     </div>
+    <section id="mdPanel" class="mdPanel" hidden aria-labelledby="mdTitle">
+      <div class="mdIntro"><div><h3 id="mdTitle">Botens marked · Alpaca IEX</h3><p>Boten undersøker et større aksjeutvalg i små puljer og velger et begrenset antall ekstra kandidater. Oversikten bruker de samme markedsobservasjonene som analysen.</p></div><button id="mdRefresh" type="button">↻ Oppdater oversikt</button></div>
+      <div id="mdCounts" class="mdCounts" aria-label="Skannedekning og utvalg"></div>
+      <form id="mdFilters" class="mdFilters" aria-label="Filtrer botens markedsobservasjoner">
+        <label>Symbol / navn<input id="mdSearch" type="search" maxlength="40" placeholder="Søk …" autocomplete="off"></label>
+        <label>Børs<select id="mdExchange"><option value="">Alle</option><option value="NASDAQ">NASDAQ</option><option value="NYSE">NYSE</option><option value="AMEX">AMEX</option><option value="ARCA">ARCA</option><option value="BATS">BATS</option><option value="NYSEARCA">NYSEARCA</option><option value="TXSE">TXSE</option></select></label>
+        <label>Pris fra · USD<input id="mdMinPrice" type="number" min="0" step="any" placeholder="Ingen"></label>
+        <label>Pris til · USD<input id="mdMaxPrice" type="number" min="0" step="any" placeholder="Ingen"></label>
+        <label>Endring fra · %<input id="mdMinChange" type="number" step="any" placeholder="Ingen"></label>
+        <label>Endring til · %<input id="mdMaxChange" type="number" step="any" placeholder="Ingen"></label>
+        <label>Min. IEX-volum<input id="mdMinVolume" type="number" min="0" step="1" placeholder="Ingen"></label>
+        <label>Min. IEX-omsetning · USD<input id="mdMinDollarVolume" type="number" min="0" step="any" placeholder="Ingen"></label>
+        <label>Maks. spread · bp<input id="mdMaxSpread" type="number" min="0" step="any" placeholder="Ingen"></label>
+        <label>Kursdata<select id="mdMaxAge"><option value="" selected>Hele katalogen</option><option value="300">Siste 5 minutter</option><option value="900">Siste 15 minutter</option><option value="3600">Siste time</option><option value="86400">Siste døgn</option></select></label>
+        <label>Sorter etter<select id="mdSort"><option value="analysis_score">Analysescore</option><option value="change_pct">Kursendring</option><option value="dollar_volume">IEX-omsetning</option><option value="volume">IEX-volum</option><option value="spread_bps">Spread</option><option value="price">Pris</option><option value="symbol">Symbol</option><option value="observed_at">Sist observert</option></select></label>
+        <label>Rekkefølge<select id="mdOrder"><option value="desc">Høyest / nyest først</option><option value="asc">Lavest / eldste først</option></select></label>
+        <label>Rader<select id="mdLimit"><option value="25">25</option><option value="50" selected>50</option><option value="100">100</option></select></label>
+        <div class="mdFilterActions"><button type="submit">Bruk filtre</button><button id="mdReset" type="button">Nullstill</button></div>
+      </form>
+      <p class="mdFilterNote">Filtrene velger hva du ser. Botens kandidatvalg bruker egne krav til ferske kurser, likviditet og risiko. Et kandidatsymbol er ingen kjøpsordre.</p>
+      <div id="mdStatus" class="mdStatus" role="status" aria-live="polite">Åpne visningen for å lese de lagrede observasjonene.</div>
+      <div class="mdTableWrap"><table class="mdTable"><thead><tr><th>Symbol / selskap</th><th>Pris · USD</th><th>Endring · %</th><th>IEX-volum</th><th>IEX-omsetning · USD</th><th>Spread · bp</th><th>Analysescore</th><th>Utvalg</th><th>Børs</th><th>Kurstid / observert</th></tr></thead><tbody id="mdRows"></tbody></table></div>
+      <div class="mdPaging"><span id="mdPageCount"></span><div><button id="mdPrevious" type="button" disabled>← Forrige</button><button id="mdNext" type="button" disabled>Neste →</button></div></div>
+      <div class="mdEvidence"><div><h3>Skyggeobservasjoner</h3><p id="mdShadow">Målegrunnlaget er ikke tilgjengelig ennå.</p><p>Kursutvikling etter et målepunkt brukes til evaluering. Tallene er før kostnader og er ikke realisert gevinst eller dokumentasjon på lønnsomhet.</p></div><div><h3>Dekning og oppdatering</h3><p id="mdCoverage"></p><p>IEX dekker én børs. Pris, volum og endring kan avvike fra andre markedsoversikter. Skanningen går i puljer; alle rader er ikke oppdatert samtidig. Manglende verdier vises som ukjent.</p></div></div>
+    </section>
     <section id="mtExternalPanel" class="mtExternalPanel" hidden aria-label="TradingView markedsoversikt">
-      <div class="mtExternalIntro"><div><h3>TradingView screener</h3><p>Ekstern markedsoversikt med TradingViews egne data og filtre. Denne visningen er separat fra botens Alpaca-historikk.</p></div><a href="https://www.tradingview.com/screener/" target="_blank" rel="noopener noreferrer">Åpne hele screeneren ↗</a></div>
+      <div class="mtExternalIntro"><div><h3>TradingView screener · eksternt marked</h3><p>Antall treff gjelder TradingViews filtre. Denne eksterne visningen sender ikke data eller filtervalg til boten. «Botens marked» viser botens egen skanning og kandidater; «Graf» viser egne kurser og kontoens kjøp/salg.</p></div><a href="https://www.tradingview.com/screener/" target="_blank" rel="noopener noreferrer">Åpne hele screeneren ↗</a></div>
       <div id="mtExternalHost" class="mtExternalHost"></div>
       <a class="mtWidgetAttribution" href="https://www.tradingview.com/screener/" target="_blank" rel="noopener noreferrer">Stock Screener by TradingView</a>
       <p id="mtExternalStatus" class="mtSource" role="status">Lastes når du åpner denne fanen.</p>
     </section>
-    <footer class="mtFooter">Analysevisning · Markørene viser utførte handler · PAPER / SIM</footer>
+    <footer class="mtFooter">Analysevisning · Markørene viser kontoens utførte handler i grafperioden · PAPER / SIM</footer>
   </div>
 </section>
 <script src="/static/market-terminal.js?v={{ build_id }}"></script>
+<script src="/static/market-discovery.js?v={{ build_id }}"></script>
 <script src="/static/market-screener.js?v={{ build_id }}"></script>
