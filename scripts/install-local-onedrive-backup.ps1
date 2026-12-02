@@ -13,7 +13,15 @@ $scriptPath = Join-Path $appDir 'install-local-onedrive-backup.ps1'
 
 function Assert-Archive([string]$File, [string]$ExpectedSha) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $actualSha = (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash
+    # Stream SHA256 directly so Windows PowerShell does not depend on discovery
+    # of the Get-FileHash module when launched from a different PowerShell host.
+    $archiveStream = [System.IO.File]::OpenRead($File)
+    try {
+        $archiveHash = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $actualSha = [BitConverter]::ToString($archiveHash.ComputeHash($archiveStream)).Replace('-', '').ToLowerInvariant()
+        } finally { $archiveHash.Dispose() }
+    } finally { $archiveStream.Dispose() }
     if ([string]::IsNullOrWhiteSpace($ExpectedSha) -or $actualSha -ne $ExpectedSha) {
         throw 'Nedlastingen besto ikke SHA256-kontrollen.'
     }

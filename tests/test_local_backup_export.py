@@ -132,7 +132,8 @@ class PowerShellInstallerArchiveTests(unittest.TestCase):
         self.env.start()
         self.runner = self.root / 'validate-archive.ps1'
         self.runner.write_text(r'''
-param([string]$SourceScript, [string]$Archive, [string]$ExpectedSha)
+param([string]$SourceScript, [string]$Archive, [string]$ExpectedSha,
+      [switch]$WithoutFileHashCmdlet)
 $ErrorActionPreference = 'Stop'
 $tokens = $null
 $parseErrors = $null
@@ -143,6 +144,9 @@ $functions = @($ast.FindAll({ param($node)
 }, $true))
 if ($functions.Count -ne 1) { throw 'Expected exactly one archive validator.' }
 . ([scriptblock]::Create($functions[0].Extent.Text))
+if ($WithoutFileHashCmdlet) {
+    function Get-FileHash { throw 'Get-FileHash is unavailable in this synthetic host.' }
+}
 try {
     Assert-Archive -File $Archive -ExpectedSha $ExpectedSha
     Write-Output 'ARCHIVE_VALID'
@@ -181,14 +185,17 @@ try {
         finally:
             stream.close()
 
-    def run_validator(self, body, expected=True, sha=None):
+    def run_validator(self, body, expected=True, sha=None, *, without_file_hash_cmdlet=False):
         archive = self.root / 'fixture.zip'
         archive.write_bytes(body)
-        result = subprocess.run([
+        command = [
             self.executable, '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
             '-File', str(self.runner), '-SourceScript', str(INSTALLER), '-Archive', str(archive),
             '-ExpectedSha', sha or hashlib.sha256(body).hexdigest(),
-        ], capture_output=True, text=True, timeout=30, check=False)
+        ]
+        if without_file_hash_cmdlet:
+            command.append('-WithoutFileHashCmdlet')
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
         self.assertEqual(result.returncode, 0 if expected else 23, result.stdout + result.stderr)
         self.assertIn('ARCHIVE_VALID' if expected else 'ARCHIVE_REJECTED', result.stdout)
 
@@ -217,6 +224,10 @@ try {
     def test_accepts_optional_discovery_database_archive(self):
         body, sha = self.archive(optional=True)
         self.run_validator(body, sha=sha)
+
+    def test_accepts_archive_without_file_hash_cmdlet(self):
+        body, sha = self.archive(optional=True)
+        self.run_validator(body, sha=sha, without_file_hash_cmdlet=True)
 
     def test_rejects_extra_duplicate_missing_and_tampered_members(self):
         full, _ = self.archive(optional=True)
