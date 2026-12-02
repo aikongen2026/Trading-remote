@@ -20,8 +20,16 @@
 #mtOverlay .mtHeader{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid #203346;background:linear-gradient(115deg,#0d2234,#0a1420 65%);flex:none}
 #mtOverlay .mtEyebrow{font-size:9px;letter-spacing:1.6px;font-weight:750;color:#4fd4d4;margin-bottom:4px}
 #mtOverlay .mtHeaderActions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+#mtOverlay .mtViewTabs{display:flex;gap:3px;flex-wrap:wrap;padding:3px;border:1px solid #263b50;border-radius:8px;background:#07131f}
+#mtOverlay .mtViewTabs button{background:transparent;border-color:transparent}
+#mtOverlay .mtViewTabs button[aria-pressed=true]{background:#12334a;border-color:#2b839b;color:#d9f9ff}
 #mtOverlay .mtHeaderActions #mtFullscreen,#mtOverlay .mtClose{font-size:20px;line-height:1;padding:7px 10px;min-width:36px}
 #mtOverlay .mtClose{background:transparent;border-color:transparent;color:#9aafc2}
+#mtOverlay .mtUniverseSummary{padding:10px 18px;border-bottom:1px solid #203346;background:#0a1825;flex:none}
+#mtOverlay .mtUniverseCounts{display:flex;flex-wrap:wrap;gap:8px 20px}
+#mtOverlay .mtUniverseCount{display:flex;gap:6px;align-items:baseline;font-size:10px;color:#a4bbce;line-height:1.5}
+#mtOverlay .mtUniverseCount strong{font-size:16px;font-variant-numeric:tabular-nums;color:#e0f5ff}
+#mtOverlay .mtUniverseNote{font-size:10px;color:#8ca7bc;line-height:1.5;margin-top:5px}
 #mtOverlay .mtWorkspace{display:flex;flex-direction:column;min-height:0;flex:1}
 #mtOverlay .mtToolbar{display:flex;gap:13px;align-items:flex-end;flex-wrap:wrap;padding:11px 18px;border-bottom:1px solid #203346;flex:none;background:#0d1723}
 #mtOverlay .mtToolbar>label{font-size:10px;display:grid;gap:4px;color:#91a8bd}
@@ -34,6 +42,7 @@
 #mtOverlay .mtGrid{display:grid;grid-template-columns:minmax(0,1fr) 300px;flex:1;min-height:0;overflow:hidden}
 #mtOverlay .mtCharts{display:flex;flex-direction:column;min-height:0;min-width:0;overflow:auto;background:#09121e;padding:8px 0 0}
 #mtOverlay .mtStatus{font-size:11px;color:#9bb3c9;padding:2px 14px;line-height:1.45;min-height:20px;flex:none}
+#mtOverlay .mtStatusActions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:7px 14px;font-size:11px;color:#a8c4d8;line-height:1.5;flex:none}
 #mtOverlay .mtOhlc{font-size:11px;line-height:1.5;min-height:24px;font-variant-numeric:tabular-nums;color:#bfd3e4;padding:2px 14px;flex:none}
 #mtOverlay .mtPriceWrap{position:relative;min-height:320px;flex:1 0 320px}
 #mtOverlay .mtPriceChart{position:absolute;inset:0;width:100%;height:100%;min-height:320px}
@@ -70,6 +79,7 @@
 #mtOverlay .mtWatchlist button small{font-size:10px;color:#92adc3;line-height:1.5}
 #mtOverlay .mtWatchRow{display:flex;justify-content:space-between;align-items:center;gap:8px}
 #mtOverlay .mtWatchMeta{display:flex;justify-content:space-between;gap:8px;margin-top:4px;font-size:10px;color:#8fa8bf}
+#mtOverlay .mtWatchMembership{display:block;color:#7ccad8;font-size:9px;line-height:1.5;margin-top:3px}
 #mtOverlay .mtPositive,#mtOverlay .pos{color:#3cdda7}
 #mtOverlay .mtNegative,#mtOverlay .neg{color:#f77d88}
 #mtOverlay .mtMuted{color:#8ba4b9}
@@ -82,5 +92,40 @@
 #mtOverlay .mtExternalIntro p{font-size:11px;line-height:1.5;color:#a3b8ca;max-width:800px;margin-top:5px}
 #mtOverlay .mtExternalHost{flex:1;min-height:350px;width:100%;background:#0c1723;border:1px solid #20354a;border-radius:8px;overflow:hidden}
 #mtOverlay .mtExternalHost iframe{border:0;width:100%;height:100%;min-height:350px}
+#mtOverlay .mdPanel{padding:14px 18px;display:flex;flex-direction:column;gap:10px;flex:1;min-height:0;overflow:auto;background:#091522}
+#mtOverlay .mdIntro{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex:none}
+#mtOverlay .mdIntro p{font-size:11px;line-height:1.5;color:#9db6ca;margin-top:4px;max-width:900px}
+#mtOverlay .mdCounts{display:flex;flex-wrap:wrap;gap:10px 25px;flex:none;padding:8px 0;border-bottom:1px solid #22374a}
+#mtOverlay .mdCount{display:grid;gap:2px;font-size:10px;color:#98b2c7}
+#mtOverlay .mdCount strong{font-size:19px;font-variant-numeric:tabular-nums;color:#d9f6ff}
+#mtOverlay .mdFilters{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px;flex:none;margin:0}
+#mtOverlay .mdFilters label{display:grid;gap:4px;color:#96aec3;font-size:10px;line-height:1.3;min-width:0}
+#mtOverlay .mdFilters input,#mtOverlay .mdFilters select{background:#07111c;border:1px solid #2b4153;border-radius:6px;color:#e4f2fc;padding:7px 8px;font-size:11px;width:100%;min-height:33px}
+#mtOverlay .mdFilterActions{display:flex;gap:5px;align-items:flex-end;flex-wrap:wrap}
+#mtOverlay .mdFilterActions button{font-size:10px;padding:7px 8px}
+#mtOverlay .mdFilterNote{font-size:10px;line-height:1.5;color:#8fa9bd;flex:none}
+#mtOverlay .mdStatus{font-size:11px;color:#a9c4d9;line-height:1.5;flex:none}
+#mtOverlay .mdStatus[data-state=error]{color:#ecc381}
+#mtOverlay .mdTableWrap{overflow:auto;min-height:210px;flex:1 0 210px;border:1px solid #254156;border-radius:8px}
+#mtOverlay .mdTable{border-collapse:collapse;width:100%;min-width:1040px;font-size:11px;table-layout:auto;font-variant-numeric:tabular-nums}
+#mtOverlay .mdTable th,#mtOverlay .mdTable td{padding:9px 10px;border:0;border-bottom:1px solid #1f3548;box-shadow:none;background:#0a1928;text-align:right;white-space:nowrap}
+#mtOverlay .mdTable th{position:sticky;top:0;z-index:2;background:#122c40;font-size:9px;color:#b3cbdc;letter-spacing:.15px;text-transform:none}
+#mtOverlay .mdTable th:first-child,#mtOverlay .mdTable td:first-child{position:sticky;left:0;text-align:left;z-index:1;border-right:1px solid #203a4e;min-width:155px;max-width:235px}
+#mtOverlay .mdTable th:first-child{z-index:3}
+#mtOverlay .mdTable td:nth-child(8),#mtOverlay .mdTable th:nth-child(8){text-align:left}
+#mtOverlay .mdTable tbody tr:hover td{background:#10283b}
+#mtOverlay .mdTable small{display:block;font-size:9px;color:#819fb7;line-height:1.5;max-width:225px;overflow:hidden;text-overflow:ellipsis}
+#mtOverlay .mdTable .mdOld{color:#d2af79}
+#mtOverlay .mdTable .mdSymbol{background:transparent;border:0;padding:0;min-height:22px;font-size:12px;font-weight:700;color:#76dbf2}
+#mtOverlay .mdTable .mdSymbol:hover{text-decoration:underline}
+#mtOverlay .mdTable .mdCandidate{color:#67d5c7}
+#mtOverlay .mdTable .mdEmpty{text-align:center;padding:35px 20px;white-space:normal;color:#a4bdce}
+#mtOverlay .mdPaging{display:flex;justify-content:space-between;align-items:center;gap:12px;flex:none;font-size:11px;color:#9db7cc}
+#mtOverlay .mdPaging>div{display:flex;gap:7px}
+#mtOverlay .mdEvidence{display:grid;grid-template-columns:1fr 1fr;gap:10px 24px;flex:none;border-top:1px solid #22374a;padding-top:10px}
+#mtOverlay .mdEvidence h3{font-size:11px;margin-bottom:5px}
+#mtOverlay .mdEvidence p{font-size:10px;line-height:1.55;color:#8ca7bc;margin-top:4px}
+@media(max-width:1200px){#mtOverlay .mdFilters{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:720px){#mtOverlay .mdPanel{padding:12px}#mtOverlay .mdIntro{flex-direction:column;gap:8px}#mtOverlay .mdFilters{grid-template-columns:repeat(2,minmax(0,1fr))}#mtOverlay .mdEvidence{grid-template-columns:1fr}#mtOverlay .mtViewTabs{padding:1px;gap:1px}#mtOverlay .mdCounts{gap:8px 20px}#mtOverlay .mdCount strong{font-size:16px}}
 @media(max-width:1000px){#mtOverlay .mtToolbar{gap:9px;padding:9px 12px}#mtOverlay .mtGrid{grid-template-columns:minmax(0,1fr) 240px}#mtOverlay .mtIndicators{gap:7px}#mtOverlay .mtToolbar>a{margin-left:0}#mtOverlay .mtChartFoot{justify-content:flex-start;gap:7px 16px}}
 @media(max-width:720px){#mtOverlay{padding:0}#mtOverlay .mtPanel{height:100dvh;border-radius:0;border:0}#mtOverlay .mtHeader{padding:11px 12px}#mtOverlay h2{font-size:16px}#mtOverlay .mtEyebrow{font-size:8px;letter-spacing:.9px}#mtOverlay .mtHeaderActions{gap:4px}#mtOverlay .mtHeaderActions button{font-size:10px;padding:6px 8px}#mtOverlay .mtHeaderActions #mtFullscreen{display:none}#mtOverlay .mtGrid{display:flex;flex-direction:column;overflow:auto}#mtOverlay .mtCharts{overflow:visible;flex:none;min-height:500px}#mtOverlay .mtPriceWrap{height:340px;flex:none}#mtOverlay .mtSidebar{overflow:visible;border-left:0;border-top:1px solid #26394c;flex:none}#mtOverlay .mtWatchlist{max-height:240px;min-height:120px;flex:none}#mtOverlay .mtIndicators{order:3;width:100%;min-height:24px;gap:13px}#mtOverlay .mtToolbar .mtSymbolLabel{width:110px}#mtOverlay .mtToolbar>a{font-size:10px;margin-left:auto}#mtOverlay .mtToolbar button{font-size:10px}#mtOverlay .mtExternalIntro{flex-direction:column}#mtOverlay .mtExternalPanel{padding:12px}#mtOverlay .mtFooter{font-size:8px;padding:5px 12px}}

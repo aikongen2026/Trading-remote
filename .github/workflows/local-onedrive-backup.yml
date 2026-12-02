@@ -14,6 +14,13 @@ jobs:
       - name: PowerShell 5.1 script syntax and self-test
         shell: powershell
         run: .\scripts\install-local-onedrive-backup.ps1 -SelfTest
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate original and extended archives with PowerShell 5.1
+        env:
+          TRADINGBOT_TEST_POWERSHELL: powershell
+        run: python -m unittest discover -s tests -p 'test_local_backup_export.py' -v
   linux-archive:
     runs-on: ubuntu-latest
     steps:

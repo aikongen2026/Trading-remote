@@ -42,6 +42,7 @@ from adaptive_edge import AdaptiveRouter, ShadowLab, dynamic_universe, sector_co
 from runtime_audit import RuntimeAudit, EntryConfirmation, supervise_stocks, epoch
 from broker_history import BrokerHistory
 from symbol_pnl_view import dashboard_symbol_pnl
+from market_discovery_integration import expand_stock_universe, reconcile_discovery_exposure
 from state_storage import resolve_state_dir, health as backup_health
 from render_usage_guard import read_usage, throttle_limits
 from trade_health import quote_health, bar_health, order_activity, stale_broker_supervision, canonical_bars, order_audit, entry_control_allows
@@ -61,6 +62,7 @@ CONTROL_PATH = os.path.join(STATE_DIR, "control.json")
 STATUS_PATH = os.path.join(STATE_DIR, "status.json")
 TRADE_PLANS_PATH = os.path.join(STATE_DIR, "trade_plans_v4.json")
 BOT_INSTANCE_PORT = int(os.getenv("TRADINGBOT_INSTANCE_PORT", "5051"))
+MARKET_DISCOVERY = None  # Injected by cloud_app after persistent state is restored.
 
 
 def merge_fresh_stream_quotes(rest_quotes: Dict[str, Dict[str, Any]], symbols: List[str],
@@ -234,6 +236,7 @@ DEFAULT_CONTROL: Dict[str, Any] = {
     "adaptive_router_enabled": True,
     "dynamic_universe_enabled": True,
     "dynamic_universe_top_n": 18,
+    "market_discovery_enabled": True,
     "sector_confirmation_enabled": True,
     "champion_challenger_enabled": True,
     "shadow_log_interval_sec": 60,
@@ -632,7 +635,10 @@ class AlpacaRest:
         if time.monotonic() < self._cooldowns.get(url, 0):
             raise AlpacaApiError(429, "Endpoint circuit open; waiting for rate-limit cooldown")
         last_error: Optional[Exception] = None
-        for attempt in range(3):
+        # Optional charts retry on the next visible refresh. The trading
+        # client's existing transport retry behavior remains unchanged.
+        attempts = 1 if getattr(self, '_chart_budget_reserve', None) is not None else 3
+        for attempt in range(attempts):
             try:
                 r = self.s.request(method, url, params=params, json=json_body, timeout=timeout, allow_redirects=False)
                 if r.status_code == 429:
@@ -660,7 +666,7 @@ class AlpacaRest:
                 raise
             except Exception as e:
                 last_error = e
-                if method.upper() != "GET" or attempt == 2:
+                if method.upper() != "GET" or attempt == attempts - 1:
                     raise
                 time.sleep(0.20 * (attempt + 1))
         raise RuntimeError(f"Request failed unexpectedly: {last_error}")
@@ -1571,9 +1577,21 @@ class BarsCache:
     def __init__(self) -> None:
         self.data: Dict[str, List[Dict[str, Any]]] = {}
         self.last_refresh_ts: Dict[str, float] = {}
+        # Read-only chart views point at these same bounded lists. Do not copy
+        # every symbol's price history into a second in-memory collector.
+        self._chart_snapshots: Dict[str, Tuple[str, List[Dict[str, Any]]]] = {}
 
     def get_bars(self, symbol: str) -> List[Dict[str, Any]]:
         return list(self.data.get(symbol.upper()) or [])
+
+    def retain(self, symbols) -> None:
+        """Rotating discovery names must not leave an ever-growing RAM cache."""
+        keep = {str(symbol).upper() for symbol in symbols}
+        for symbol in list(self.data):
+            if symbol not in keep:
+                self.data.pop(symbol, None)
+                self.last_refresh_ts.pop(symbol, None)
+                self._chart_snapshots.pop(symbol, None)
 
     def get_closes(self, symbol: str) -> List[float]:
         bars = self.data.get(symbol.upper()) or []
@@ -1592,15 +1610,43 @@ class BarsCache:
         last_ts = self.last_refresh_ts.get(symbol.upper(), 0.0)
         return (time.time() - last_ts) >= max(1, min_interval_sec)
 
-    def merge(self, symbol: str, incoming: List[Dict[str, Any]], limit: int) -> None:
+    def _publish_chart(self, sym, rows, *, timeframe, feed, previous=None, replace=False):
+        source = str(feed or '').strip().lower()
+        minute = str(timeframe or '').strip().lower() in {'1min', '1m', '1t'}
+        known = self._chart_snapshots.get(sym)
+        # Never relabel mixed timeframes/feeds as minute IEX data. A new full
+        # backfill restores chart provenance after an unknown/mixed merge.
+        if not minute or source not in {'iex', 'sip', 'crypto'} or (
+                not replace and previous and (not known or known[0] != source or known[1] is not previous)):
+            self._chart_snapshots.pop(sym, None)
+            return
+        if sym not in self._chart_snapshots and len(self._chart_snapshots) >= 128:
+            self._chart_snapshots.pop(next(iter(self._chart_snapshots)))
+        self._chart_snapshots[sym] = (source, rows)
+
+    def chart_snapshot(self, symbol: str) -> Dict[str, Any]:
+        """Copy only the requested symbol; provenance and rows are one snapshot."""
+        snapshot = self._chart_snapshots.get(str(symbol).upper())
+        if not snapshot:
+            return {}
+        feed, rows = snapshot
+        return {'source': 'alpaca_' + feed + '_bot_cache', 'feed': feed,
+                'interval': '1m', 'complete_history': False,
+                'bars': [dict(row) for row in rows[-600:]]}
+
+    def merge(self, symbol: str, incoming: List[Dict[str, Any]], limit: int,
+              *, timeframe=None, feed=None) -> None:
         sym = symbol.upper()
         current = self.data.get(sym) or []
         self.data[sym] = canonical_bars(current + list(incoming or []), limit)
+        self._publish_chart(sym, self.data[sym], timeframe=timeframe, feed=feed, previous=current)
         self.last_refresh_ts[sym] = time.time()
 
-    def replace(self, symbol: str, incoming: List[Dict[str, Any]], limit: int) -> None:
+    def replace(self, symbol: str, incoming: List[Dict[str, Any]], limit: int,
+                *, timeframe=None, feed=None) -> None:
         sym = symbol.upper()
         self.data[sym] = canonical_bars(incoming, limit)
+        self._publish_chart(sym, self.data[sym], timeframe=timeframe, feed=feed, replace=True)
         self.last_refresh_ts[sym] = time.time()
 
 
@@ -1700,7 +1746,7 @@ def main() -> None:
     cached_orders: Dict[str, Any] = {"value": [], "ts": 0.0}
     cached_open_orders: Dict[str, Any] = {"value": [], "ts": 0.0}
     cached_profit_history: Dict[str, Any] = {"value": {}, "ts": 0.0}
-    cached_corporate_actions: Dict[str, Any] = {"value": {}, "ts": 0.0}
+    cached_corporate_actions: Dict[str, Any] = {"value": {}, "ts": 0.0, "covered_symbols": []}
 
     # Intelligence + research-edge profit engine run behind the existing simple dashboard.
     # Intelligence scores context; ProfitEngine converts it into cost/volatility/EV-aware plans.
@@ -1708,6 +1754,8 @@ def main() -> None:
     intelligence = IntelligenceEngine(
         api, cfg, STATE_DIR, symbol_universe(initial_control), crypto_universe(initial_control)
     )
+    intelligence.chart_stock_bars = bars_cache.chart_snapshot
+    intelligence.chart_crypto_bars = crypto_bars_cache.chart_snapshot
     profit_engine = ProfitEngine(STATE_DIR)
     adaptive_router = AdaptiveRouter(intelligence)
     shadow_lab = ShadowLab(STATE_DIR)
@@ -1898,7 +1946,14 @@ def main() -> None:
             refresh_bars_every_sec = max(1, refresh_bars_every_sec)
             refresh_bars_every_sec = max(refresh_bars_every_sec, usage_bar_floor)
 
-            stocks = symbol_universe(control)
+            core_stocks = symbol_universe(control)
+            stocks, discovery_universe = expand_stock_universe(
+                core_stocks, MARKET_DISCOVERY, paper=cfg.paper,
+                enabled=control.get('market_discovery_enabled', True) is True,
+                positions=cached_positions.get('value') or [],
+                orders=cached_orders.get('value') or [], plans=trade_plans,
+            )
+            bars_cache.retain(stocks)
             crypto_symbols = crypto_universe(control)
             trade_stocks = market_mode in ("auto", "stocks")
             trade_crypto = market_mode in ("auto", "crypto")
@@ -1939,7 +1994,9 @@ def main() -> None:
                     future_map[pool.submit(api.clock)] = "clock"
                 if (now_api - cached_profit_history["ts"]) >= 60.0:
                     future_map[pool.submit(api.portfolio_history, "7D", "1H")] = "profit_history"
-                if corporate_actions_enabled and stocks and (now_api - cached_corporate_actions["ts"]) >= 900.0:
+                if corporate_actions_enabled and stocks and ((now_api - cached_corporate_actions["ts"]) >= 900.0
+                        or (not set(stocks).issubset(set(cached_corporate_actions['covered_symbols']))
+                            and (now_api - cached_corporate_actions['ts']) >= 60.0)):
                     cached_corporate_actions["ts"] = now_api  # Also throttle failed attempts.
                     _ca_start = eastern_now().date()
                     _ca_end = _ca_start + timedelta(days=corporate_action_lookahead_days)
@@ -1986,6 +2043,7 @@ def main() -> None:
             if isinstance(results.get("corporate_actions"), dict):
                 cached_corporate_actions["value"] = results["corporate_actions"]
                 cached_corporate_actions["ts"] = time.time()
+                cached_corporate_actions['covered_symbols'] = list(stocks)
 
             mark_phase('broker_reads')
             # Flatten Alpaca's type-specific corporate-action arrays into a symbol map.
@@ -2049,6 +2107,11 @@ def main() -> None:
             orders_raw = cached_orders.get("value") or []
             if isinstance(orders_raw, list):
                 orders = [json_safe_order(o) for o in orders_raw]
+
+            stocks, discovery_universe = reconcile_discovery_exposure(
+                stocks, discovery_universe, pos_raw, orders, trade_plans,
+            )
+            bars_cache.retain(stocks)
 
             clk = cached_clock.get("value") or {}
             execution_guard.reconcile_entries(api, orders)
@@ -2124,7 +2187,7 @@ def main() -> None:
                 # Bars: backfill history only for cold symbols. Once warm, use the
                 # lightweight latest-bar endpoint instead of repeatedly downloading days of history.
                 if timeframe.strip().lower() in ('1min', '1t'):
-                    merge_stream_bars(bars_cache, stocks, intelligence, limit)
+                    merge_stream_bars(bars_cache, stocks, intelligence, limit, feed=cfg.stock_feed)
                 refresh_syms = [s for s in stocks if bars_cache.needs_refresh(s, refresh_bars_every_sec)]
                 cold_syms = [s for s in refresh_syms if not bars_cache.get_closes(s)]
                 warm_syms = [s for s in refresh_syms if bars_cache.get_closes(s)]
@@ -2142,7 +2205,7 @@ def main() -> None:
                                 result = fut.result() or {}
                                 for rsym, arr in result.items():
                                     if isinstance(arr, list):
-                                        bars_cache.replace(rsym.upper(), arr, limit)
+                                        bars_cache.replace(rsym.upper(), arr, limit, timeframe=timeframe, feed=cfg.stock_feed)
                             except Exception as e:
                                 notes.append(f"Bars backfill failed: {e}")
 
@@ -2155,7 +2218,7 @@ def main() -> None:
                                 result = fut.result() or {}
                                 for rsym, bar in result.items():
                                     if isinstance(bar, dict):
-                                        bars_cache.merge(rsym.upper(), [bar], limit)
+                                        bars_cache.merge(rsym.upper(), [bar], limit, timeframe='1Min', feed=stock_live_feed)
                             except Exception as e:
                                 notes.append(f"Latest bars failed: {e}")
                 elif warm_syms:
@@ -2166,7 +2229,7 @@ def main() -> None:
                             result = api.bars(part, timeframe, limit, start_dt.isoformat(), end_dt.isoformat(), cfg.stock_feed)
                             for rsym, arr in (result or {}).items():
                                 if isinstance(arr, list):
-                                    bars_cache.replace(rsym.upper(), arr, limit)
+                                    bars_cache.replace(rsym.upper(), arr, limit, timeframe=timeframe, feed=cfg.stock_feed)
                         except Exception as e:
                             notes.append(f"Bars refresh failed: {e}")
 
@@ -2710,6 +2773,10 @@ def main() -> None:
                         candidate_ok = candidate_ok and bool(st["debug"].get("rank_gate_trace", {}).get("spread_ok"))
                         candidate_ok = candidate_ok and (not dynamic_universe_enabled or sym in active_universe_set)
                         candidate_ok = candidate_ok and not entry_close_window
+                        discovery_covered = (sym not in discovery_universe['discovery_symbols']
+                            or not corporate_actions_enabled
+                            or sym in cached_corporate_actions['covered_symbols'])
+                        candidate_ok = candidate_ok and discovery_covered
                         _sector_ctx = intel.get("sector_confirmation") or {}
                         confirmed = entry_confirmation.ready(
                             sym, effective_strategy, candidate_ok, now_ts,
@@ -2732,6 +2799,8 @@ def main() -> None:
                                 st["action"] = "QUOTE_STALE"
                             elif not bar_fresh:
                                 st["action"] = "WAIT_FRESH_BARS"
+                            elif not discovery_covered:
+                                st['action'] = 'WAIT_DISCOVERY_CORPORATE_CHECK'
                             elif not runtime_audit.summary()["persistent"] and not cfg.paper:
                                 st["action"] = "WAIT_PERSISTENT_STORAGE"
                             elif backup_health(STATE_DIR).get("configured") and not backup_health(STATE_DIR).get("restored"):
@@ -2937,7 +3006,7 @@ def main() -> None:
                     notes.append("Ingen crypto_symbols i control.json.")
                 else:
                     if timeframe.strip().lower() in ('1min', '1t'):
-                        merge_stream_bars(crypto_bars_cache, crypto_symbols, intelligence, limit)
+                        merge_stream_bars(crypto_bars_cache, crypto_symbols, intelligence, limit, feed='crypto')
                     refresh_crypto = [s for s in crypto_symbols if crypto_bars_cache.needs_refresh(s, refresh_bars_every_sec)]
                     cold_crypto = [s for s in refresh_crypto if not crypto_bars_cache.get_closes(s)]
                     warm_crypto = [s for s in refresh_crypto if crypto_bars_cache.get_closes(s)]
@@ -2949,7 +3018,7 @@ def main() -> None:
                                 result = api.crypto_bars(part, timeframe, limit, start_dt.isoformat(), end_dt.isoformat())
                                 for rsym, arr in (result or {}).items():
                                     if isinstance(arr, list):
-                                        crypto_bars_cache.replace(rsym.upper(), arr, limit)
+                                        crypto_bars_cache.replace(rsym.upper(), arr, limit, timeframe=timeframe, feed='crypto')
                             except Exception as e:
                                 notes.append(f"Crypto bars backfill feilet: {e}")
                     if warm_crypto and timeframe.strip().lower() in ("1min", "1t"):
@@ -2958,7 +3027,7 @@ def main() -> None:
                                 result = api.crypto_latest_bars(part) or {}
                                 for rsym, bar in result.items():
                                     if isinstance(bar, dict):
-                                        crypto_bars_cache.merge(rsym.upper(), [bar], limit)
+                                        crypto_bars_cache.merge(rsym.upper(), [bar], limit, timeframe='1Min', feed='crypto')
                             except Exception as e:
                                 notes.append(f"Crypto latest bars feilet: {e}")
                     elif warm_crypto:
@@ -2969,7 +3038,7 @@ def main() -> None:
                                 result = api.crypto_bars(part, timeframe, limit, start_dt.isoformat(), end_dt.isoformat())
                                 for rsym, arr in (result or {}).items():
                                     if isinstance(arr, list):
-                                        crypto_bars_cache.replace(rsym.upper(), arr, limit)
+                                        crypto_bars_cache.replace(rsym.upper(), arr, limit, timeframe=timeframe, feed='crypto')
                             except Exception as e:
                                 notes.append(f"Crypto bars refresh feilet: {e}")
 
@@ -3553,6 +3622,11 @@ def main() -> None:
                     "stock_feed": cfg.stock_feed,
                     "sip_active": str(cfg.stock_feed).lower() == "sip",
                     "stock_stream_symbols": len(getattr(intelligence, "stock_stream_symbols", []) or []),
+                },
+                "market_chart_universe": {
+                    "stock_symbols": list(stocks), "crypto_symbols": list(crypto_symbols),
+                    **discovery_universe,
+                    "asof": utc_now_iso(),
                 },
                 "execution_guard": execution_guard.summary(),
                 "risk_supervision": supervision,

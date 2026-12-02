@@ -19,45 +19,71 @@ function Assert-Archive([string]$File, [string]$ExpectedSha) {
     }
     $zip = [System.IO.Compression.ZipFile]::OpenRead($File)
     try {
-        $allowed = @('learning_v3.sqlite','runtime_audit.sqlite','broker_history.sqlite','alpaca_edge_v49.sqlite')
-        if ($zip.Entries.Count -ne 5) { throw 'Backupen inneholder uventet antall filer.' }
+        $required = @('learning_v3.sqlite','runtime_audit.sqlite','broker_history.sqlite','alpaca_edge_v49.sqlite')
+        $optional = @('market_discovery.sqlite')
+        $allowed = $required + $optional
+        if ($zip.Entries.Count -lt ($required.Count + 1) -or
+            $zip.Entries.Count -gt ($allowed.Count + 1)) {
+            throw 'Backupen inneholder uventet antall filer.'
+        }
+        $zipNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        foreach ($e in $zip.Entries) {
+            if ($e.FullName -cnotin (@('manifest.json') + $allowed) -or
+                -not $zipNames.Add($e.FullName)) {
+                throw 'Backupen inneholder uventede eller dupliserte filer.'
+            }
+        }
         $manifestEntry = $zip.GetEntry('manifest.json')
-        if ($null -eq $manifestEntry) { throw 'Backupen mangler manifest.' }
+        if ($null -eq $manifestEntry -or $manifestEntry.Length -gt 1048576) {
+            throw 'Backupen mangler et gyldig manifest.'
+        }
         $manifestStream = $manifestEntry.Open()
         try {
             $reader = New-Object System.IO.StreamReader($manifestStream)
             try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json }
             finally { $reader.Dispose() }
         } finally { $manifestStream.Dispose() }
-        if ($manifest.format -ne 'tradingbot-paper-evidence-v1' -or
-            $manifest.mode -ne 'PAPER' -or $manifest.files.Count -ne 4) {
+        $files = @($manifest.files)
+        if ($manifest.format -cne 'tradingbot-paper-evidence-v1' -or
+            $manifest.mode -cne 'PAPER' -or $files.Count -lt $required.Count -or
+            $files.Count -gt $allowed.Count -or $zip.Entries.Count -ne ($files.Count + 1)) {
             throw 'Backupmanifestet er ugyldig eller ikke PAPER.'
+        }
+        $manifestNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        foreach ($entry in $files) {
+            if ($entry.name -isnot [string] -or $entry.name -cnotin $allowed -or
+                -not $manifestNames.Add($entry.name) -or -not $zipNames.Contains($entry.name)) {
+                throw 'Manifestet inneholder uventede eller dupliserte databaser.'
+            }
+        }
+        foreach ($name in $required) {
+            if (-not $manifestNames.Contains($name) -or -not $zipNames.Contains($name)) {
+                throw 'En obligatorisk database mangler i backupen.'
+            }
         }
         $sha = [System.Security.Cryptography.SHA256]::Create()
         try {
-            foreach ($name in $allowed) {
+            foreach ($entry in $files) {
+                $name = [string]$entry.name
                 $e = $zip.GetEntry($name)
-                $entry = @($manifest.files | Where-Object { $_.name -eq $name })
-                if ($null -eq $e -or $entry.Count -ne 1) {
+                if ($null -eq $e) {
                     throw 'Databasen mangler i backupen.'
                 }
-                if ($e.Length -gt 805306368 -or $e.Length -ne [long]$entry[0].bytes) {
+                [long]$declaredBytes = 0
+                if (-not [long]::TryParse([string]$entry.bytes, [ref]$declaredBytes) -or
+                    $declaredBytes -lt 0 -or $e.Length -gt 805306368 -or
+                    $e.Length -ne $declaredBytes -or [string]$entry.sha256 -cnotmatch '^[a-f0-9]{64}$') {
                     throw 'Databasefilen har ugyldig stoerrelse.'
                 }
                 $stream = $e.Open()
                 try {
                     $digest = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','').ToLowerInvariant()
                 } finally { $stream.Dispose() }
-                if ($digest -ne [string]$entry[0].sha256) {
+                if ($digest -cne [string]$entry.sha256) {
                     throw 'En database besto ikke SHA256-kontrollen.'
                 }
             }
         } finally { $sha.Dispose() }
-        foreach ($e in $zip.Entries) {
-            if ($e.FullName -notin (@('manifest.json') + $allowed)) {
-                throw 'Backupen inneholder uventede filer.'
-            }
-        }
     } finally { $zip.Dispose() }
 }
 

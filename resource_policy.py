@@ -81,7 +81,7 @@ def stream_quotes_first(symbols, intelligence, stale_sec, rest_fetch):
     return out
 
 
-def merge_stream_bars(cache, symbols, intelligence, limit=160):
+def merge_stream_bars(cache, symbols, intelligence, limit=160, *, feed=None):
     """Drain bounded minute-bar history already received over the existing stream.
 
     No REST call and no invented timestamps. Forming bars are excluded.
@@ -116,7 +116,7 @@ def merge_stream_bars(cache, symbols, intelligence, limit=160):
             # The most recent bar may still receive a legitimate update.
             changed = [b for b in valid if stamp(b['t']) >= newest and not same_bar_price(indexed.get(stamp(b['t'])), b)]
             if changed:
-                cache.merge(symbol, changed, limit)
+                cache.merge(symbol, changed, limit, timeframe='1Min', feed=feed)
                 latest_end = max(stamp(b['t']) + 60 for b in changed)
                 if now - latest_end > 120:
                     cache.last_refresh_ts[symbol.upper()] = 0

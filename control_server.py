@@ -3016,10 +3016,10 @@ def api_control_post():
         "crypto_max_hold_sec","crypto_max_spread_bps","crypto_taker_fee_bps","crypto_min_net_edge_bps","crypto_entry_confirm_bars",
         "activity_profile","intelligence_enabled","intelligence_entry_score","intelligence_exit_score","paper_edge_research",
         "soft_exit_min_hold_sec","soft_exit_confirm_sec","entry_require_signal_reset","stock_entry_cutoff_min","stock_flatten_before_close_min","stock_loss_streak_window_sec","stock_loss_streak_count","stock_loss_streak_cooldown_sec","decision_log_interval_sec",
-        "adaptive_router_enabled","dynamic_universe_enabled","dynamic_universe_top_n","sector_confirmation_enabled","champion_challenger_enabled","shadow_log_interval_sec"
+        "adaptive_router_enabled","dynamic_universe_enabled","dynamic_universe_top_n","sector_confirmation_enabled","champion_challenger_enabled","shadow_log_interval_sec","market_discovery_enabled"
     }
     enums = {'market_mode': {'auto','stocks','crypto'}, 'activity_profile': {'active','balanced'}, 'strategy_mode': {'scalp','hype','trend','cross'}, 'crypto_strategy_mode': {'scalp','trend','cross'}}
-    bools = {'paused','kill','armed','extended_hours','test_mode','intelligence_enabled','entry_require_signal_reset','adaptive_router_enabled','dynamic_universe_enabled','sector_confirmation_enabled','champion_challenger_enabled','paper_edge_research'}
+    bools = {'paused','kill','armed','extended_hours','test_mode','intelligence_enabled','entry_require_signal_reset','adaptive_router_enabled','dynamic_universe_enabled','sector_confirmation_enabled','champion_challenger_enabled','paper_edge_research','market_discovery_enabled'}
     if set(patch)-allowed:
         return jsonify(ok=False,error='unknown_control'),400
     for key,value in patch.items():
@@ -3302,6 +3302,38 @@ register_market_chart(
     live_bars_provider=lambda symbol: app.extensions.get("market_chart_live_bars", lambda _: [])(symbol),
     api_budget_provider=lambda: app.extensions.get("market_chart_api_budget", lambda: {})(),
 )
+
+
+@app.get('/api/market-discovery')
+def api_market_discovery():
+    """Read the bounded local screener; browser filters never trigger a scan."""
+    if request.method == 'HEAD':
+        return Response(status=405, headers={'Allow': 'GET'})
+    status = safe_read_json(STATUS_PATH, {})
+    status = status if isinstance(status, dict) else {}
+    if (status.get('paper') is False or
+            str(os.getenv('ALPACA_PAPER', 'true')).lower() not in {'true', '1', 'yes', 'y', 'on'}):
+        return jsonify(ok=False, error='paper_only_required'), 403
+    scanner = app.extensions.get('market_discovery')
+    if scanner is None:
+        return jsonify(ok=False, error='market_discovery_starting', retry_after_sec=30), 503
+    try:
+        payload = scanner.query(request.args.to_dict())
+        universe = status.get('market_chart_universe') or {}
+        if isinstance(payload.get('summary'), dict):
+            core = universe.get('core_stock_symbols')
+            combined = universe.get('stock_symbols')
+            if isinstance(core, list):
+                payload['summary']['core_count'] = len(core)
+            if isinstance(combined, list):
+                payload['summary']['combined_count'] = len(combined)
+    except ValueError:
+        return jsonify(ok=False, error='invalid_discovery_filter'), 400
+    except Exception:
+        return jsonify(ok=False, error='market_discovery_unavailable', retry_after_sec=60), 503
+    response = jsonify(payload)
+    response.headers['Cache-Control'] = 'private, no-store'
+    return response
 
 if __name__ == "__main__":
     host = os.getenv("DASHBOARD_BIND", "127.0.0.1")

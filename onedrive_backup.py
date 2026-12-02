@@ -17,7 +17,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -31,6 +31,7 @@ REDIRECT_URI = "https://trading-remote.onrender.com/onedrive/oauth/callback"
 MAX_DB_BYTES = 64 * 1024 * 1024
 MAX_UPLOAD_BYTES = 80 * 1024 * 1024
 INTERVAL_SEC = 3600
+IO_CHUNK_BYTES = 256 * 1024
 
 
 class OneDriveBackupError(Exception):
@@ -172,7 +173,20 @@ class OneDriveBackup:
     def _graph(self, method, path, token, **kwargs):
         url = GRAPH + path
         headers = {"Authorization": "Bearer " + token, **kwargs.pop("headers", {})}
+        body = kwargs.get("data")
+        body_position = None
+        if hasattr(body, "read"):
+            try:
+                body_position = body.tell()
+                body.seek(body_position)
+            except (AttributeError, OSError, ValueError) as exc:
+                raise OneDriveBackupError("GRAPH_BODY_NOT_REWINDABLE") from exc
         for attempt in range(3):
+            if body_position is not None:
+                try:
+                    body.seek(body_position)
+                except (OSError, ValueError) as exc:
+                    raise OneDriveBackupError("GRAPH_BODY_NOT_REWINDABLE") from exc
             try:
                 response = self.session.request(method, url, headers=headers,
                                                 timeout=(8, 120), **kwargs)
@@ -219,38 +233,111 @@ class OneDriveBackup:
         return remote["id"]
 
     @staticmethod
-    def _snapshot_db(path):
-        path = Path(path)
+    def _snapshot_db(path, destination):
+        """Create one consistent, compressed disk snapshot using fixed buffers.
+
+        Return raw SHA-256, compressed SHA-256 and compressed byte count. The
+        caller owns the compressed file; every temporary raw copy is removed.
+        """
+        path, destination = Path(path), Path(destination)
         if not path.is_file():
             raise OneDriveBackupError("DATABASE_MISSING")
         if path.stat().st_size > MAX_DB_BYTES:
             raise OneDriveBackupError("DATABASE_TOO_LARGE")
+        if destination.exists():
+            raise OneDriveBackupError("SNAPSHOT_DESTINATION_EXISTS")
+        created = False
         try:
-            with closing(sqlite3.connect("file:" + quote(path.resolve().as_posix(), safe="/") + "?mode=ro",
-                                         uri=True, timeout=15)) as src:
-                with closing(sqlite3.connect(":memory:")) as dest:
-                    src.backup(dest, pages=512, sleep=0.01)
-                    result = dest.execute("PRAGMA integrity_check").fetchone()
+            # Keep room for both the raw SQLite copy and worst-case gzip output,
+            # plus filesystem reserve. Neither file belongs to the live DB.
+            free = shutil.disk_usage(destination.parent).free
+            working_limit = min(MAX_DB_BYTES, max(0, (free - 33 * 1024 * 1024) // 2))
+            if path.stat().st_size > working_limit:
+                raise OneDriveBackupError("SNAPSHOT_WORKING_SPACE")
+            with tempfile.TemporaryDirectory(prefix="onedrive-sqlite-", dir=destination.parent) as temporary:
+                copied = Path(temporary) / "snapshot.sqlite"
+                started = time.monotonic()
+                with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)) as src, closing(sqlite3.connect(copied)) as target:
+                    for connection in (src, target):
+                        connection.execute("PRAGMA cache_size=-1024")
+                        connection.execute("PRAGMA temp_store=FILE")
+                        connection.execute("PRAGMA mmap_size=0")
+                    page_size = src.execute("PRAGMA page_size").fetchone()[0]
+                    total_pages = src.execute("PRAGMA page_count").fetchone()[0]
+                    if total_pages * page_size > MAX_DB_BYTES:
+                        raise OneDriveBackupError("DATABASE_TOO_LARGE")
+                    if total_pages * page_size > working_limit:
+                        raise OneDriveBackupError("SNAPSHOT_WORKING_SPACE")
+                    target.execute("PRAGMA page_size=" + str(page_size))
+                    target.execute("PRAGMA journal_mode=DELETE")
+                    target.execute("PRAGMA max_page_count=" + str(max(1, working_limit // page_size)))
+                    def progress(_status, _remaining, total):
+                        if total * page_size > MAX_DB_BYTES:
+                            raise OneDriveBackupError("DATABASE_TOO_LARGE")
+                        if total * page_size > working_limit or time.monotonic() - started > 120:
+                            raise OneDriveBackupError("SNAPSHOT_LIMIT")
+                    src.backup(target, pages=128, progress=progress, sleep=.01)
+                    result = target.execute("PRAGMA integrity_check").fetchone()
                     if not result or result[0] != "ok":
                         raise OneDriveBackupError("SQLITE_INTEGRITY_FAILED")
-                    raw = dest.serialize()
+                if copied.stat().st_size > MAX_DB_BYTES:
+                    raise OneDriveBackupError("DATABASE_TOO_LARGE")
+                from archive_safety import verify_no_credentials
+                try:
+                    verify_no_credentials(copied)  # Fixed-size scan, including chunk-boundary overlap.
+                except ValueError as exc:
+                    raise OneDriveBackupError("ARCHIVE_CREDENTIAL_PATTERN_BLOCKED") from exc
+                raw_digest = hashlib.sha256()
+                with copied.open("rb") as raw, destination.open("xb") as packed_file:
+                    created = True
+                    with gzip.GzipFile(filename="", mode="wb", fileobj=packed_file,
+                                       compresslevel=3, mtime=0) as compressed:
+                        while chunk := raw.read(IO_CHUNK_BYTES):
+                            raw_digest.update(chunk)
+                            compressed.write(chunk)
+                            if packed_file.tell() > MAX_UPLOAD_BYTES:
+                                raise OneDriveBackupError("BACKUP_TOO_LARGE")
+                with destination.open("rb") as packed:
+                    packed_digest, packed_bytes = OneDriveBackup._stream_hash(packed, MAX_UPLOAD_BYTES)
+                return raw_digest.hexdigest(), packed_digest, packed_bytes
         except sqlite3.Error as exc:
+            if created:
+                destination.unlink(missing_ok=True)
             raise OneDriveBackupError("SQLITE_SNAPSHOT_FAILED") from exc
-        if len(raw) > MAX_DB_BYTES:
-            raise OneDriveBackupError("DATABASE_TOO_LARGE")
-        from archive_safety import PATTERN
-        if PATTERN.search(raw):
-            raise OneDriveBackupError("ARCHIVE_CREDENTIAL_PATTERN_BLOCKED")
-        return gzip.compress(raw, compresslevel=3, mtime=0), hashlib.sha256(raw).hexdigest()
+        except Exception:
+            if created:
+                destination.unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _stream_hash(stream, maximum):
+        digest, total = hashlib.sha256(), 0
+        while chunk := stream.read(IO_CHUNK_BYTES):
+            total += len(chunk)
+            if total > maximum:
+                raise OneDriveBackupError("BACKUP_TOO_LARGE")
+            digest.update(chunk)
+        return digest.hexdigest(), total
 
     def _upload_verified(self, access, folder_id, filename, data, content_type):
-        if len(data) > MAX_UPLOAD_BYTES:
-            raise OneDriveBackupError("BACKUP_TOO_LARGE")
         safe_name = quote(filename, safe="")
         endpoint = "/me/drive/items/" + quote(folder_id, safe="") + ":/" + safe_name + ":/content"
-        remote = self._json_graph("PUT", endpoint, access, data=data,
-                                  headers={"Content-Type": content_type})
-        if not remote.get("id") or int(remote.get("size", -1)) != len(data):
+        with ExitStack() as stack:
+            if isinstance(data, (str, os.PathLike)):
+                stream = stack.enter_context(Path(data).open("rb"))
+                expected_digest, size = self._stream_hash(stream, MAX_UPLOAD_BYTES)
+                stream.seek(0)
+                body = stream
+            elif isinstance(data, bytes):
+                # The small JSON manifest remains an in-memory document.
+                size, expected_digest, body = len(data), hashlib.sha256(data).hexdigest(), data
+                if size > MAX_UPLOAD_BYTES:
+                    raise OneDriveBackupError("BACKUP_TOO_LARGE")
+            else:
+                raise OneDriveBackupError("BACKUP_BODY_INVALID")
+            remote = self._json_graph("PUT", endpoint, access, data=body,
+                                      headers={"Content-Type": content_type, "Content-Length": str(size)})
+        if not remote.get("id") or int(remote.get("size", -1)) != size:
             raise OneDriveBackupError("REMOTE_SIZE_MISMATCH")
         # Confirm actual remote content before claiming the backup is usable
         # or pruning even one old local snapshot.
@@ -262,12 +349,12 @@ class OneDriveBackup:
             for chunk in result.iter_content(chunk_size=128 * 1024):
                 if chunk:
                     total += len(chunk)
-                    if total > len(data):
+                    if total > size:
                         raise OneDriveBackupError("REMOTE_CONTENT_TOO_LARGE")
                     digest.update(chunk)
         finally:
             result.close()
-        if total != len(data) or digest.digest() != hashlib.sha256(data).digest():
+        if total != size or digest.hexdigest() != expected_digest:
             raise OneDriveBackupError("REMOTE_CHECKSUM_MISMATCH")
         return remote["id"]
 
@@ -308,13 +395,16 @@ class OneDriveBackup:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             prefix = "paper-tradingbot-" + stamp + "-"
             entries = []
-            for name in names:
-                contents, sqlite_hash = self._snapshot_db(self.state / name)
-                filename = prefix + name + ".gz"
-                remote_id = self._upload_verified(token, folder_id, filename, contents, "application/gzip")
-                entries.append({"filename": filename, "source": name, "remote_id": remote_id,
-                                "sqlite_sha256": sqlite_hash, "gzip_sha256": hashlib.sha256(contents).hexdigest(),
-                                "gzip_bytes": len(contents)})
+            with tempfile.TemporaryDirectory(prefix="onedrive-backup-") as temporary:
+                for name in names:
+                    filename = prefix + name + ".gz"
+                    packed = Path(temporary) / filename
+                    sqlite_hash, gzip_hash, gzip_bytes = self._snapshot_db(self.state / name, packed)
+                    remote_id = self._upload_verified(token, folder_id, filename, packed, "application/gzip")
+                    entries.append({"filename": filename, "source": name, "remote_id": remote_id,
+                                    "sqlite_sha256": sqlite_hash, "gzip_sha256": gzip_hash,
+                                    "gzip_bytes": gzip_bytes})
+                    packed.unlink()  # At most one compressed database awaits upload.
             manifest = {"format_version": 1, "mode": "paper", "created_utc": datetime.now(timezone.utc).isoformat(),
                         "source": "Trading-remote", "target": self.folder, "files": entries}
             manifest_data = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
@@ -335,7 +425,7 @@ class OneDriveBackup:
             self.backup_lock.release()
 
     def _scheduled_attempt(self):
-        """Reserve space for the legacy in-memory Graph snapshot before work."""
+        """Serialize bounded disk snapshots with other optional heavy work."""
         if not self.configured() or not self.connected():
             return False
         from memory_runtime import HEAVY_WORK_LOCK, export_memory_status
@@ -344,8 +434,8 @@ class OneDriveBackup:
             self._save_health()
             return False
         try:
-            # _snapshot_db can hold SQLite, serialized bytes and gzip output
-            # together. Its larger reserve is intentional; rclone streams files.
+            # Keep the existing conservative admission reserve. Snapshotting,
+            # hashing, gzip, upload and remote verification now use bounded I/O.
             memory = export_memory_status(reserve_mb=192)
             if not memory['allowed']:
                 self.health_data['deferred_reason'] = memory['error']

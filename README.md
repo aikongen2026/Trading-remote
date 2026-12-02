@@ -2,7 +2,33 @@ VERSION: 4.5.0-adaptive-edge
 
 # TradingBot Research Edge V4.2
 
-## New in 4.19.4: Graf og marked
+## New in 4.20.0: Broader PAPER market discovery
+
+**Botens marked** adds a filterable IEX stock/ETF catalog, bounded background
+scanning, and forward price observations. The scanner can cover up to 12,000
+provider-confirmed listed equities while handing at most 25 additional names to
+the existing deeper analysis. New names enter gradually; existing position,
+entry, loss and order-protection rules continue to apply. See
+[discovery behavior, learning and limits](docs/MARKET_DISCOVERY.md).
+
+### Shared chart data and clear bot coverage
+
+Intraday charts reuse the bot's existing minute history when the optional API
+budget is busy. No paid data upgrade or extra stream is required. The overlay
+now distinguishes configured symbols, the active stock selection, open account
+positions, recent closed trades, and the separate TradingView screener.
+
+### Bounded offsite backup preparation
+
+The existing direct OneDrive backup now snapshots SQLite to a temporary disk
+file and streams compression, upload and checksum verification. It no longer
+builds multiple full database copies in Python memory. The shared Google Drive
+caller uses the same bounded snapshot helper. Existing connection requirements,
+file caps and resource admission remain in force. Local OneDrive ZIP validation
+also accepts the optional market-discovery database while retaining its strict
+allowlist and integrity checks. These code changes do not connect an account.
+
+## Added in 4.19.4: Graf og marked
 
 The dashboard now has a read-only chart overlay with actual Alpaca PAPER
 executions, indicators and a watchlist, plus an optional TradingView screener.

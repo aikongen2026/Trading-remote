@@ -22,14 +22,11 @@
   function close() {
     opened=false;
     host.replaceChildren(); // Stop the external iframe and its refresh work.
-    panel.hidden=true;workspace.hidden=false;
-    button.textContent='TradingView screener';button.setAttribute('aria-expanded','false');
     if(status)status.textContent='Lastes når du åpner denne fanen.';
   }
   function open() {
-    if (overlay.hidden || opened) return;
-    opened=true;workspace.hidden=true;panel.hidden=false;
-    button.textContent='Tilbake til graf';button.setAttribute('aria-expanded','true');
+    if (overlay.hidden || panel.hidden || document.hidden || opened) return;
+    opened=true;
     const frame=document.createElement('iframe');
     frame.title='TradingView Stock Screener';frame.referrerPolicy='no-referrer';
     frame.setAttribute('sandbox','allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox');
@@ -37,6 +34,9 @@
     host.replaceChildren(frame);
     if(status)status.textContent='TradingView leverer data og filtre i denne visningen. Hvis innholdet ikke lastes, bruk «Åpne hele screeneren». Kurser kan være forsinket.';
   }
-  button.addEventListener('click',()=>opened?close():open());
-  new MutationObserver(()=>{if(overlay.hidden && opened)close();}).observe(overlay,{attributes:true,attributeFilter:['hidden']});
+  function sync() {if(overlay.hidden || panel.hidden || document.hidden){if(opened)close();}else open();}
+  const observer=new MutationObserver(sync);
+  observer.observe(overlay,{attributes:true,attributeFilter:['hidden']});
+  observer.observe(panel,{attributes:true,attributeFilter:['hidden']});
+  document.addEventListener('visibilitychange',sync);
 })();

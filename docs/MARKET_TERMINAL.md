@@ -1,8 +1,11 @@
-# Graf og marked — 4.19.4
+# Graf og marked — 4.20.0
 
 Open **Graf og marked** in the dashboard header, or click a symbol in the
 positions table. The panel can expand to browser fullscreen. It supports stocks,
 ETFs and USD crypto pairs in the existing Alpaca PAPER configuration.
+The panel has three views: the account chart, **Botens marked** with the app's
+own bounded Alpaca discovery data, and the external TradingView screener. See
+[discovery behavior and limits](MARKET_DISCOVERY.md).
 
 ## What the chart shows
 
@@ -19,8 +22,18 @@ ETFs and USD crypto pairs in the existing Alpaca PAPER configuration.
   snapshot is fresh. Pending, held and unverified orders do not become active
   protection lines. The existing order snapshot is capped, so an absent line is
   not evidence that the account lacks a protective order.
-- A searchable watchlist with stock/crypto/position filters and result, score,
+- A searchable watchlist with configured-universe, active-stock-selection,
+  stock/crypto, open-position and recent-closed-trade filters, plus result, score,
   spread or alphabetical ordering. Filters only affect the display.
+
+The count strip distinguishes configured stocks/ETFs, configured crypto pairs,
+the current dynamic stock selection, verified open account positions, and
+symbols with closed trades in the seven-day account report. It uses the engine's
+explicit `market_chart_universe` metadata and existing status fields. Symbols
+added only for account history are not classified as bot-universe members.
+The active selection is not the number of executions. Existing positions can
+increase it beyond the configured base selection size. Account executions can
+also include manual trades; they are not all attributed to the bot.
 
 Prices use USD; displayed times use Europe/Oslo. Position/order levels expire
 after 15 seconds. Execution history can lag its roughly five-minute archive sync.
@@ -29,26 +42,47 @@ complete execution coverage over the same period.
 
 ## Data and resource limits
 
-The authenticated, GET-only `/api/market-chart` route requests one native Alpaca
-page for one symbol and timeframe. It returns no more than 600 bars and 120
+The authenticated, GET-only `/api/market-chart` route can request one native
+Alpaca page for one symbol and timeframe. It returns no more than 600 bars and 120
 execution markers. The process retains at most six chart snapshots with a
 30-second TTL. Collection is singleflight; different cache misses cannot create
 parallel chart collectors. External fetch attempts are spaced by five seconds.
 
-The chart reuses the existing bounded minute-stream history when suitable, checks
-memory headroom, and leaves ten calls of reserve in the live shared API budget.
-Render declines optional network collection when the live budget is unavailable.
-The existing transport's own retries and budget waiting still apply: this is not
-a hard total request-deadline guarantee. SQLite archive access is read-only,
-bounded and deadline-limited; unknown historical candle provenance is not used
-as a substitute timeframe.
+Intraday charts reuse both the bot's existing REST bar cache and its existing
+minute stream. Known minute observations can supply 1m, 5m, 15m and 1h views;
+longer windows require every constituent minute and an elapsed closing time.
+Unknown/mixed feed or timeframe histories are not relabelled. A short minute
+history cannot produce a complete daily candle, so daily charts use native or
+previously cached daily data. Sparse minute observations remain available as an
+explicit one-minute view when complete longer windows cannot be established.
+
+The bot publishes chart references to its existing bounded lists; it does not
+create a second collector for the whole universe. Only the requested symbol is
+copied, capped at 600 bars. A longer existing native chart retains its depth and
+can be extended only from the same known feed. Short history and gaps are labelled;
+indicators need sufficient real observations to finish warming up.
+
+The chart checks memory headroom and leaves ten calls of reserve in the shared
+API budget. Optional network admission is atomic and nonblocking. A chart client
+makes one transport attempt; ordinary trading clients retain their existing retry
+behavior. Render declines optional network collection when the live budget is
+unavailable. Local history can still render when optional network capacity is
+busy. Genuine provider 429 responses preserve their cooldown. The browser honors
+retry hints, keeps an already loaded same-symbol chart clearly historical during
+a transient failure, and clears unverified position/order lines. SQLite archive
+access remains read-only, bounded and deadline-limited.
 
 Charts and indicator calculation run in the browser. The local 199 KB chart
 bundle loads only on first open. Refresh happens once a minute while the chart
 workspace is visible. Switching symbol, hiding the tab or closing the panel
 aborts outstanding browser requests. Closing releases charts and observers.
-No new market stream, order method, trading rule, risk setting or paid service
-is introduced by this feature.
+The chart introduces no new market stream or order method. The separately
+described discovery feature broadens the analysis universe within the existing
+entry and risk controls; it requires no paid service.
+
+The internal optional-request gate and Alpaca's actual provider limits are
+different. A message from the former does not establish an exhausted paid plan
+or a need to upgrade. No provider limit is removed by this release.
 
 ## TradingView integration and licensing
 
@@ -63,6 +97,8 @@ to the full screener remain visible. No account holdings, P/L or credentials are
 passed in its configuration. Leaving the tab removes the iframe. Its data is not
 scraped, stored, or connected to automated trading decisions. The hosted widget
 has its own data coverage and may display delayed quotes.
+Its result count is independent of the bot's configured universe; screener rows
+do not add symbols to the trading engine.
 
 References:
 
@@ -80,6 +116,9 @@ corrections, gap-safe placement, indicator warm-up/no lookahead, request races,
 visibility, disposal, focus, and iframe isolation. The JavaScript suite also runs
 the actual vendored library's exported API and marker-plugin lifecycle.
 
-The release passed 337 tests under `tests/`, 61 retained unittest checks, the
-current safety/audit scripts, and six JavaScript suites. Those checks do not
+Regression checks include an unsubscribed stock's five-minute chart at a full
+shared API budget with zero new network requests, explicit sparse-history
+fallback, source/timeframe rejection, concurrent quota reservation, unchanged
+ordinary trading transport behavior, universe counts, account-history filters,
+and preserving valid charts during a transient delay. Automated checks do not
 substitute for visual testing in an authenticated browser with account data.

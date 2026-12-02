@@ -4,8 +4,6 @@ Never change broker orders, dashboard settings, active databases, or execution
 guard state. Transfer a strict allowlist of integrity-checked SQLite snapshots.
 """
 from __future__ import annotations
-import gzip
-import hashlib
 import json
 import os
 import re
@@ -143,11 +141,14 @@ class GoogleDriveBackup:
             self.wake.set()
 
     def _verified_upload(self, local, remote_path):
+        local = Path(local)
+        if local.name != remote_path.rsplit('/', 1)[-1]:
+            raise GoogleDriveBackupError("REMOTE_FILENAME_MISMATCH")
         self._run(self.path, ["copyto", str(local), REMOTE + remote_path], timeout=450)
-        received = self._run(self.path, ["cat", REMOTE + remote_path], timeout=450)
-        raw = local.read_bytes()
-        if hashlib.sha256(received).digest() != hashlib.sha256(raw).digest():
-            raise GoogleDriveBackupError("REMOTE_CHECKSUM_MISMATCH")
+        # Keep verification in rclone's bounded streaming reader rather than
+        # returning a complete archive through subprocess stdout into Python.
+        self._run(self.path, ["check", str(local.parent), REMOTE + remote_path.rsplit('/', 1)[0],
+                             "--include", "/" + local.name, "--one-way", "--download", "--checkers", "1"], timeout=450)
 
     def backup_once(self):
         if os.getenv("ALPACA_PAPER", "true").lower() not in ("1", "true", "yes", "on"):
@@ -167,14 +168,14 @@ class GoogleDriveBackup:
                 records = []
                 with tempfile.TemporaryDirectory(prefix="trbot-backup-") as tmp:
                     for name in names:
-                        content, raw_hash = OneDriveBackup._snapshot_db(self.state / name)
                         path = Path(tmp) / (prefix + name + ".gz")
-                        path.write_bytes(content)
+                        raw_hash, packed_hash, packed_bytes = OneDriveBackup._snapshot_db(self.state / name, path)
                         self._verified_upload(path, self.folder + "/" + path.name)
                         records.append({"name": name, "file": path.name,
                                         "db_sha256": raw_hash,
-                                        "gzip_sha256": hashlib.sha256(content).hexdigest(),
-                                        "gzip_bytes": len(content)})
+                                        "gzip_sha256": packed_hash,
+                                        "gzip_bytes": packed_bytes})
+                        path.unlink()
                     manifest = Path(tmp) / (prefix + "manifest.json")
                     manifest.write_text(json.dumps({
                         "format_version": 1, "mode": "paper", "files": records,
