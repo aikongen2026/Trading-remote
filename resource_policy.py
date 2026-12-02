@@ -128,7 +128,8 @@ def register_compact_responses(app):
     @app.after_request
     def compress_dashboard(response):
         # Never compress credential pairing, login, OAuth or reflected errors.
-        if request.method != 'GET' or request.path not in {'/', '/api/status', '/api/research'} or response.status_code != 200:
+        if request.method != 'GET' or request.path not in {
+                '/', '/api/status', '/api/research', '/api/market-chart', '/api/market-discovery'} or response.status_code != 200:
             return response
         if response.is_streamed or response.direct_passthrough:
             return response

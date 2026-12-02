@@ -11,6 +11,7 @@ import tempfile
 import unittest
 import warnings
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -33,7 +34,7 @@ class EvidenceBackupTests(unittest.TestCase):
 
     def create_data(self):
         for name in EVIDENCE_FILES:
-            with sqlite3.connect(self.root / name) as db:
+            with closing(sqlite3.connect(self.root / name)) as db, db:
                 db.execute("create table evidence (n integer)")
                 db.execute("insert into evidence values (123)")
 
@@ -57,7 +58,7 @@ class EvidenceBackupTests(unittest.TestCase):
                     with tempfile.TemporaryDirectory() as testdir:
                         copy = Path(testdir) / "verify.sqlite"
                         copy.write_bytes(data)
-                        with sqlite3.connect(copy) as db:
+                        with closing(sqlite3.connect(copy)) as db, db:
                             self.assertEqual(db.execute("select n from evidence").fetchone()[0], 123)
                             self.assertEqual(db.execute("pragma integrity_check").fetchone()[0], "ok")
             self.assertNotIn(b"secret token", body)
@@ -75,7 +76,7 @@ class EvidenceBackupTests(unittest.TestCase):
 
     def test_optional_discovery_database_is_included_without_changing_required_sources(self):
         self.create_data()
-        with sqlite3.connect(self.root / 'market_discovery.sqlite') as db:
+        with closing(sqlite3.connect(self.root / 'market_discovery.sqlite')) as db, db:
             db.execute('CREATE TABLE shadow(horizon INTEGER,measured INTEGER)')
             db.execute('INSERT INTO shadow VALUES(900,3)')
         stream, _, manifest = make_archive(self.root)
@@ -100,7 +101,7 @@ class EvidenceBackupTests(unittest.TestCase):
 
     def test_optional_discovery_database_still_rejects_credential_payloads(self):
         self.create_data()
-        with sqlite3.connect(self.root / 'market_discovery.sqlite') as db:
+        with closing(sqlite3.connect(self.root / 'market_discovery.sqlite')) as db, db:
             db.execute('CREATE TABLE test_payload(value TEXT)')
             db.execute('INSERT INTO test_payload VALUES(?)',
                        ('{"access_token":"synthetic_test_credential_1234567890"}',))
@@ -148,11 +149,22 @@ try {
     exit 0
 } catch {
     Write-Output 'ARCHIVE_REJECTED'
-    exit 23
+    # This runner receives only synthetic fixtures. Keep the original failure
+    # visible in CI instead of masking a runtime error as an expected rejection.
+    Write-Output ('POWERSHELL_VERSION: ' + $PSVersionTable.PSVersion.ToString())
+    Write-Output ('ARCHIVE_ERROR_TYPE: ' + $_.Exception.GetType().FullName)
+    Write-Output ('ARCHIVE_ERROR_ID: ' + $_.FullyQualifiedErrorId)
+    Write-Output ('ARCHIVE_ERROR_MESSAGE: ' + $_.Exception.Message)
+    Write-Output ('ARCHIVE_ERROR_STACK: ' + $_.ScriptStackTrace)
+    if ($_.Exception -is [System.Management.Automation.RuntimeException] -and
+        $_.Exception.WasThrownFromThrowStatement) {
+        exit 23
+    }
+    exit 24  # A broken validator must not make a negative fixture pass.
 }
 ''', encoding='utf-8')
         for name in (*EVIDENCE_FILES, *OPTIONAL_EVIDENCE_FILES):
-            with sqlite3.connect(self.root / name) as db:
+            with closing(sqlite3.connect(self.root / name)) as db, db:
                 db.execute('CREATE TABLE evidence(value INTEGER)')
                 db.execute('INSERT INTO evidence VALUES(123)')
 

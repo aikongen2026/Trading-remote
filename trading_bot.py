@@ -900,6 +900,13 @@ class AlpacaRest:
                     key = str(sym).upper()
                     if key in out and isinstance(arr, list):
                         out[key].extend(arr)
+                        if int(limit) > 0 and len(out[key]) > int(limit):
+                            # Keep the same stable timestamp ordering and raw
+                            # duplicates as the final result, but discard older
+                            # rows after each page. Canonicalization/revision
+                            # handling remains in the existing BarsCache path.
+                            out[key].sort(key=lambda row: str(row.get("t") or row.get("timestamp") or ""))
+                            out[key] = out[key][-int(limit):]
 
             if all(len(out.get(sym, [])) >= int(limit) for sym in wanted):
                 break
@@ -991,6 +998,11 @@ class AlpacaRest:
                     key = str(sym).upper()
                     if key in out and isinstance(arr, list):
                         out[key].extend(arr)
+                        if int(limit) > 0 and len(out[key]) > int(limit):
+                            # Match the old final sort/slice without retaining
+                            # every downloaded page while other symbols fill.
+                            out[key].sort(key=lambda row: str(row.get("t") or row.get("timestamp") or ""))
+                            out[key] = out[key][-int(limit):]
             if all(len(out.get(sym, [])) >= int(limit) for sym in wanted):
                 break
             page_token = data.get("next_page_token")

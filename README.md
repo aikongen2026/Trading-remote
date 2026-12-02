@@ -28,6 +28,15 @@ file caps and resource admission remain in force. Local OneDrive ZIP validation
 also accepts the optional market-discovery database while retaining its strict
 allowlist and integrity checks. These code changes do not connect an account.
 
+### Lower transfer and collection overhead
+
+Hidden dashboard/research tabs stop display polling and refresh immediately on
+return; visible refresh intervals and background trading/research continue.
+Chart and market-table responses use the existing private gzip response path,
+preserving all rows and fields. Paginated stock and crypto history retains only
+the requested tail per symbol between pages, preserving the final bars and
+pagination semantics while avoiding a growing history list in memory.
+
 ## Added in 4.19.4: Graf og marked
 
 The dashboard now has a read-only chart overlay with actual Alpaca PAPER
