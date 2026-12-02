@@ -22,7 +22,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -211,33 +211,81 @@ class EventRecorder:
         except Exception as exc:
             self.last_error = type(exc).__name__
 
-    def news_item(self, item: Dict[str, Any], score: float) -> None:
+    def news_item(self, item: Dict[str, Any], score: float, *, canonical_on_stale=False):
+        """Reject stale revisions even after the small in-memory LRU expires.
+
+        Return canonical metadata, False for a stale/unverifiable revision, or
+        None when the optional journal is unavailable. Callers remain usable
+        without a writable journal. Only one indexed row is inspected.
+        """
         from resource_policy import telemetry_allowed
-        if not telemetry_allowed(Path(self.path).parent):
-            return
         try:
+            writable = telemetry_allowed(Path(self.path).parent)
+            item = dict(item)
             article_id = str(item.get("id") or item.get("url") or f"news-{time.time_ns()}")
             syms = [symbol_key(x) for x in (item.get("symbols") or []) if symbol_key(x)]
-            payload = json.dumps(item, ensure_ascii=False, default=str, separators=(",", ":"))
+            revision = parse_ts(item.get("updated_at")) or parse_ts(item.get("created_at"))
             with self.lock, closing(sqlite3.connect(self.path, timeout=5)) as db, db:
-                db.execute(
-                    """INSERT OR REPLACE INTO news
-                    (article_id,created_at,received_at,symbols,source,headline,score,payload)
-                    VALUES(?,?,?,?,?,?,?,?)""",
-                    (
-                        article_id,
-                        str(item.get("created_at") or ""),
-                        iso_now(),
-                        ",".join(syms),
-                        str(item.get("source") or ""),
-                        str(item.get("headline") or "")[:1000],
-                        float(score),
-                        payload,
-                    ),
-                )
-            self.last_write_utc = iso_now()
+                if writable:
+                    db.execute("BEGIN IMMEDIATE")
+                previous = db.execute("SELECT substr(created_at,1,100),substr(received_at,1,100),"
+                                      "substr(payload,1,32769),substr(headline,1,500),"
+                                      "substr(source,1,80),substr(symbols,1,4096) FROM news WHERE article_id=?",
+                                      (article_id,)).fetchone()
+                if previous:
+                    raw = previous[2] or ""
+                    if len(raw) > 32768:
+                        # A legacy full-body row must not cause an unbounded
+                        # Python allocation or an unverified overwrite.
+                        return False
+                    try:
+                        prior_payload = json.loads(raw)
+                    except (TypeError, ValueError):
+                        prior_payload = {}
+                    previous_created = parse_ts(previous[0])
+                    prior_revision = (parse_ts(prior_payload.get("updated_at"))
+                                      if isinstance(prior_payload, dict) else None) or previous_created
+                    if revision is None or (not canonical_on_stale and prior_revision is not None and revision < prior_revision):
+                        return False
+                    if prior_revision is not None and revision <= prior_revision:
+                        # A new process may need to restore this exact revision
+                        # into its empty hot cache. Do not rewrite its journal.
+                        from intelligence_engine import compact_alpaca_news
+                        canonical = dict(prior_payload) if isinstance(prior_payload, dict) else {}
+                        canonical.update(id=article_id, created_at=previous[0], updated_at=prior_revision.isoformat())
+                        canonical.setdefault("headline", previous[3] or "")
+                        canonical.setdefault("source", previous[4] or "")
+                        canonical.setdefault("symbols", (previous[5] or "").split(","))
+                        canonical = compact_alpaca_news(canonical)
+                        if canonical is None:
+                            return False
+                        canonical["last_received_at"] = str(item.get("received_at") or iso_now())
+                        canonical["received_at"] = previous[1] or canonical["received_at"]
+                        return canonical
+                    incoming_created = parse_ts(item.get("created_at"))
+                    if previous_created is not None:
+                        item["created_at"] = min(previous_created, incoming_created or previous_created).isoformat()
+                    previous_received = parse_ts(previous[1])
+                    incoming_received = parse_ts(item.get("received_at")) or utc_now()
+                    if previous_received is not None:
+                        item["last_received_at"] = incoming_received.isoformat()
+                        item["received_at"] = min(previous_received, incoming_received).isoformat()
+                if writable:
+                    payload = json.dumps(item, ensure_ascii=False, default=str, separators=(",", ":"))
+                    db.execute(
+                        """INSERT OR REPLACE INTO news
+                        (article_id,created_at,received_at,symbols,source,headline,score,payload)
+                        VALUES(?,?,?,?,?,?,?,?)""",
+                        (article_id, str(item.get("created_at") or ""), str(item.get("received_at") or iso_now()),
+                         ",".join(syms), str(item.get("source") or ""),
+                         str(item.get("headline") or "")[:1000], float(score), payload),
+                    )
+            if writable:
+                self.last_write_utc = iso_now()
+            return item
         except Exception as exc:
             self.last_error = type(exc).__name__
+            return None
 
     def overnight(self, symbol: str, payload: Dict[str, Any], feed: str) -> None:
         from resource_policy import telemetry_allowed
@@ -318,6 +366,11 @@ def headline_score(item: Dict[str, Any]) -> float:
 
 
 class LiveNews:
+    MAX_SYMBOLS = 512
+    SYMBOL_TTL = 4 * 3600
+    MAX_ARTICLES = 2048
+    ARTICLE_TTL = 48 * 3600
+
     def __init__(self, key: str, secret: str, recorder: Optional[EventRecorder]) -> None:
         self.key = key
         self.secret = secret
@@ -325,6 +378,10 @@ class LiveNews:
         self.stop = threading.Event()
         self.lock = threading.RLock()
         self.by_symbol: Dict[str, Dict[str, Any]] = {}
+        self._articles = OrderedDict()
+        self._thread = None
+        self._socket_lock = threading.Lock()
+        self._socket = None
         self.health: Dict[str, Any] = {
             "state": "STARTING", "last_event_utc": None, "last_error": "", "articles": 0
         }
@@ -342,6 +399,7 @@ class LiveNews:
     def modifier(self, symbol: str) -> float:
         key = symbol_key(symbol)
         with self.lock:
+            self._prune_locked(time.time())
             row = dict(self.by_symbol.get(key) or {})
         if not row:
             return 0.0
@@ -350,33 +408,126 @@ class LiveNews:
         decay = math.exp(-math.log(2.0) * age / (20.0 * 60.0))
         return clamp(sf(row.get("score")) * decay * 0.65, -7.0, 7.0)
 
-    def _consume(self, msg: Dict[str, Any]) -> None:
-        if msg.get("T") != "n":
-            return
-        score = headline_score(msg)
-        syms = [symbol_key(x) for x in (msg.get("symbols") or []) if symbol_key(x)]
-        now = time.time()
+    def _prune_locked(self, now):
+        for symbol in [symbol for symbol, row in self.by_symbol.items()
+                       if now - row["epoch"] > self.SYMBOL_TTL]:
+            self.by_symbol.pop(symbol, None)
+        while len(self.by_symbol) > self.MAX_SYMBOLS:
+            self.by_symbol.pop(min(self.by_symbol, key=lambda symbol: self.by_symbol[symbol]["epoch"]))
+        while self._articles and (len(self._articles) > self.MAX_ARTICLES
+                                  or now-next(iter(self._articles.values()))[2] > self.ARTICLE_TTL):
+            self._articles.popitem(last=False)
+        self.health["cached_symbols"] = len(self.by_symbol)
+
+    def _version_locked(self, article_id):
+        previous = self._articles.get(article_id)
+        resident = [row for row in self.by_symbol.values() if row.get("id") == article_id]
+        if resident:
+            version = max(parse_ts(row["updated_at"]).timestamp() for row in resident)
+            published = min(row["epoch"] for row in resident)
+            if previous:
+                version, published = max(version, previous[0]), min(published, previous[1])
+            previous = (version, published, 0)
+        return previous
+
+    def resolve_article(self, item):
+        """Resolve durable revisions before either local scorer sees a replay."""
         with self.lock:
+            self._prune_locked(time.time())
+            if self.recorder:
+                try:
+                    canonical = self.recorder.news_item(item, headline_score(item), canonical_on_stale=True)
+                except Exception:
+                    canonical = None
+                if canonical is False:
+                    return False
+                if isinstance(canonical, dict):
+                    item = canonical
+            previous = self._version_locked(item["id"])
+            if previous:
+                if parse_ts(item["updated_at"]).timestamp() < previous[0]:
+                    return False
+                item = dict(item)
+                item["created_at"] = datetime.fromtimestamp(
+                    min(parse_ts(item["created_at"]).timestamp(), previous[1]), UTC).isoformat()
+            return item
+
+    def _consume(self, msg: Dict[str, Any], *, transport="stream", record=True) -> bool:
+        if msg.get("T") != "n":
+            return False
+        from intelligence_engine import compact_alpaca_news
+        received = utc_now()
+        item = compact_alpaca_news(msg, received_at=received)
+        if item is None or self.stop.is_set():
+            return False
+        if not record and parse_ts(msg.get("received_at")) is not None:
+            item["received_at"] = parse_ts(msg["received_at"]).isoformat()
+        score = headline_score(item)
+        syms = item["symbols"]
+        now = received.timestamp()
+        published = parse_ts(item["created_at"]).timestamp()
+        revision = parse_ts(item["updated_at"]).timestamp()
+        article_id = item["id"]
+        with self.lock:
+            if self.stop.is_set():
+                return False
+            self._prune_locked(now)
+            previous_version = self._version_locked(article_id)
+            if previous_version and revision <= previous_version[0]:
+                return False
+            if previous_version:
+                published = min(published, previous_version[1])
+                item["created_at"] = datetime.fromtimestamp(published, UTC).isoformat()
+            if self.recorder and record:
+                try:
+                    recorded = self.recorder.news_item(item, score)
+                except Exception:
+                    recorded = None  # An optional recorder cannot stop news.
+                if recorded is False:
+                    return False
+                if isinstance(recorded, dict):
+                    item = recorded
+                    published = parse_ts(item["created_at"]).timestamp()
+                    score = headline_score(item)
+                    syms = item["symbols"]
+            self._articles.pop(article_id, None)
+            self._articles[article_id] = (revision, published, now)
+            # A correction can remove a ticker or change its sentiment. Replace
+            # that article's contribution instead of retaining both versions.
+            for sym in [sym for sym, row in self.by_symbol.items()
+                        if row.get("id") == article_id and sym not in syms]:
+                self.by_symbol.pop(sym, None)
             for sym in syms:
+                if now-published > self.SYMBOL_TTL:
+                    continue
                 prior = self.by_symbol.get(sym)
                 # Keep the strongest fresh event; opposite newer headlines can replace it.
-                if not prior or now - sf(prior.get("epoch")) > 120 or abs(score) >= abs(sf(prior.get("score"))):
+                if (not prior or prior.get("id") == article_id
+                        or (published >= prior["epoch"] and
+                            (published-prior["epoch"] > 120 or abs(score) >= abs(sf(prior.get("score")))))):
                     self.by_symbol[sym] = {
                         "score": score,
-                        "epoch": now,
-                        "headline": str(msg.get("headline") or "")[:240],
-                        "id": msg.get("id"),
+                        "epoch": published,
+                        "headline": item["headline"][:240],
+                        "id": article_id,
+                        "created_at": item["created_at"],
+                        "updated_at": item["updated_at"],
+                        "received_at": item["received_at"],
                     }
-        self.health.update(state="CONNECTED", last_event_utc=iso_now(), last_error="")
-        self.health["articles"] = int(self.health.get("articles", 0)) + 1
-        if self.recorder:
-            self.recorder.news_item(msg, score)
+            self._prune_locked(now)
+            if transport == "stream":
+                self.health.update(state="CONNECTED", last_error="")
+            self.health.update(last_event_utc=received.isoformat(), last_published_utc=item["created_at"],
+                               last_transport=transport, cached_symbols=len(self.by_symbol))
+            self.health["articles"] = int(self.health.get("articles", 0)) + 1
+        return True
 
     def run(self) -> None:
         if websocket is None:
             self.health.update(state="DISABLED", last_error="websocket-client missing")
             return
         url = "wss://stream.data.alpaca.markets/v1beta1/news"
+        from intelligence_engine import alpaca_news_handshake, raise_alpaca_news_stream_error
         denied_until = 0.0
         while not self.stop.is_set():
             if time.time() < denied_until:
@@ -386,20 +537,24 @@ class LiveNews:
             try:
                 self.health["state"] = "CONNECTING"
                 ws = websocket.create_connection(url, timeout=15)
+                with self._socket_lock:
+                    if self.stop.is_set():
+                        break
+                    self._socket = ws
                 ws.send(json.dumps({"action": "auth", "key": self.key, "secret": self.secret}))
-                auth = self._messages(ws.recv())
-                if not any(
-                    (m.get("T") == "success" and str(m.get("msg", "")).lower() == "authenticated")
-                    or (m.get("stream") == "authorization" and (m.get("data") or {}).get("status") == "authorized")
-                    for m in auth
-                ):
-                    raise PermissionError("news websocket authentication not acknowledged")
-                ws.send(json.dumps({"action": "subscribe", "news": ["*"]}))
+                alpaca_news_handshake(ws)
+                if self.stop.is_set():
+                    break
                 self.health.update(state="CONNECTED", last_error="")
                 ws.settimeout(30)
                 while not self.stop.is_set():
                     try:
-                        for msg in self._messages(ws.recv()):
+                        raw = ws.recv()
+                        if not raw:
+                            raise RuntimeError("news_stream_closed")
+                        for msg in self._messages(raw):
+                            if msg.get("T") == "error":
+                                raise_alpaca_news_stream_error(msg)
                             self._consume(msg)
                     except Exception as exc:
                         # A timeout is a keepalive opportunity; other errors reconnect.
@@ -411,21 +566,46 @@ class LiveNews:
                                 pass
                         raise
             except Exception as exc:
+                if self.stop.is_set():
+                    break
                 if isinstance(exc, PermissionError):
                     denied_until = time.time() + 3600
                     self.health.update(state="REST_FALLBACK", last_error="NEWS_PERMISSION_DENIED")
                 else:
                     self.health.update(state="RECONNECTING", last_error=type(exc).__name__)
             finally:
+                with self._socket_lock:
+                    if self._socket is ws:
+                        self._socket = None
                 try:
                     if ws is not None:
-                        ws.close()
+                        ws.close(timeout=1)
                 except Exception:
                     pass
             self.stop.wait(8)
+        self.health["state"] = "STOPPED"
 
     def start(self) -> None:
-        threading.Thread(target=self.run, name="alpaca-news-v49", daemon=True).start()
+        with self._socket_lock:
+            if self.stop.is_set() or (self._thread and self._thread.is_alive()):
+                return
+            self._thread = threading.Thread(target=self.run, name="alpaca-news-v49", daemon=True)
+            self._thread.start()
+
+    def close(self) -> None:
+        with self.lock:
+            self.stop.set()
+        with self._socket_lock:
+            ws = self._socket
+        if ws is not None:
+            try:
+                ws.abort()
+            except Exception:
+                pass
+            try:
+                ws.close(timeout=1)
+            except Exception:
+                pass
 
 
 class CorporateActionGuard:
@@ -698,7 +878,15 @@ class AlpacaEdgeV49:
             })
         self.started = False
         self._patches_installed = False
+        self._shared_news = False
         self.intelligence_instance = None
+
+    def _receive_news(self, article, *, transport):
+        if self.news is not None:
+            self.news._consume(article, transport=transport, record=False)
+
+    def _resolve_news(self, article):
+        return self.news.resolve_article(article) if self.news is not None else article
 
     def install_patches(self) -> None:
         if self._patches_installed:
@@ -810,6 +998,13 @@ class AlpacaEdgeV49:
             orig_record = intelligence_engine.IntelligenceEngine.record_decision
 
             def init_with_edge(obj: Any, *args: Any, **kwargs: Any) -> None:
+                previous = supervisor.intelligence_instance
+                if previous is not None and previous is not obj:
+                    previous.close()
+                # Bound before orig_init starts the only news socket. This also
+                # routes bounded REST recovery through the existing modifier.
+                kwargs["news_sink"] = supervisor._receive_news
+                kwargs["news_resolver"] = supervisor._resolve_news
                 orig_init(obj, *args, **kwargs)
                 supervisor.intelligence_instance = obj
 
@@ -872,6 +1067,7 @@ class AlpacaEdgeV49:
             intelligence_engine.IntelligenceEngine.news_score = news_score_with_stream
             intelligence_engine.IntelligenceEngine.score_symbol = score_symbol_with_guard
             intelligence_engine.IntelligenceEngine.record_decision = record_with_edge
+            self._shared_news = True
         except Exception:
             pass
 
@@ -887,7 +1083,10 @@ class AlpacaEdgeV49:
         self.corporate = CorporateActionGuard(self.http, self.budget, self.state_dir, self.recorder)
         self.session = SessionAuthority(self.http, self.budget, self.recorder, self.trading_base)
         self.overnight = OvernightShadow(self.http, self.budget, self.state_dir, self.recorder)
-        self.news.start()
+        if self._shared_news:
+            self.news.health.update(state="WAITING_FOR_INTELLIGENCE", transport="shared")
+        else:
+            self.news.start()
         self.corporate.start()
         self.session.start()
         self.overnight.start()
@@ -895,11 +1094,18 @@ class AlpacaEdgeV49:
         threading.Thread(target=self._status_loop, name="alpaca-edge-status-v49", daemon=True).start()
 
     def health(self) -> Dict[str, Any]:
+        news_health = dict(self.news.health) if self.news else {"state": "NOT_STARTED"}
+        if self.news and self._shared_news:
+            engine = self.intelligence_instance
+            news_health["transport"] = "shared"
+            if engine is not None:
+                news_health["state"] = ("STOPPED" if engine._stop.is_set() else
+                                        engine.source_health.get("alpaca_news", "STARTING"))
         return {
             "version": "4.10.0-smart-edge",
             "started": self.started,
             "api_budget": self.budget.summary(),
-            "news_stream": dict(self.news.health) if self.news else {"state": "NOT_STARTED"},
+            "news_stream": news_health,
             "corporate_actions": dict(self.corporate.health) if self.corporate else {"state": "NOT_STARTED"},
             "session_authority": dict(self.session.health) if self.session else {"state": "NOT_STARTED"},
             "overnight_shadow": dict(self.overnight.health) if self.overnight else {"state": "NOT_STARTED"},

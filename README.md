@@ -2,6 +2,19 @@ VERSION: 4.5.0-adaptive-edge
 
 # TradingBot Research Edge V4.2
 
+## New in 4.20.1: Shared, bounded Alpaca news
+
+The integrated bot uses one Alpaca news connection for the existing intelligence
+and Edge consumers. The modifier cache has size and age limits; duplicate or
+revised articles retain their original publication time. REST recovery and
+periodic reconciliation remain available without a second news socket. Stream
+shutdown closes its connection, and optional consumer failures are isolated.
+
+The accompanying [Alpaca data review](docs/ALPACA_DATA_REVIEW.md) documents free
+data options, PAPER interpretation and further improvements that require separate
+correctness work. This release keeps the current execution mode, position/risk
+rules and data subscriptions.
+
 ## New in 4.20.0: Broader PAPER market discovery
 
 **Botens marked** adds a filterable IEX stock/ETF catalog, bounded background
