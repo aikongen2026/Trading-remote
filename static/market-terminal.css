@@ -1,0 +1,86 @@
+/* Scoped market workspace; existing dashboard and trading controls keep their layout. */
+#mtOverlay[hidden],#mtOverlay [hidden]{display:none!important}
+#mtOverlay{position:fixed;inset:0;z-index:20000;background:rgba(1,7,14,.86);backdrop-filter:blur(9px);padding:16px;display:flex;align-items:center;justify-content:center;color:#dfeaf5;font-family:Inter,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-align:left;box-sizing:border-box}
+#mtOverlay *{box-sizing:border-box}
+#mtOverlay .mtPanel{width:min(1640px,100%);height:min(1100px,calc(100dvh - 32px));display:flex;flex-direction:column;background:#09121e;border:1px solid #25485c;border-radius:14px;box-shadow:0 16px 90px #000b,0 0 0 1px #1cc3d811;overflow:hidden}
+#mtOverlay:fullscreen{padding:0;background:#09121e}
+#mtOverlay:fullscreen .mtPanel{width:100%;height:100dvh;border-radius:0;border:0}
+#mtOverlay h2,#mtOverlay h3,#mtOverlay p{margin:0}
+#mtOverlay h2{font-size:19px;line-height:1.35;font-weight:700;letter-spacing:-.3px;color:#edf6ff}
+#mtOverlay h3{font-size:14px;font-weight:650;color:#e2eef9}
+#mtOverlay a{color:#6dd7ef;text-decoration:none;font-size:12px;white-space:nowrap}
+#mtOverlay a:hover{text-decoration:underline}
+#mtOverlay button,#mtOverlay select,#mtOverlay input{font:inherit;letter-spacing:normal;line-height:1.35;box-shadow:none;text-shadow:none;margin:0;min-width:0;max-width:100%}
+#mtOverlay button,#mtOverlay select{color:#d6e4f2;background:#111f2e;border:1px solid #2b4153;border-radius:6px;padding:7px 11px;font-size:12px;font-weight:550;cursor:pointer;width:auto;min-height:34px;white-space:nowrap}
+#mtOverlay button:hover,#mtOverlay select:hover{background:#193044;border-color:#468196}
+#mtOverlay button:disabled{opacity:.5;cursor:wait}
+#mtOverlay button:focus-visible,#mtOverlay a:focus-visible,#mtOverlay input:focus-visible,#mtOverlay select:focus-visible,#mtOverlay summary:focus-visible{outline:2px solid #55cee9;outline-offset:3px}
+#mtOverlay input[type=text],#mtOverlay input[type=search],#mtOverlay input:not([type]){background:#07111c;border:1px solid #2b4153;border-radius:6px;color:#e4f2fc;padding:8px 10px;font-size:13px;width:100%;min-height:34px}
+#mtOverlay input[type=checkbox]{width:14px;height:14px;min-height:0;padding:0;margin:0 5px 0 0;accent-color:#32bacc;vertical-align:middle;cursor:pointer}
+#mtOverlay .mtHeader{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid #203346;background:linear-gradient(115deg,#0d2234,#0a1420 65%);flex:none}
+#mtOverlay .mtEyebrow{font-size:9px;letter-spacing:1.6px;font-weight:750;color:#4fd4d4;margin-bottom:4px}
+#mtOverlay .mtHeaderActions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+#mtOverlay .mtHeaderActions #mtFullscreen,#mtOverlay .mtClose{font-size:20px;line-height:1;padding:7px 10px;min-width:36px}
+#mtOverlay .mtClose{background:transparent;border-color:transparent;color:#9aafc2}
+#mtOverlay .mtWorkspace{display:flex;flex-direction:column;min-height:0;flex:1}
+#mtOverlay .mtToolbar{display:flex;gap:13px;align-items:flex-end;flex-wrap:wrap;padding:11px 18px;border-bottom:1px solid #203346;flex:none;background:#0d1723}
+#mtOverlay .mtToolbar>label{font-size:10px;display:grid;gap:4px;color:#91a8bd}
+#mtOverlay .mtToolbar .mtSymbolLabel{width:130px}
+#mtOverlay .mtToolbar #mtSymbol{font-weight:700;font-size:14px;text-transform:uppercase}
+#mtOverlay .mtToolbar select{height:35px}
+#mtOverlay .mtToolbar>a{align-self:center;margin-left:auto}
+#mtOverlay .mtIndicators{display:flex;gap:11px;align-items:center;flex-wrap:wrap;min-height:35px}
+#mtOverlay .mtIndicators label{font-size:11px;color:#b9cbdc;white-space:nowrap;cursor:pointer}
+#mtOverlay .mtGrid{display:grid;grid-template-columns:minmax(0,1fr) 300px;flex:1;min-height:0;overflow:hidden}
+#mtOverlay .mtCharts{display:flex;flex-direction:column;min-height:0;min-width:0;overflow:auto;background:#09121e;padding:8px 0 0}
+#mtOverlay .mtStatus{font-size:11px;color:#9bb3c9;padding:2px 14px;line-height:1.45;min-height:20px;flex:none}
+#mtOverlay .mtOhlc{font-size:11px;line-height:1.5;min-height:24px;font-variant-numeric:tabular-nums;color:#bfd3e4;padding:2px 14px;flex:none}
+#mtOverlay .mtPriceWrap{position:relative;min-height:320px;flex:1 0 320px}
+#mtOverlay .mtPriceChart{position:absolute;inset:0;width:100%;height:100%;min-height:320px}
+/* LWC lays out canvases in its own table. Do not inherit the dashboard's
+   1020px data-table minimum or cell borders into that layout. */
+#mtOverlay .mtPriceChart table,#mtOverlay .mtIndicatorChart table{min-width:0;border:0;border-collapse:collapse;border-spacing:0;table-layout:auto}
+#mtOverlay .mtPriceChart td,#mtOverlay .mtIndicatorChart td,#mtOverlay .mtPriceChart tr,#mtOverlay .mtIndicatorChart tr{padding:0;border:0;background:transparent;box-shadow:none}
+#mtOverlay .mtChartEmpty{position:absolute;inset:20px 75px 25px 20px;display:flex;align-items:center;justify-content:center;text-align:center;background:#09121ef2;border:1px dashed #2d4353;border-radius:8px;padding:22px;color:#b0c7d8;font-size:13px;z-index:4;pointer-events:none;line-height:1.6}
+#mtOverlay .mtIndicatorChart{height:120px;min-height:120px;flex:0 0 120px;border-top:1px solid #1b2b3b;position:relative}
+#mtOverlay #mtMacdChart{height:140px;min-height:140px;flex-basis:140px}
+#mtOverlay .mtIndicatorChart::after{content:attr(data-indicator);position:absolute;top:8px;left:14px;z-index:2;pointer-events:none;font-size:10px;color:#9db0c8;font-weight:600;letter-spacing:.4px}
+#mtOverlay .mtChartFoot{display:flex;align-items:center;gap:14px;justify-content:space-between;flex-wrap:wrap;border-top:1px solid #203346;padding:7px 14px;font-size:10px;color:#91a8bd;flex:none}
+#mtOverlay .mtChartFoot a{font-size:10px}
+#mtOverlay .mtBuyDot{color:#34d5a3;margin-right:3px}
+#mtOverlay .mtSellDot{color:#f27583;margin-left:10px;margin-right:3px}
+#mtOverlay .mtSource{font-size:10px;color:#8fa7bd;line-height:1.5;padding:3px 14px;flex:none}
+#mtOverlay .mtWarnings{font-size:11px;color:#e8bc77;line-height:1.5;padding:3px 14px;flex:none;white-space:pre-line}
+#mtOverlay .mtWarnings:empty{display:none}
+#mtOverlay .mtTrades{margin:8px 14px 12px;background:#0c1826;border:1px solid #22394e;border-radius:7px;flex:none}
+#mtOverlay .mtTrades summary{font-size:11px;padding:10px 12px;cursor:pointer;line-height:1.5;font-weight:600;color:#c2d4e4}
+#mtOverlay .mtTradeScroll{max-height:210px;overflow:auto}
+#mtOverlay .mtTrades table{width:100%;min-width:0;border-collapse:collapse;font-size:11px;font-variant-numeric:tabular-nums;table-layout:auto}
+#mtOverlay .mtTrades th,#mtOverlay .mtTrades td{padding:7px 10px;white-space:nowrap;text-align:left;border-bottom:1px solid #1b2d40;background:transparent;box-shadow:none}
+#mtOverlay .mtTrades th{font-size:9px;font-weight:600;text-transform:uppercase;color:#8fa8bc}
+#mtOverlay .mtSidebar{min-height:0;overflow:auto;display:flex;flex-direction:column;gap:10px;border-left:1px solid #26394c;background:#0d1927;padding:14px 12px}
+#mtOverlay .mtSidebarHead p{font-size:10px;color:#809bb4;margin-top:3px}
+#mtOverlay .mtFilterRow{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+#mtOverlay .mtFilterRow select{width:100%;font-size:10px;padding:7px 5px}
+#mtOverlay .mtWatchlist{overflow:auto;min-height:130px;flex:1;border-top:1px solid #203449;border-bottom:1px solid #203449;padding:4px 0}
+#mtOverlay .mtWatchlist button{width:100%;display:block;white-space:normal;text-align:left;border:1px solid transparent;border-radius:5px;padding:10px 8px;background:transparent;margin:2px 0;min-height:51px;font-variant-numeric:tabular-nums}
+#mtOverlay .mtWatchlist button:hover{background:#132b3c}
+#mtOverlay .mtWatchlist button[aria-pressed=true],#mtOverlay .mtWatchlist button.active,#mtOverlay .mtWatchlist .mtSelected{border-color:#2684a3;background:#103044}
+#mtOverlay .mtWatchlist button strong{font-size:12px;color:#dcedfa}
+#mtOverlay .mtWatchlist button small{font-size:10px;color:#92adc3;line-height:1.5}
+#mtOverlay .mtWatchRow{display:flex;justify-content:space-between;align-items:center;gap:8px}
+#mtOverlay .mtWatchMeta{display:flex;justify-content:space-between;gap:8px;margin-top:4px;font-size:10px;color:#8fa8bf}
+#mtOverlay .mtPositive,#mtOverlay .pos{color:#3cdda7}
+#mtOverlay .mtNegative,#mtOverlay .neg{color:#f77d88}
+#mtOverlay .mtMuted{color:#8ba4b9}
+#mtOverlay .mtPosition{font-size:11px;line-height:1.7;background:#091420;border:1px solid #253b50;border-radius:7px;padding:11px;white-space:pre-line;min-height:72px}
+#mtOverlay .mtPositionLine{display:flex;justify-content:space-between;gap:8px}
+#mtOverlay .mtSmallNote{font-size:10px;color:#819bb2;line-height:1.5}
+#mtOverlay .mtFooter{font-size:9px;color:#7590a7;letter-spacing:.3px;padding:7px 18px;background:#0a1521;border-top:1px solid #213548;flex:none}
+#mtOverlay .mtExternalPanel{padding:16px 18px;display:flex;flex-direction:column;gap:12px;flex:1;min-height:0}
+#mtOverlay .mtExternalIntro{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex:none}
+#mtOverlay .mtExternalIntro p{font-size:11px;line-height:1.5;color:#a3b8ca;max-width:800px;margin-top:5px}
+#mtOverlay .mtExternalHost{flex:1;min-height:350px;width:100%;background:#0c1723;border:1px solid #20354a;border-radius:8px;overflow:hidden}
+#mtOverlay .mtExternalHost iframe{border:0;width:100%;height:100%;min-height:350px}
+@media(max-width:1000px){#mtOverlay .mtToolbar{gap:9px;padding:9px 12px}#mtOverlay .mtGrid{grid-template-columns:minmax(0,1fr) 240px}#mtOverlay .mtIndicators{gap:7px}#mtOverlay .mtToolbar>a{margin-left:0}#mtOverlay .mtChartFoot{justify-content:flex-start;gap:7px 16px}}
+@media(max-width:720px){#mtOverlay{padding:0}#mtOverlay .mtPanel{height:100dvh;border-radius:0;border:0}#mtOverlay .mtHeader{padding:11px 12px}#mtOverlay h2{font-size:16px}#mtOverlay .mtEyebrow{font-size:8px;letter-spacing:.9px}#mtOverlay .mtHeaderActions{gap:4px}#mtOverlay .mtHeaderActions button{font-size:10px;padding:6px 8px}#mtOverlay .mtHeaderActions #mtFullscreen{display:none}#mtOverlay .mtGrid{display:flex;flex-direction:column;overflow:auto}#mtOverlay .mtCharts{overflow:visible;flex:none;min-height:500px}#mtOverlay .mtPriceWrap{height:340px;flex:none}#mtOverlay .mtSidebar{overflow:visible;border-left:0;border-top:1px solid #26394c;flex:none}#mtOverlay .mtWatchlist{max-height:240px;min-height:120px;flex:none}#mtOverlay .mtIndicators{order:3;width:100%;min-height:24px;gap:13px}#mtOverlay .mtToolbar .mtSymbolLabel{width:110px}#mtOverlay .mtToolbar>a{font-size:10px;margin-left:auto}#mtOverlay .mtToolbar button{font-size:10px}#mtOverlay .mtExternalIntro{flex-direction:column}#mtOverlay .mtExternalPanel{padding:12px}#mtOverlay .mtFooter{font-size:8px;padding:5px 12px}}

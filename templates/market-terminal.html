@@ -1,0 +1,70 @@
+<link rel="stylesheet" href="/static/market-terminal.css?v={{ build_id }}">
+<section id="mtOverlay" class="mtOverlay" role="dialog" aria-modal="true" aria-labelledby="mtTitle" hidden>
+  <div class="mtPanel">
+    <header class="mtHeader">
+      <div><div class="mtEyebrow">MARKED · ALPACA PAPER</div><h2 id="mtTitle">Graf og markedsoversikt</h2></div>
+      <div class="mtHeaderActions">
+        <button id="mtExternal" type="button" aria-expanded="false">TradingView screener</button>
+        <button id="mtFullscreen" type="button" title="Vis grafpanelet i fullskjerm" aria-label="Fullskjerm">⛶</button>
+        <button id="mtClose" type="button" class="mtClose" aria-label="Lukk grafpanelet">✕</button>
+      </div>
+    </header>
+    <div id="mtChartWorkspace" class="mtWorkspace">
+      <div class="mtToolbar">
+        <label class="mtSymbolLabel">Symbol<input id="mtSymbol" list="mtSymbolOptions" value="SPY" maxlength="20" autocomplete="off" spellcheck="false" aria-label="Velg aksje, ETF eller kryptopar"><datalist id="mtSymbolOptions"></datalist></label>
+        <label>Intervall<select id="mtInterval" aria-label="Tidsintervall per lysestake"><option value="1m">1 min</option><option value="5m" selected>5 min</option><option value="15m">15 min</option><option value="1h">1 time</option><option value="1d">1 dag</option></select></label>
+        <div class="mtIndicators" role="group" aria-label="Indikatorer">
+          <label><input id="mtSma" type="checkbox" checked>SMA 20 / 50</label>
+          <label><input id="mtBands" type="checkbox">Bollinger</label>
+          <label><input id="mtRsi" type="checkbox" checked>RSI 14</label>
+          <label><input id="mtMacd" type="checkbox">MACD</label>
+        </div>
+        <button id="mtRefresh" type="button">↻ Oppdater</button>
+        <a id="mtTradingView" href="https://www.tradingview.com/chart/?symbol=AMEX%3ASPY" target="_blank" rel="noopener noreferrer">Åpne i TradingView ↗</a>
+      </div>
+      <div class="mtGrid">
+        <main class="mtCharts">
+          <div id="mtStatus" class="mtStatus" role="status" aria-live="polite">Velg et symbol for å hente kursgrafen.</div>
+          <div id="mtOhlc" class="mtOhlc">Kurs · åpning · høy · lav · slutt · volum</div>
+          <div class="mtPriceWrap">
+            <div id="mtPriceChart" class="mtPriceChart" aria-label="Kursgraf med faktiske kjøp og salg"></div>
+            <div id="mtChartEmpty" class="mtChartEmpty">Henter kursdata …</div>
+          </div>
+          <div id="mtRsiChart" class="mtIndicatorChart" data-indicator="RSI 14" aria-label="Relativ styrkeindeks"></div>
+          <div id="mtMacdChart" class="mtIndicatorChart" data-indicator="MACD 12 / 26 / 9" aria-label="MACD" hidden></div>
+          <div class="mtChartFoot">
+            <span><span class="mtBuyDot">▲</span> Utført kjøp <span class="mtSellDot">▼</span> Utført salg</span>
+            <span>Klokkeslett: Oslo · Beløp: USD</span>
+            <a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noopener noreferrer">Charts by TradingView Lightweight Charts™</a>
+          </div>
+          <p id="mtSource" class="mtSource"></p>
+          <p id="mtWarnings" class="mtWarnings" role="status"></p>
+          <details class="mtTrades">
+            <summary>Utførte handler i grafperioden <span id="mtCount"></span></summary>
+            <div class="mtTradeScroll"><table><thead><tr><th>Tidspunkt</th><th>Side</th><th>Antall</th><th>Pris · USD</th></tr></thead><tbody id="mtFills"></tbody></table></div>
+          </details>
+        </main>
+        <aside class="mtSidebar" aria-label="Observasjonsliste og posisjon">
+          <div class="mtSidebarHead"><h3>Observasjonsliste</h3><p>Symbolene appen følger</p></div>
+          <input id="mtSearch" type="search" placeholder="Søk symbol …" aria-label="Søk i observasjonslisten" autocomplete="off">
+          <div class="mtFilterRow">
+            <select id="mtFilter" aria-label="Filtrer observasjonslisten"><option value="all">Alle</option><option value="stocks">Aksjer / ETF</option><option value="crypto">Krypto</option><option value="positions">Åpne posisjoner</option></select>
+            <select id="mtSort" aria-label="Sorter observasjonslisten"><option value="results">Resultater først</option><option value="score">Høyest score</option><option value="spread">Lavest spread</option><option value="symbol">A–Å</option></select>
+          </div>
+          <div id="mtWatchlist" class="mtWatchlist" aria-label="Velg symbol"></div>
+          <div id="mtPosition" class="mtPosition" aria-live="polite"></div>
+          <p class="mtSmallNote">Filtrene endrer visningen. Handelsmotorens valg og risikogrenser styres som før.</p>
+        </aside>
+      </div>
+    </div>
+    <section id="mtExternalPanel" class="mtExternalPanel" hidden aria-label="TradingView markedsoversikt">
+      <div class="mtExternalIntro"><div><h3>TradingView screener</h3><p>Ekstern markedsoversikt med TradingViews egne data og filtre. Denne visningen er separat fra botens Alpaca-historikk.</p></div><a href="https://www.tradingview.com/screener/" target="_blank" rel="noopener noreferrer">Åpne hele screeneren ↗</a></div>
+      <div id="mtExternalHost" class="mtExternalHost"></div>
+      <a class="mtWidgetAttribution" href="https://www.tradingview.com/screener/" target="_blank" rel="noopener noreferrer">Stock Screener by TradingView</a>
+      <p id="mtExternalStatus" class="mtSource" role="status">Lastes når du åpner denne fanen.</p>
+    </section>
+    <footer class="mtFooter">Analysevisning · Markørene viser utførte handler · PAPER / SIM</footer>
+  </div>
+</section>
+<script src="/static/market-terminal.js?v={{ build_id }}"></script>
+<script src="/static/market-screener.js?v={{ build_id }}"></script>

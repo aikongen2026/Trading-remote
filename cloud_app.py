@@ -66,6 +66,22 @@ import hmac
 # Install monkey-patches before the engine constructs AlpacaRest / IntelligenceEngine.
 # The sidecar itself starts only after persistent state has been restored.
 ALPACA_EDGE = install_v49(trading_bot)
+app.extensions['market_chart_api_budget'] = ALPACA_EDGE.budget.summary
+
+
+def market_chart_live_bars(symbol):
+    """Reuse bounded minute bars from the existing stream; no new subscription."""
+    intelligence = ALPACA_EDGE.intelligence_instance
+    if intelligence is None:
+        return []
+    key = str(symbol).upper().replace('/', '').replace('-', '')
+    with intelligence.lock:
+        rows = [dict(row) for row in intelligence.stream_bar_history.get(key, ())]
+    feed = 'crypto' if '/' in str(symbol) else str(getattr(intelligence.cfg, 'stock_feed', 'iex'))
+    return {'source': 'alpaca_' + feed + '_stream', 'bars': rows[-600:]}
+
+
+app.extensions['market_chart_live_bars'] = market_chart_live_bars
 RENDER_USAGE_GUARD = RenderUsageGuard(trading_bot.STATE_DIR)
 SAXO_SIM = SaxoSimEngine(trading_bot.STATE_DIR)
 register_saxo_oauth(app, SAXO_SIM)

@@ -35,6 +35,7 @@ STATE_DIR.mkdir(parents=True, exist_ok=True)
 CONTROL_PATH = STATE_DIR / "control.json"
 STATUS_PATH = STATE_DIR / "status.json"
 VERSION_PATH = HERE / "VERSION.txt"
+MARKET_TERMINAL_HTML = (HERE / "templates" / "market-terminal.html").read_text(encoding="utf-8")
 from app_version import runtime_version
 BOT_VERSION = runtime_version()
 BUILD_ID = os.getenv("RENDER_GIT_COMMIT", "local")[:12]
@@ -2493,6 +2494,7 @@ HTML = r"""\n<!doctype html>
     <div class="navActions">
       <div class="systemBox"><span id="liveDot" class="dot"></span><div><div class="sysLabel">SYSTEM</div><div id="liveText" class="sysValue">KOBLER TIL</div></div></div>
       <button id="installBtn" class="btn ghost" onclick="installApp()">⇩ Installer app</button>
+      <button class="btn ghost" type="button" onclick="openMarketTerminal()">▥ Graf og marked</button>
       <a class="btn ghost" href="/logout">↪ Logg ut</a>
     </div>
   </header>
@@ -2858,7 +2860,8 @@ function renderSymbols(s,pnlMeta){
     const marketBadge='<span class="marketBadge '+String(x.market||'').toLowerCase()+'">'+safeHtml(x.market||'-')+'</span>';
     const action=String(x.action||'NONE');
     const actionClass=/BUY|ENTRY|SUBMIT|FILLED/.test(action)?'pos':/SELL|EXIT|STOP|LOSS|ERROR|RECONCILE/.test(action)?'neg':'';
-    tr.innerHTML=`<td>${marketBadge}</td><td><b class="symName">${safeHtml(sym)}</b></td><td>${fmt(x.price)}</td><td>${fmt(x.bid)}</td><td>${fmt(x.ask)}</td><td>${x.debug?.spread_bps??'-'}</td><td class="edgeCell">${edge}</td><td><b>${x.debug?.intel_score??'-'}</b></td><td>${sig}</td><td>${x.pos_qty??0}</td><td>${fmt(x.avg_entry)}</td><td class="${actionClass}">${safeHtml(action)}</td><td class="symbolPnlCell">${helper?helper.render(x.pnl):'<span class="symbolPnlUnknown">Venter på resultatvisning</span>'}</td><td class="neg">${safeHtml(x.error||'')}</td>`;
+    tr.innerHTML=`<td>${marketBadge}</td><td><button type="button" class="filterBtn symName" data-chart-symbol="${safeHtml(sym)}" title="Åpne kursgraf">${safeHtml(sym)}</button></td><td>${fmt(x.price)}</td><td>${fmt(x.bid)}</td><td>${fmt(x.ask)}</td><td>${x.debug?.spread_bps??'-'}</td><td class="edgeCell">${edge}</td><td><b>${x.debug?.intel_score??'-'}</b></td><td>${sig}</td><td>${x.pos_qty??0}</td><td>${fmt(x.avg_entry)}</td><td class="${actionClass}">${safeHtml(action)}</td><td class="symbolPnlCell">${helper?helper.render(x.pnl):'<span class="symbolPnlUnknown">Venter på resultatvisning</span>'}</td><td class="neg">${safeHtml(x.error||'')}</td>`;
+    tr.querySelector('[data-chart-symbol]')?.addEventListener('click',()=>window.openMarketTerminal?.(sym));
     b.appendChild(tr);
   });
   const count=document.getElementById('symbolResultCount');if(count)count.textContent='('+resultCount+')';
@@ -2880,7 +2883,7 @@ document.getElementById('st_strategy').textContent=(currentStrategy===selectedSt
   const select=document.getElementById('strategySel');
   const saved=s.selected_strategy_mode||s.strategy_mode||'scalp';
   if(['scalp','hype','trend','cross'].includes(saved))select.value=saved;
-}document.getElementById('paperTests').style.display=s.paper===false?'none':'block';selectedControl(s);const aepPanel=document.getElementById('aepProtection');if(aepPanel)aepPanel.style.display=unmanaged.AEP?.protection_status==='NO_STOP_ORDER'?'block':'none';const ab=document.getElementById('authBanner');if(unverified.length){ab.className='banner bad';ab.textContent='ADVARSEL: '+unverified.map(sym=>sym+' ('+String(unmanaged[sym]?.protection_status||'ukjent')+')').join(', ')+'. Posisjonen styres ikke automatisk av boten. Sjekk Alpaca PAPER; ingen ordre er lagt inn.';}else if(unmanagedSymbols.length){ab.className='banner warn';ab.textContent='Manuell PAPER-posisjon (ikke automatisk forvaltet): '+unmanagedSymbols.join(', ')+'. Synlig stopordre er registrert, men boten forvalter den ikke.';}else if(s.auth_ok===false){ab.className='banner bad';ab.textContent='Alpaca avviser API-nøklene.'}else if(live&&cr.render&&cr.always_on_expected===false){ab.className='banner warn';ab.textContent='Trading kjører, men Render FREE kan sovne når dashboardet lukkes. Oppgrader Compute til 0.5c-512mb for ekte 24/7.'}else if(live){ab.className='banner good';ab.textContent=running?'Motor ONLINE – trading er STARTET.':'Motor ONLINE – trading er STOPPET/PAUSET.'}else{ab.className='banner warn';ab.textContent='Motoren starter eller restarter…'}renderSymbols(s.symbols||{},s.symbol_pnl);renderOrders(s.orders||[]);const lo=(s.orders||[])[0]?.id||'-';document.getElementById('lastOrderId').textContent=lo}catch(e){document.getElementById('liveDot').className='dot bad';document.getElementById('liveText').textContent='OFFLINE'}}
+}document.getElementById('paperTests').style.display=s.paper===false?'none':'block';selectedControl(s);const aepPanel=document.getElementById('aepProtection');if(aepPanel)aepPanel.style.display=unmanaged.AEP?.protection_status==='NO_STOP_ORDER'?'block':'none';const ab=document.getElementById('authBanner');if(unverified.length){ab.className='banner bad';ab.textContent='ADVARSEL: '+unverified.map(sym=>sym+' ('+String(unmanaged[sym]?.protection_status||'ukjent')+')').join(', ')+'. Posisjonen styres ikke automatisk av boten. Sjekk Alpaca PAPER; ingen ordre er lagt inn.';}else if(unmanagedSymbols.length){ab.className='banner warn';ab.textContent='Manuell PAPER-posisjon (ikke automatisk forvaltet): '+unmanagedSymbols.join(', ')+'. Synlig stopordre er registrert, men boten forvalter den ikke.';}else if(s.auth_ok===false){ab.className='banner bad';ab.textContent='Alpaca avviser API-nøklene.'}else if(live&&cr.render&&cr.always_on_expected===false){ab.className='banner warn';ab.textContent='Trading kjører, men Render FREE kan sovne når dashboardet lukkes. Oppgrader Compute til 0.5c-512mb for ekte 24/7.'}else if(live){ab.className='banner good';ab.textContent=running?'Motor ONLINE – trading er STARTET.':'Motor ONLINE – trading er STOPPET/PAUSET.'}else{ab.className='banner warn';ab.textContent='Motoren starter eller restarter…'}renderSymbols(s.symbols||{},s.symbol_pnl);if(window.TradingMarketTerminal)window.TradingMarketTerminal.updateStatus(s);renderOrders(s.orders||[]);const lo=(s.orders||[])[0]?.id||'-';document.getElementById('lastOrderId').textContent=lo}catch(e){document.getElementById('liveDot').className='dot bad';document.getElementById('liveText').textContent='OFFLINE'}}
 async function refreshLoop(){await refresh(false);setTimeout(refreshLoop,dashboardRefreshMs)}refreshLoop();
 </script><script src="/static/paper-research.js"></script><script src="/static/report-download.js?v={{ build_id }}"></script></body></html>\n"""
 
@@ -2890,7 +2893,7 @@ def home():
     # Dashboard HTML contains modern JavaScript/CSS braces. Serving it directly
     # avoids Jinja interpreting client-side syntax while still substituting the
     # two server values the page needs. Login remains a normal Jinja template.
-    page = HTML.replace("{{ bot_version }}", str(BOT_VERSION)).replace("{{ build_id }}", str(BUILD_ID))
+    page = HTML.replace("</body>", MARKET_TERMINAL_HTML + "</body>").replace("{{ bot_version }}", str(BOT_VERSION)).replace("{{ build_id }}", str(BUILD_ID))
     return Response(page, mimetype="text/html")
 
 
@@ -3285,6 +3288,20 @@ def api_test_sell_all():
 # These routes use the same authentication middleware and origin validation.
 from research_routes import register_research
 register_research(app, STATE_DIR, safe_read_json, _aep_same_origin_request)
+
+from market_chart import register_market_chart
+
+def _market_chart_api():
+    # Construct lazily, after cloud_app installs the shared API-budget wrapper.
+    from trading_bot import AlpacaRest, load_cfg
+    return AlpacaRest(load_cfg())
+
+
+register_market_chart(
+    app, STATE_DIR, safe_read_json, api_factory=_market_chart_api,
+    live_bars_provider=lambda symbol: app.extensions.get("market_chart_live_bars", lambda _: [])(symbol),
+    api_budget_provider=lambda: app.extensions.get("market_chart_api_budget", lambda: {})(),
+)
 
 if __name__ == "__main__":
     host = os.getenv("DASHBOARD_BIND", "127.0.0.1")
