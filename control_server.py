@@ -2647,7 +2647,16 @@ HTML = r"""\n<!doctype html>
       </details>
     </section>
 
-    <section class="card tableCard sectionSpace">
+    <section class="card tableCard sectionSpace" aria-label="Enkel resultatoversikt">
+    <div class="simpleResults">
+      <div class="simpleResultsHeading"><div><h2>💰 Slik går det med aksjene</h2><p>Faktiske kjøp og salg på Alpaca PAPER-kontoen · siste 7 dager · USD</p></div><span class="simplePaperTag">PAPER – ikke ekte penger</span></div>
+      <div class="simpleTotals" id="simpleTotals" aria-live="polite"><div class="simpleLoading">Henter verifiserte resultater…</div></div>
+      <div class="simpleResultsTitle"><h3>Hvilke aksjer tjener eller taper penger?</h3><span>Grønt = gevinst · rødt = tap</span></div>
+      <div id="simpleBars" class="simpleBars" aria-live="polite"><p>Venter på handelsdata …</p></div>
+      <p class="simpleResultsFoot" id="simpleResultsFoot">Dette er kontoens resultater, inkludert eventuelle manuelle handler. Åpne posisjoner vises separat. Ikke en lønnsomhetsprognose.</p>
+    </div>
+    <details class="simpleAdvanced" id="simpleAdvanced">
+      <summary>Vis tekniske detaljer, alle kurser og ordredata</summary>
     <div class="tableHead">
       <div class="tableTitle"><span class="titleIcon">≋</span><div><h2>Symboler / Posisjoner</h2><div class="sub">Live marked, edge og handling</div></div></div>
       <div class="filterArea">
@@ -2664,6 +2673,7 @@ HTML = r"""\n<!doctype html>
     <p id="symbolPnlStatus" class="symbolPnlStatus" role="status">Venter på handelshistorikk…</p>
     <div class="tableWrap"><table class="symbolsTable" aria-describedby="symbolPnlNote"><thead><tr><th>Marked</th><th>Symbol</th><th>Pris</th><th>Bid</th><th>Ask</th><th>Spread bps</th><th>Edge</th><th>Score</th><th>Signal</th><th>Pos</th><th>Avg</th><th>Handling</th><th class="symbolPnlHeader">Gevinst/tap · USD</th><th>Feil</th></tr></thead><tbody id="tblSymbols"></tbody></table></div>
     <p id="symbolFilterEmpty" class="symbolFilterEmpty" role="status" hidden></p>
+    </details>
   </section>
 
   <details class="ordersDetails">
@@ -2674,6 +2684,8 @@ HTML = r"""\n<!doctype html>
 </div>
 <script src="/static/world-intelligence.js?v={{ build_id }}"></script>
 <script src="/static/symbol-pnl.js?v={{ build_id }}"></script>
+<script src="/static/simple-results.js?v={{ build_id }}"></script>
+<link rel="stylesheet" href="/static/simple-results.css?v={{ build_id }}">
 <script>
 let installPrompt=null, alertsEnabled=false,symbolFilter='results';
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();installPrompt=e;document.getElementById('installBtn').style.display='inline-block';});
@@ -2844,6 +2856,7 @@ function filterSymbols(){
   if(empty){empty.hidden=visible>0;empty.textContent=q?'Ingen symboler passer søket og valgt filter.':symbolFilter==='results'?'Ingen salgsresultater eller åpne posisjoner vises ennå. Se historikkstatusen over, eller velg Alle for markedssymbolene.':symbolFilter==='active'?'Ingen åpne posisjoner i denne visningen.':'Ingen symboler i valgt visning.'}
 }
 function renderSymbols(s,pnlMeta){
+  if(window.TradingSimpleResults)window.TradingSimpleResults.update(s,pnlMeta,Date.now());
   const helper=window.TradingSymbolPnl;
   const pnlStatus=document.getElementById('symbolPnlStatus');
   if(pnlStatus)pnlStatus.textContent=helper?helper.status(pnlMeta):'Venter på resultatvisning';
