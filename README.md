@@ -2,6 +2,13 @@ VERSION: 4.5.0-adaptive-edge
 
 # TradingBot Research Edge V4.2
 
+## New in 4.19.4: Graf og marked
+
+The dashboard now has a read-only chart overlay with actual Alpaca PAPER
+executions, indicators and a watchlist, plus an optional TradingView screener.
+Open **Graf og marked** or click a symbol. See
+[market terminal behavior and data limits](docs/MARKET_TERMINAL.md).
+
 Remote Alpaca paper-trading bot med enkelt PC/mobil-dashboard, intelligence/expected-value-lag og ny ordrekoordinator.
 
 V4.2 beholder V4/V4.1-funksjonene og legger særlig til:
