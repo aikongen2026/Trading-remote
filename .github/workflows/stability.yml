@@ -14,6 +14,7 @@ jobs:
       - run: python -m unittest saxo_oauth_test saxo_oauth_flow_test -v
       - run: node sw_test.js
       - run: node symbol_pnl_test.js
+      - run: node simple_results_test.js
       - run: node report_download_test.js
       - run: node dashboard_polling_test.js
       - run: node market_terminal_test.js
