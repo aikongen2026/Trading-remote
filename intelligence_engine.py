@@ -97,6 +97,72 @@ def normalize_symbol(s: str) -> str:
     return str(s or "").upper().replace("/", "").replace("-", "").strip()
 
 
+def compact_alpaca_news(message, *, received_at=None):
+    """Keep bounded article metadata and publisher time, never a recovery time.
+
+    Both local consumers use this shape. Full HTML, images and arbitrary provider
+    fields are deliberately excluded from the hot cache and the news journal.
+    """
+    if not isinstance(message, dict):
+        return None
+    received = received_at or utc_now()
+    created = parse_ts(message.get("created_at"))
+    updated = parse_ts(message.get("updated_at")) if message.get("updated_at") else created
+    if (created is None or updated is None
+            or not -120 <= (received-created).total_seconds() <= 48*3600
+            or updated < created or updated > received+timedelta(seconds=120)):
+        return None
+    headline = str(message.get("headline") or "")[:500].strip()
+    if not headline:
+        return None
+    url = str(message.get("url") or "")[:2048]
+    article_id = message.get("id")
+    if article_id is None or str(article_id).strip() == "":
+        article_id = "derived:"+hashlib.sha256((url or headline).encode()).hexdigest()
+    symbols = message.get("symbols")
+    symbols = symbols if isinstance(symbols, (list, tuple)) else []
+    return {"T": "n", "id": str(article_id)[:128], "headline": headline,
+            "summary": str(message.get("summary") or "")[:1000], "url": url,
+            "symbols": list(dict.fromkeys(normalize_symbol(s)[:32] for s in symbols[:128]
+                                          if isinstance(s, str) and normalize_symbol(s))),
+            "source": str(message.get("source") or "")[:80],
+            "created_at": created.isoformat(), "updated_at": updated.isoformat(),
+            "received_at": received.isoformat()}
+
+
+def raise_alpaca_news_stream_error(message):
+    code = message.get("code")
+    error = (PermissionError("news_stream_access_denied") if code in {401, 402, 409}
+             else RuntimeError("news_stream_provider_error"))
+    error.provider_code = code if isinstance(code, int) else None
+    raise error
+
+
+def alpaca_news_handshake(ws):
+    """Connected, authenticated and subscribed are separate provider states."""
+    for stage in ("authenticated", "subscribed"):
+        if stage == "subscribed":
+            ws.send(json.dumps({"action": "subscribe", "news": ["*"]}))
+        confirmed = False
+        for _ in range(6):
+            raw = ws.recv()
+            messages = json.loads(raw) if raw else []
+            for message in messages if isinstance(messages, list) else [messages]:
+                if not isinstance(message, dict):
+                    continue
+                if message.get("T") == "error":
+                    raise_alpaca_news_stream_error(message)
+                confirmed |= ((stage == "authenticated" and message.get("T") == "success"
+                               and message.get("msg") == "authenticated")
+                              or (stage == "subscribed" and message.get("T") == "subscription"
+                                  and "*" in (message.get("news") or [])))
+            if confirmed:
+                break
+        if not confirmed:
+            error = PermissionError if stage == "authenticated" else RuntimeError
+            raise error("news_stream_"+stage+"_not_confirmed")
+
+
 # ---- Market groups / impact graph -------------------------------------------------
 TECH = {
     "AAPL", "MSFT", "NVDA", "AMD", "AVGO", "AMZN", "META", "GOOGL", "GOOG", "TSLA",
@@ -235,6 +301,7 @@ class NewsItem:
     importance: float = 1.0
     received_at: str = ""
     market_observation: Dict[str, Any] = None
+    updated_at: str = ""
 
     def __post_init__(self) -> None:
         if self.symbols is None:
@@ -395,7 +462,7 @@ class SignalJournal:
             self.last_error = type(exc).__name__
 
 class IntelligenceEngine:
-    def __init__(self, api: Any, cfg: Any, state_dir: str, stock_symbols: Iterable[str], crypto_symbols: Iterable[str]) -> None:
+    def __init__(self, api: Any, cfg: Any, state_dir: str, stock_symbols: Iterable[str], crypto_symbols: Iterable[str], *, news_sink=None, news_resolver=None) -> None:
         self.api = api
         self.cfg = cfg
         self.state_dir = state_dir
@@ -495,6 +562,13 @@ class IntelligenceEngine:
         self.sec_company_names: Dict[str, str] = {}
         self.sec_map_loaded_ts = 0.0
         self._news_reconnect_after = 0.0
+        self._alpaca_news_sink = news_sink
+        self._alpaca_news_resolver = news_resolver
+        self._news_delivery_lock = threading.RLock()
+        self._news_socket_lock = threading.Lock()
+        self._news_socket = None
+        self._news_stream_confirmed_at = 0.0
+        self._news_stream_live_at = 0.0
         self._news_thread: Optional[threading.Thread] = None
         self._stock_thread: Optional[threading.Thread] = None
         self._crypto_thread: Optional[threading.Thread] = None
@@ -504,7 +578,20 @@ class IntelligenceEngine:
         self._start_market_streams()
 
     def close(self) -> None:
-        self._stop.set()
+        with self._news_delivery_lock:
+            self._stop.set()
+        with self._news_socket_lock:
+            ws = self._news_socket
+        if ws is not None:
+            try:
+                ws.abort()
+            except Exception:
+                pass
+            try:
+                ws.close(timeout=1)
+            except Exception:
+                pass
+        self.source_health["alpaca_news"] = "STOPPED"
 
     # -------------------- persistence --------------------
     @property
@@ -590,7 +677,8 @@ class IntelligenceEngine:
         return hashlib.sha1(raw).hexdigest()
 
     def ingest(self, source: str, headline: str, summary: str = "", url: str = "", symbols: Optional[List[str]] = None,
-               ts: Optional[str] = None, raw_id: Any = None, recompute: bool = True) -> bool:
+               ts: Optional[str] = None, raw_id: Any = None, recompute: bool = True,
+               *, updated_at: Optional[str] = None, received_at: Optional[str] = None) -> bool:
         headline = re.sub(r"\s+", " ", html.unescape(headline or "")).strip()
         summary = re.sub(r"\s+", " ", html.unescape(summary or "")).strip()
         if not headline:
@@ -604,9 +692,14 @@ class IntelligenceEngine:
         uid = self._uid(source, headline, url, raw_id)
         now = time.time()
         with self.lock:
+            previous = next((item for item in self.items if item.uid == uid), None) if source == "alpaca" else None
+            revision = parse_ts(updated_at) if updated_at else parsed
+            replacing = previous is not None and revision is not None
+            if replacing and revision <= (parse_ts(previous.updated_at) or parse_ts(previous.ts)):
+                return False
             # A syndicated copy must not amplify the same item across sources.
             title_key = "title:" + origin(source, url) + ":" + hashlib.sha1(re.sub(r"[^\w]+", " ", headline.casefold()).strip().encode()).hexdigest()
-            if uid in self.seen or title_key in self.seen:
+            if not replacing and (uid in self.seen or title_key in self.seen):
                 return False
             self.seen[uid] = now
             self.seen[title_key] = now
@@ -617,20 +710,31 @@ class IntelligenceEngine:
                 self.seen = dict(recent[-4000:])
 
             base, risk, category, importance = self._classify_text(headline, summary, source)
+            if replacing:
+                # A revision replaces the old evidence; it is not a second story
+                # and cannot turn the original publication into a fresh event.
+                ts = min(parsed, parse_ts(previous.ts)).isoformat()
             item = NewsItem(
-                uid=uid, received_at=utc_now().isoformat(),
+                uid=uid, received_at=received_at or utc_now().isoformat(),
                 ts=ts or utc_now().isoformat(), source=source, headline=headline, summary=summary,
                 url=url, symbols=[normalize_symbol(s) for s in (symbols or []) if s],
                 base_score=base, risk=risk, category=category, importance=importance,
+                updated_at=revision.isoformat() if source == "alpaca" and revision else "",
             )
             # Capture only quotes that were actually available on receipt.
             # Missing first-observation prices remain explicitly unavailable.
             item.market_observation = {}
+            receipt = parse_ts(item.received_at)
+            current_receipt = receipt is not None and abs((utc_now()-receipt).total_seconds()) <= 30
             for key in {normalize_symbol(s) for s in (symbols or [])} | {"XLE", "SPY", "BTCUSD", "ETHUSD"}:
                 quote = self.live_quotes.get(key) or {}
                 when = parse_ts(quote.get("ts"))
-                if when and 0 <= (utc_now()-when).total_seconds() <= 30:
+                if current_receipt and when and 0 <= (utc_now()-when).total_seconds() <= 30:
                     item.market_observation[key] = {k: quote.get(k) for k in ("bid", "ask", "ts", "market")}
+            if replacing:
+                item.received_at = previous.received_at
+                item.market_observation = previous.market_observation
+                self.items.remove(previous)
             self.items.appendleft(item)
             newest = max(self.items, key=lambda x: x.ts)
             self.last_headline = newest.headline[:240]
@@ -811,6 +915,48 @@ class IntelligenceEngine:
             self.global_risk = clamp(max(risk_peak, abs(self.global_sentiment) * 1.2), 0, 100)
 
     # -------------------- Alpaca news stream + REST fallback --------------------
+    def _ingest_alpaca_news(self, messages, *, transport):
+        """Fan out one transport locally, serializing stream/REST revisions."""
+        received = utc_now()
+        compact = [row for message in messages[:50]
+                   if (row := compact_alpaca_news(message, received_at=received)) is not None]
+        accepted = 0
+        with self._news_delivery_lock:
+            for row in sorted(compact, key=lambda item: item["created_at"]):
+                if self._stop.is_set():
+                    break
+                if callable(self._alpaca_news_resolver):
+                    try:
+                        resolved = self._alpaca_news_resolver(row)
+                    except Exception as exc:
+                        self.source_health["alpaca_news_resolver"] = "ERR:"+type(exc).__name__
+                        resolved = None
+                    if resolved is False:
+                        continue
+                    if isinstance(resolved, dict):
+                        row.update(resolved)
+                accepted += int(self.ingest("alpaca", row["headline"], row["summary"], row["url"],
+                                            row["symbols"], row["created_at"], row["id"], recompute=False,
+                                            updated_at=row["updated_at"], received_at=row["received_at"]))
+                if callable(self._alpaca_news_sink):
+                    try:
+                        self._alpaca_news_sink(row, transport=transport)
+                    except Exception as exc:
+                        # The additional score/journal must not break the main
+                        # news source or take ownership of its socket.
+                        self.source_health["alpaca_news_sink"] = "ERR:"+type(exc).__name__
+            if accepted:
+                self._recompute_news_scores()
+        rows = [{"source": "alpaca", "ts": row["created_at"], "headline": row["headline"]}
+                for row in compact]
+        return rows, accepted
+
+    def _news_rest_interval(self):
+        # Quiet streams are legitimate. Lack of an acknowledged/lively stream
+        # restores bounded polling instead of trusting CONNECTED indefinitely.
+        live = self._news_stream_confirmed_at and 0 <= time.time()-self._news_stream_live_at <= 120
+        return max(300.0, self.rest_news_interval) if live else self.rest_news_interval
+
     def _start_news_stream(self) -> None:
         if websocket is None:
             self.source_health["alpaca_news"] = "REST_FALLBACK"
@@ -834,7 +980,15 @@ class IntelligenceEngine:
                     f"APCA-API-SECRET-KEY: {self.cfg.secret}",
                 ]
                 ws = websocket.create_connection(url, header=headers, timeout=20)
+                with self._news_socket_lock:
+                    if self._stop.is_set():
+                        break
+                    self._news_socket = ws
                 self._news_stream_handshake(ws)
+                if self._stop.is_set():
+                    break
+                self._news_stream_confirmed_at = time.time()
+                self._news_stream_live_at = self._news_stream_confirmed_at
                 self.source_health["alpaca_news"] = "CONNECTED"
                 with self.lock:
                     self.source_diagnostics["alpaca_news"]["state"] = "CONNECTED_WAITING_DATA"
@@ -842,11 +996,12 @@ class IntelligenceEngine:
                 while not self._stop.is_set():
                     try:
                         raw = ws.recv()
-                    except Exception:
-                        # keepalive timeout -> reconnect cleanly
-                        break
-                    if not raw:
+                    except websocket.WebSocketTimeoutException:
+                        ws.ping()
                         continue
+                    if not raw:
+                        raise RuntimeError("news_stream_closed")
+                    self._news_stream_live_at = time.time()
                     msgs = json.loads(raw)
                     if isinstance(msgs, dict):
                         msgs = [msgs]
@@ -857,14 +1012,12 @@ class IntelligenceEngine:
                             self._raise_news_stream_error(m)
                         if m.get("T") != "n":
                             continue
-                        row = {"source": "alpaca", "headline": str(m.get("headline") or ""),
-                               "summary": str(m.get("summary") or ""), "url": str(m.get("url") or ""),
-                               "symbols": list(m.get("symbols") or []), "raw_id": m.get("id"),
-                               "ts": str(m.get("created_at") or m.get("updated_at") or "")}
-                        accepted = self._ingest_rows([row])
-                        self._source_success("alpaca_news", [row], accepted)
+                        rows, accepted = self._ingest_alpaca_news([m], transport="stream")
+                        self._source_success("alpaca_news", rows, accepted)
                 self.source_health["alpaca_news"] = "RECONNECTING"
             except Exception as exc:
+                if self._stop.is_set():
+                    break
                 # Unavailable news entitlements are not fixed by reconnecting every 10s.
                 if isinstance(exc, PermissionError):
                     self._news_reconnect_after = time.time() + 3600
@@ -874,76 +1027,51 @@ class IntelligenceEngine:
                 self._source_failure("alpaca_news", exc,
                                      self._news_reconnect_after if isinstance(exc, PermissionError) else time.time()+10)
             finally:
+                self._news_stream_confirmed_at = 0.0
+                with self._news_socket_lock:
+                    if self._news_socket is ws:
+                        self._news_socket = None
                 try:
                     if ws:
-                        ws.close()
+                        ws.close(timeout=1)
                 except Exception:
                     pass
             self._stop.wait(10)
-
     def _news_stream_handshake(self, ws) -> None:
         """A socket connection alone is not news authentication or subscription."""
-        authenticated = False
-        for _ in range(6):
-            raw = ws.recv()
-            messages = json.loads(raw) if raw else []
-            messages = messages if isinstance(messages, list) else [messages]
-            for message in messages:
-                if not isinstance(message, dict):
-                    continue
-                if message.get("T") == "error":
-                    self._raise_news_stream_error(message)
-                if message.get("T") == "success" and message.get("msg") == "authenticated":
-                    authenticated = True
-            if authenticated:
-                break
-        if not authenticated:
-            raise PermissionError("news_stream_auth_not_confirmed")
-        ws.send(json.dumps({"action": "subscribe", "news": ["*"]}))
-        for _ in range(6):
-            raw = ws.recv()
-            messages = json.loads(raw) if raw else []
-            messages = messages if isinstance(messages, list) else [messages]
-            for message in messages:
-                if not isinstance(message, dict):
-                    continue
-                if message.get("T") == "error":
-                    self._raise_news_stream_error(message)
-                if message.get("T") == "subscription" and message.get("news"):
-                    return
-        raise RuntimeError("news_stream_subscription_not_confirmed")
+        alpaca_news_handshake(ws)
 
     @staticmethod
     def _raise_news_stream_error(message) -> None:
         # 401/402 are authentication failures; 409 is insufficient entitlement.
         # Server errors and connection limits must not receive the one-hour
         # permission cooldown used for credentials/subscription failures.
-        code = message.get("code")
-        error = PermissionError("news_stream_access_denied") if code in {401, 402, 409} else RuntimeError("news_stream_provider_error")
-        error.provider_code = code if isinstance(code, int) else None
-        raise error
+        raise_alpaca_news_stream_error(message)
 
     def _poll_alpaca_news(self) -> None:
+        if self._stop.is_set():
+            return
         self._source_attempt("alpaca_news_rest")
         try:
             data = self.api._req(
                 "GET", f"{self.cfg.data_base}/v1beta1/news",
-                params={"sort": "desc", "limit": 50, "include_content": "false"},
+                params={"sort": "desc", "limit": 50, "include_content": "false",
+                        "start": (utc_now()-timedelta(hours=48)).isoformat()},
                 timeout=(4, 15),
             ) or {}
+            if self._stop.is_set():
+                return
             arr = data.get("news")
             if not isinstance(arr, list):
                 raise ValueError("alpaca_invalid_news_response")
-            rows = [{"source": "alpaca", "headline": str(m.get("headline") or ""),
-                     "summary": str(m.get("summary") or ""), "url": str(m.get("url") or ""),
-                     "symbols": list(m.get("symbols") or []), "raw_id": m.get("id"),
-                     "ts": str(m.get("created_at") or m.get("updated_at") or "")}
-                    for m in arr[:50] if isinstance(m, dict)]
-            if rows and not any(parse_ts(row["ts"]) for row in rows):
+            rows, n = self._ingest_alpaca_news(arr, transport="rest")
+            if arr and not rows:
                 raise ValueError("alpaca_news_no_valid_publication_dates")
-            n = self._ingest_rows(rows)
             self.source_health["alpaca_news_rest"] = f"OK:{n}"
             self._source_success("alpaca_news_rest", rows, n)
+            with self.lock:
+                self.source_diagnostics["alpaca_news_rest"]["history_complete"] = not bool(data.get("next_page_token"))
+                self.source_diagnostics["alpaca_news_rest"]["page_limit"] = 50
             if not self.source_health.get("alpaca_news", "").startswith("CONNECTED"):
                 self.source_health["alpaca_news"] = f"REST_OK:{n}"
         except Exception as exc:
@@ -1787,7 +1915,7 @@ class IntelligenceEngine:
         now = time.time()
         self._schedule_external_news(now)
         due = (
-            now - self.last_run["alpaca_rest"] >= self.rest_news_interval
+            now - self.last_run["alpaca_rest"] >= self._news_rest_interval()
             or now - self.last_run["calendar"] >= self.calendar_interval
             or now - self.last_run["regime"] >= self.regime_interval
             or now - self.last_run["factors"] >= self.factor_interval
@@ -1864,7 +1992,7 @@ class IntelligenceEngine:
 
     def _refresh_due_blocking(self) -> None:
         now = time.time()
-        if now - self.last_run["alpaca_rest"] >= self.rest_news_interval:
+        if now - self.last_run["alpaca_rest"] >= self._news_rest_interval():
             self.last_run["alpaca_rest"] = now
             self._poll_alpaca_news()
         if now - self.last_run["calendar"] >= self.calendar_interval:
