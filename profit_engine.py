@@ -14,9 +14,11 @@ The goal is to reduce low-quality turnover, not to guarantee profits.
 from __future__ import annotations
 
 import math
+import copy
 import os
 import sqlite3
 import time
+import threading
 from contextlib import closing
 import statistics
 from dataclasses import dataclass, asdict, field
@@ -276,11 +278,33 @@ class ProfitEngine:
         # Reuse the V3 journal so an upgrade preserves existing learning history.
         self.db_path = os.path.join(state_dir, "learning_v3.sqlite")
         self.calibrator = OutcomeCalibrator(self.db_path)
+        self._summary_lock = threading.Lock()
+        self._summary_cache = {}
 
     def calibration_summary(self, market: str = "STOCK") -> Dict[str, Any]:
+        """Cached display-only diagnostics; order calibration stays independent."""
+        key = str(market).upper()
+        with self._summary_lock:
+            cached = self._summary_cache.get(key)
+            if cached and time.monotonic() - cached[0] < 60:
+                return copy.deepcopy(cached[1])
+            out = self._build_calibration_summary(key)
+            out["refresh_interval_sec"] = 60
+            if not out.get("error"):
+                out["asof"] = datetime.now(timezone.utc).isoformat()
+                # Normal callers use only STOCK and CRYPTO. Keep the public
+                # helper bounded even if a caller supplies arbitrary markets.
+                if key not in self._summary_cache and len(self._summary_cache) >= 8:
+                    oldest = min(self._summary_cache, key=lambda k: self._summary_cache[k][0])
+                    self._summary_cache.pop(oldest)
+                self._summary_cache[key] = (time.monotonic(), copy.deepcopy(out))
+            return out
+
+    def _build_calibration_summary(self, market: str) -> Dict[str, Any]:
         """Reliability snapshot for the probability model using 15m outcomes."""
         out: Dict[str, Any] = {"samples": 0, "brier": None, "buckets": []}
         if not os.path.exists(self.db_path):
+            out["error"] = "journal_unavailable"
             return out
         try:
             with closing(sqlite3.connect(self.db_path, timeout=2)) as db, db:

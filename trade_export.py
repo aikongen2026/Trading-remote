@@ -24,16 +24,20 @@ import time
 import tempfile
 import zipfile
 from collections import Counter
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Tuple, Optional
 
 import trading_bot
+from report_streaming import (ReportStore, DiskRows, OrderMap, FieldCounts, journal_rows, runtime_evidence,
+                              broker_evidence, timestamp as report_timestamp)
 
 SENSITIVE_KEYS = {
     "alpaca_key", "alpaca_secret", "apca_api_key_id", "apca_api_secret_key",
     "dashboard_password", "dashboard_secret_key", "password", "secret",
     "api_key", "api_secret", "authorization",
+    "access_token", "refresh_token", "client_secret",
 }
 
 
@@ -113,10 +117,11 @@ def _rows_to_csv(rows: Iterable[Dict[str, Any]]) -> str:
     return sio.getvalue()
 
 
-def _fetch_orders(api: Any, since: datetime, max_records: int = 50000, until: datetime | None = None) -> List[Dict[str, Any]]:
+def _fetch_orders(api: Any, since: datetime, max_records: int = 50000, until: datetime | None = None, *, _store=None) -> List[Dict[str, Any]]:
     """Page orders by timestamp window, independent of undocumented order-id cursors."""
-    out: List[Dict[str, Any]] = []
+    out = _store.rows("orders") if _store else []
     seen = set()
+    record_count = 0
     cursor_until = until or _now()
     for _ in range(240):
         params: Dict[str, Any] = {
@@ -137,14 +142,20 @@ def _fetch_orders(api: Any, since: datetime, max_records: int = 50000, until: da
             if dt is None or dt < since or dt > (until or cursor_until):
                 continue
             oid = str(row.get("id") or "")
-            if oid and oid in seen:
+            if not _store and oid and oid in seen:
                 continue
-            if oid:
+            if not _store and oid:
                 seen.add(oid)
-            out.append(row); added += 1
+            if _store:
+                inserted = int(out.append(row, identity=oid or None))
+                added += inserted
+                record_count += inserted
+            else:
+                out.append(row); added += 1
+                record_count += 1
             if oldest is None or dt < oldest:
                 oldest = dt
-            if len(out) >= max_records:
+            if record_count >= max_records:
                 raise RuntimeError("Order history incomplete: record limit reached")
         if len(page) < 500 or oldest is None:
             break
@@ -156,12 +167,16 @@ def _fetch_orders(api: Any, since: datetime, max_records: int = 50000, until: da
             break
     else:
         raise RuntimeError("Order history incomplete: page limit reached")
+    if _store:
+        _store.db.commit()
+        return out.select(order="stamp DESC,seq")
     return sorted(out, key=lambda x: str(x.get("submitted_at") or x.get("created_at") or ""), reverse=True)
 
 
-def _fetch_activities(api: Any, since: datetime, until: datetime, max_records: int = 50000) -> List[Dict[str, Any]]:
-    out: List[Dict[str, Any]] = []
+def _fetch_activities(api: Any, since: datetime, until: datetime, max_records: int = 50000, *, _store=None) -> List[Dict[str, Any]]:
+    out = _store.rows("activities") if _store else []
     seen = set()
+    record_count = 0
     token: str | None = None
     for _ in range(600):
         params: Dict[str, Any] = {
@@ -178,15 +193,19 @@ def _fetch_activities(api: Any, since: datetime, until: datetime, max_records: i
             if not isinstance(row, dict):
                 continue
             rid = str(row.get("id") or "")
-            if rid and rid in seen:
+            if not _store and rid and rid in seen:
                 continue
-            if rid:
+            if not _store and rid:
                 seen.add(rid)
             dt = _parse_ts(row.get("transaction_time") or row.get("created_at") or row.get("date"))
             if dt is not None and not (since <= dt <= until):
                 continue
-            out.append(row)
-            if len(out) >= max_records:
+            if _store:
+                record_count += int(out.append(row, identity=rid or None))
+            else:
+                out.append(row)
+                record_count += 1
+            if record_count >= max_records:
                 raise RuntimeError("Activity history incomplete: record limit reached")
         if len(page) < 100:
             break
@@ -197,6 +216,8 @@ def _fetch_activities(api: Any, since: datetime, until: datetime, max_records: i
         token = next_token
     else:
         raise RuntimeError("Activity history incomplete: page limit reached")
+    if _store:
+        _store.db.commit()
     return out
 
 
@@ -223,7 +244,11 @@ def _portfolio_rows(history: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 def _read_json(path: Path, default: Any) -> Any:
     try:
+        if path.stat().st_size > 2 * 1024 * 1024:
+            raise RuntimeError("REPORT_ROW_TOO_LARGE")
         return json.loads(path.read_text(encoding="utf-8"))
+    except (RuntimeError, MemoryError):
+        raise
     except Exception:
         return default
 
@@ -247,6 +272,8 @@ def _learning_rows(state_dir: Path, since: datetime, until: datetime | None = No
 
 def _trade_ledger(fills: List[Dict[str, Any]], coverage: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """FIFO long-only fill ledger; retain explicit evidence of unmatched inventory."""
+    if isinstance(fills, DiskRows):
+        return _disk_trade_ledger(fills, coverage)
     from collections import defaultdict, deque
     lots = defaultdict(deque)
     rows: List[Dict[str, Any]] = []
@@ -310,6 +337,63 @@ def _trade_ledger(fills: List[Dict[str, Any]], coverage: Optional[Dict[str, Any]
     return rows
 
 
+def _disk_trade_ledger(fills, coverage=None):
+    """FIFO on the private spool, including unclosed lots and deduplication."""
+    store = fills.store
+    db = store.db
+    db.execute("DELETE FROM fifo_lots")
+    db.execute("DELETE FROM fill_ids")
+    db.execute("DELETE FROM report_rows WHERE collection='trade_ledger'")
+    rows = store.rows("trade_ledger")
+    unmatched = Counter()
+    unmatched_count = invalid = duplicates = 0
+    for fill in fills.select(order="stamp,seq"):
+        dt = _parse_ts(fill.get("transaction_time") or fill.get("date"))
+        sym = str(fill.get("symbol") or "").upper()
+        side = str(fill.get("side") or "").lower()
+        qty, price = _num(fill.get("qty")), _num(fill.get("price"))
+        if not dt or not sym or side not in {"buy", "sell"} or qty <= 0 or price <= 0:
+            invalid += 1
+            continue
+        identity = str(fill.get("id") or "")
+        if identity and not db.execute("INSERT OR IGNORE INTO fill_ids VALUES(?)", (identity,)).rowcount:
+            duplicates += 1
+            continue
+        ts = _iso(dt)
+        if side == "buy":
+            db.execute("INSERT INTO fifo_lots(symbol,qty,price,ts,order_id) VALUES(?,?,?,?,?)",
+                       (sym, qty, price, ts, str(fill.get("order_id") or "")))
+            continue
+        remain = qty
+        while remain > 1e-12:
+            lot = db.execute("SELECT seq,qty,price,ts,order_id FROM fifo_lots WHERE symbol=? ORDER BY seq LIMIT 1", (sym,)).fetchone()
+            if lot is None:
+                break
+            seq, available, entry_price, entry_time, entry_order = lot
+            take = min(remain, available)
+            rows.append({"symbol": sym, "qty": take, "entry_time": entry_time, "entry_price": entry_price,
+                         "exit_time": ts, "exit_price": price, "hold_sec": (dt-_parse_ts(entry_time)).total_seconds(),
+                         "gross_pnl_usd": round((price-entry_price)*take, 6),
+                         "gross_return_pct": round((price/entry_price-1)*100, 6),
+                         "entry_order_id": entry_order, "exit_order_id": str(fill.get("order_id") or "")})
+            remain -= take
+            if available-take <= 1e-12:
+                db.execute("DELETE FROM fifo_lots WHERE seq=?", (seq,))
+            else:
+                db.execute("UPDATE fifo_lots SET qty=? WHERE seq=?", (available-take, seq))
+        if remain > 1e-12:
+            unmatched[sym] += remain
+            unmatched_count += 1
+    if coverage is not None:
+        coverage.update(unmatched_sell_fills=unmatched_count,
+                        unmatched_sell_qty_by_symbol=dict(unmatched),
+                        unclosed_buy_qty_by_symbol=dict(db.execute("SELECT symbol,SUM(qty) FROM fifo_lots GROUP BY symbol")),
+                        invalid_fill_rows=invalid, duplicate_fill_ids=duplicates,
+                        inventory_caveat="Long-only FIFO; pre-window inventory and short sales cannot be reconstructed from this window.")
+    db.commit()
+    return rows
+
+
 def realized_winning_trades(api: Any, days: int, max_items: int = 50) -> Dict[str, Any]:
     """Return actual profitable FIFO round-trip legs closed in the selected window.
 
@@ -325,7 +409,8 @@ def realized_winning_trades(api: Any, days: int, max_items: int = 50) -> Dict[st
     # were opened before the selected 1/3/7-day result window.
     history_start = now - timedelta(days=30)
     activities = _fetch_activities(api, history_start, now)
-    fills = [x for x in activities if str(x.get("activity_type") or x.get("type") or "").upper() == "FILL"]
+    fills = (activities.select("UPPER(event_kind)='FILL'") if isinstance(activities, DiskRows) else
+             [x for x in activities if str(x.get("activity_type") or x.get("type") or "").upper() == "FILL"])
     coverage: Dict[str, Any] = {}
     ledger = _trade_ledger(fills, coverage)
     closed: List[Dict[str, Any]] = []
@@ -355,11 +440,13 @@ def realized_winning_trades(api: Any, days: int, max_items: int = 50) -> Dict[st
 def _summary(days: int, orders: List[Dict[str, Any]], activities: List[Dict[str, Any]], decisions: List[Dict[str, Any]], portfolio_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     order_status = Counter(str(x.get("status") or "unknown") for x in orders)
     activity_types = Counter(str(x.get("activity_type") or x.get("type") or "unknown") for x in activities)
-    fills = [x for x in activities if str(x.get("activity_type") or x.get("type") or "").upper() == "FILL"]
+    fills = (activities.select("UPPER(event_kind)='FILL'") if isinstance(activities, DiskRows) else
+             [x for x in activities if str(x.get("activity_type") or x.get("type") or "").upper() == "FILL"])
     buy_fills = sum(1 for x in fills if str(x.get("side") or "").lower() == "buy")
     sell_fills = sum(1 for x in fills if str(x.get("side") or "").lower() == "sell")
     canceled_zero = sum(1 for x in orders if str(x.get("status") or "").lower() == "canceled" and float(x.get("filled_qty") or 0) == 0)
-    action_counts = Counter(str(x.get("action") or "") for x in decisions if x.get("action") is not None)
+    action_counts = (FieldCounts(decisions, "$.action") if isinstance(decisions, DiskRows) else
+                     Counter(str(x.get("action") or "") for x in decisions if x.get("action") is not None))
     start_eq = end_eq = None
     for r in portfolio_rows:
         try:
@@ -380,7 +467,7 @@ def _summary(days: int, orders: List[Dict[str, Any]], activities: List[Dict[str,
         "sell_fill_events": sell_fills,
         "canceled_orders_with_zero_fill": canceled_zero,
         "bot_decisions": len(decisions),
-        "decision_action_counts": dict(action_counts),
+        "decision_action_counts": action_counts if isinstance(action_counts, FieldCounts) else dict(action_counts),
         "portfolio_equity_start": start_eq,
         "portfolio_equity_end": end_eq,
         "portfolio_equity_change": (end_eq - start_eq) if start_eq is not None and end_eq is not None else None,
@@ -390,6 +477,8 @@ def _summary(days: int, orders: List[Dict[str, Any]], activities: List[Dict[str,
 
 def _csv_compatible_rows(rows, *, inplace=False):
     keys = {str(key) for row in rows for key in row}
+    if isinstance(rows, DiskRows):
+        return rows.converted(lambda row: {key: str(_cell(row.get(key))) for key in keys})
     converted = rows if inplace else []
     for row in rows:
         values = {key: str(_cell(row.get(key))) for key in keys}
@@ -403,7 +492,7 @@ def _csv_compatible_rows(rows, *, inplace=False):
 
 def _json_chunks(value: Any):
     """Sanitize while encoding, without copying the entire evidence payload."""
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         yield "{"
         separator = ""
         for key, item in value.items():
@@ -417,7 +506,7 @@ def _json_chunks(value: Any):
             yield from _json_chunks(item)
             separator = ","
         yield "}"
-    elif isinstance(value, (list, tuple)):
+    elif isinstance(value, (list, tuple, DiskRows)):
         yield "["
         for index, item in enumerate(value):
             if index:
@@ -435,7 +524,8 @@ def _write_json_member(archive, name, value):
 
 
 def _write_csv_member(archive, name, rows):
-    rows = [r for r in rows if isinstance(r, dict)]
+    if not isinstance(rows, DiskRows):
+        rows = [r for r in rows if isinstance(r, dict)]
     if not rows:
         archive.writestr(name, "")
         return
@@ -454,7 +544,7 @@ def _write_csv_member(archive, name, rows):
                 writer.writerow({key: _cell(row.get(key)) for key in keys})
 
 
-def _collect_analysis_data(days, state_dir, bot_version, api=None):
+def _collect_analysis_data(days, state_dir, bot_version, api=None, *, store=None):
     days = max(1, min(30, int(days)))
     now = _now()
     since = now - timedelta(days=days)
@@ -468,23 +558,31 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None):
     try:
         account_raw = api.account()
     except Exception as exc:
+        if isinstance(exc, MemoryError):
+            raise
         account_raw = {}; errors.append(f"account: {exc}")
     try:
         positions = api.positions()
         if not isinstance(positions, list): positions = []
     except Exception as exc:
+        if isinstance(exc, MemoryError):
+            raise
         positions = []; errors.append(f"positions: {exc}")
     try:
-        orders = _fetch_orders(api, since, until=now)
+        orders = _fetch_orders(api, since, until=now, _store=store)
     except Exception as exc:
+        if isinstance(exc, MemoryError) or str(exc).startswith(("REPORT_", "MEMORY_STATUS_UNAVAILABLE")):
+            raise
         orders = []; errors.append(f"orders: {exc}")
     try:
-        activities = _fetch_activities(api, since, now)
+        activities = _fetch_activities(api, since, now, _store=store)
     except Exception as exc:
+        if isinstance(exc, MemoryError) or str(exc).startswith(("REPORT_", "MEMORY_STATUS_UNAVAILABLE")):
+            raise
         activities = []; errors.append(f"activities: {exc}")
     # Bracket exits may fill during this range although created before it.
-    known_ids=set(_flatten_order_map(orders))
-    missing_ids=sorted({str(a.get("order_id")) for a in activities if a.get("order_id")} - known_ids)
+    order_index = _flatten_order_map(orders)
+    missing_ids=sorted({str(a.get("order_id")) for a in activities if a.get("order_id") and str(a["order_id"]) not in order_index})
     if len(missing_ids)>1000:
         errors.append("Order detail lookup incomplete: over 1000 missing orders")
     for oid in missing_ids[:1000]:
@@ -493,15 +591,21 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None):
             if isinstance(order,dict) and order.get("id"): orders.append(order)
             else: errors.append("Missing order detail: " + oid)
         except Exception as exc:
+            if isinstance(exc, MemoryError):
+                raise
             errors.append(f"order_detail:{oid}:{type(exc).__name__}")
     try:
         history = api.portfolio_history(f"{days}D", "1H", continuous=True)
         if not isinstance(history, dict): history = {}
     except Exception as exc:
+        if isinstance(exc, MemoryError):
+            raise
         history = {}; errors.append(f"portfolio_history: {exc}")
 
+    api_errors = list(errors)
     portfolio_rows = _portfolio_rows(history)
-    decisions = _learning_rows(state, since, now)
+    decisions = (store.add("decisions", journal_rows(state, "decisions", _iso(since), _iso(now), errors)).select(order="stamp,seq")
+                 if store else _learning_rows(state, since, now))
     status = _read_json(state / "status.json", {})
     control = _read_json(state / "control.json", {})
     execution_state = _read_json(state / "execution_state_v4_2.json", {})
@@ -518,9 +622,11 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None):
         }
     }
 
-    fills = [x for x in activities if str(x.get("activity_type") or x.get("type") or "").upper() == "FILL"]
+    fills = (activities.select("UPPER(event_kind)='FILL'") if isinstance(activities, DiskRows) else
+             [x for x in activities if str(x.get("activity_type") or x.get("type") or "").upper() == "FILL"])
     fee_types = {"FEE", "CFEE", "REGFEE", "TAF", "SEC", "ACATC"}
-    fees = [x for x in activities if str(x.get("activity_type") or x.get("type") or "").upper() in fee_types or "fee" in str(x.get("description") or "").lower()]
+    fee_rows = (x for x in activities if str(x.get("activity_type") or x.get("type") or "").upper() in fee_types or "fee" in str(x.get("description") or "").lower())
+    fees = store.add("fees", fee_rows) if store else list(fee_rows)
     fill_coverage: Dict[str, Any] = {}
     trade_ledger = _trade_ledger(fills, fill_coverage)
     summary = _summary(days, orders, activities, decisions, portfolio_rows)
@@ -538,6 +644,7 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None):
         "paper": bool(getattr(getattr(api, "cfg", None), "paper", status.get("paper", True))),
         "contains_secrets": False,
         "errors": errors,
+        "api_errors": api_errors,
     }
 
     return {
@@ -563,7 +670,13 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None):
 
 
 def build_analysis_export(days: int, state_dir: str | Path, bot_version: str, api: Any | None = None, *, output=None):
-    data = _collect_analysis_data(days, state_dir, bot_version, api)
+    with ReportStore() as store:
+        store.check_resources()
+        return _build_analysis_export(days, state_dir, bot_version, api, output=output, store=store)
+
+
+def _build_analysis_export(days, state_dir, bot_version, api=None, *, output=None, store):
+    data = _collect_analysis_data(days, state_dir, bot_version, api, store=store)
     days = data["days"]
     orders = data["orders"]
     activities = data["activities"]
@@ -657,7 +770,8 @@ def _num(v: Any, default: float = 0.0) -> float:
         return default
 
 def _flatten_order_map(orders: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    out: Dict[str, Dict[str, Any]] = {}
+    disk_rows = orders.store.rows("order_index") if isinstance(orders, DiskRows) else None
+    out = OrderMap(disk_rows) if disk_rows is not None else {}
     def rec(o: Dict[str, Any], parent_id: str = "") -> None:
         if not isinstance(o, dict):
             return
@@ -665,7 +779,10 @@ def _flatten_order_map(orders: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]
         row["parent_order_id"] = parent_id or None
         oid = str(row.get("id") or "")
         if oid:
-            out[oid] = row
+            if disk_rows is not None:
+                disk_rows.append(row, identity=oid, replace=True)
+            else:
+                out[oid] = row
         for leg in row.get("legs") or []:
             if isinstance(leg, dict):
                 rec(leg, oid)
@@ -681,6 +798,13 @@ def _client_version_tag(cid: Any) -> Optional[str]:
 def _decision_window(decisions: List[Dict[str, Any]], symbol: str, when: Optional[datetime], seconds: int = 180) -> Optional[Dict[str, Any]]:
     if when is None:
         return None
+    if isinstance(decisions, DiskRows):
+        row = decisions.select("symbol=? AND stamp>=? AND stamp<=?",
+                               (str(symbol or "").upper(), when.timestamp()-seconds, when.timestamp()),
+                               order="stamp DESC,seq", limit=1).first()
+        if row is not None:
+            row["distance_sec"] = round((when-_parse_dt_any(row.get("ts"))).total_seconds(), 3)
+        return row
     best = None
     best_abs = None
     for d in decisions:
@@ -708,7 +832,40 @@ def _pre_fill_decision_price(decision: Optional[Dict[str, Any]], fill_time: Opti
     return _num(decision.get("price"), 0.0)
 
 
+def _exact_decision(decisions, kind, order):
+    oid, cid = order.get("id"), order.get("client_order_id")
+    if not oid and not cid:
+        return None
+    if isinstance(decisions, DiskRows):
+        return decisions.select("event_kind=? AND ((order_id<>'' AND order_id=?) OR (client_order_id<>'' AND client_order_id=?))",
+                                (kind, oid, cid), order="stamp,seq", limit=1).first()
+    return next((d for d in decisions if d.get("event_type") == kind and
+                 ((cid and d.get("client_order_id") == cid) or (oid and d.get("order_id") == oid))), None)
+
+
 def _metric_block(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    if isinstance(rows, DiskRows):
+        sql, params = rows._select("pnl,hold")
+        count, winners, losers, total, gross_profit, gross_loss, hold_count = rows.store.db.execute(
+            "SELECT COUNT(*),COALESCE(SUM(pnl>0),0),COALESCE(SUM(pnl<0),0),COALESCE(SUM(pnl),0),"
+            "COALESCE(SUM(CASE WHEN pnl>0 THEN pnl ELSE 0 END),0),"
+            "COALESCE(SUM(CASE WHEN pnl<0 THEN pnl ELSE 0 END),0),COALESCE(SUM(hold>=0),0) FROM (" + sql + ")", params).fetchone()
+        median_hold = None
+        if hold_count:
+            offset = (hold_count-1)//2
+            take = 2 if hold_count % 2 == 0 else 1
+            middle = rows.store.db.execute("SELECT hold FROM (" + sql + ") WHERE hold>=0 ORDER BY hold LIMIT ? OFFSET ?",
+                                           (*params, take, offset)).fetchall()
+            median_hold = sum(x[0] for x in middle)/len(middle)
+        pf = gross_profit/abs(gross_loss) if gross_loss < 0 else (999.0 if gross_profit > 0 else None)
+        return {"trades": count, "winners": winners, "losers": losers,
+                "win_rate_pct": round(winners/count*100, 2) if count else None,
+                "gross_pnl_usd": round(total, 6), "gross_profit_usd": round(gross_profit, 6),
+                "gross_loss_usd": round(gross_loss, 6), "profit_factor": round(pf, 4) if pf is not None else None,
+                "avg_win_usd": round(gross_profit/winners, 6) if winners else None,
+                "avg_loss_usd": round(gross_loss/losers, 6) if losers else None,
+                "expectancy_usd_per_trade": round(total/count, 6) if count else None,
+                "median_hold_sec": round(median_hold, 3) if median_hold is not None else None}
     pnls = [_num(r.get("gross_pnl_usd")) for r in rows]
     wins = [x for x in pnls if x > 0]
     losses = [x for x in pnls if x < 0]
@@ -733,29 +890,42 @@ def _trade_diagnostics(trades: List[Dict[str, Any]], positions: List[Dict[str, A
     by_exit: Dict[str, List[Dict[str, Any]]] = {}
     buckets = [(0,30,"<30s"),(30,60,"30-60s"),(60,120,"1-2m"),(120,300,"2-5m"),(300,600,"5-10m"),(600,1800,"10-30m"),(1800,10**12,">30m")]
     by_hold: Dict[str, List[Dict[str, Any]]] = {name: [] for _,_,name in buckets}
-    for t in trades:
-        by_symbol.setdefault(str(t.get("symbol") or "?"), []).append(t)
-        by_exit.setdefault(str(t.get("exit_type") or "unknown"), []).append(t)
-        h = _num(t.get("hold_sec"), -1)
-        for lo, hi, name in buckets:
-            if lo <= h < hi:
-                by_hold[name].append(t); break
+    if isinstance(trades, DiskRows):
+        by_symbol = {symbol: trades.select("symbol=?", (symbol,)) for symbol in trades.distinct("symbol")}
+        by_exit = {kind: trades.select("exit_type=?", (kind,)) for kind in trades.distinct("exit_type")}
+        by_hold = {name: trades.select("hold>=? AND hold<?", (lo, hi)) for lo, hi, name in buckets}
+    else:
+        for t in trades:
+            by_symbol.setdefault(str(t.get("symbol") or "?"), []).append(t)
+            by_exit.setdefault(str(t.get("exit_type") or "unknown"), []).append(t)
+            h = _num(t.get("hold_sec"), -1)
+            for lo, hi, name in buckets:
+                if lo <= h < hi:
+                    by_hold[name].append(t); break
     stop_rows = by_exit.get("stop", [])
     all_losses = abs(sum(min(0.0, _num(t.get("gross_pnl_usd"))) for t in trades))
     stop_losses = abs(sum(min(0.0, _num(t.get("gross_pnl_usd"))) for t in stop_rows))
-    dts = [_parse_dt_any(d.get("ts")) for d in decisions]
-    dts = [d for d in dts if d is not None]
-    jstart, jend = (min(dts), max(dts)) if dts else (None, None)
+    if isinstance(decisions, DiskRows):
+        bounds = decisions.bounds()
+        jstart, jend = (datetime.fromtimestamp(t, timezone.utc) if t is not None else None for t in bounds)
+    else:
+        dts = [_parse_dt_any(d.get("ts")) for d in decisions]
+        dts = [d for d in dts if d is not None]
+        jstart, jend = (min(dts), max(dts)) if dts else (None, None)
     period_start = _parse_dt_any(manifest.get("range_start_utc")); period_end = _parse_dt_any(manifest.get("range_end_utc"))
     coverage_sec = max(0.0, (jend-jstart).total_seconds()) if jstart and jend else 0.0
     period_sec = max(1.0, (period_end-period_start).total_seconds()) if period_start and period_end else 1.0
     post_rows = []
     if jstart:
-        post_rows = [t for t in trades if (_parse_dt_any(t.get("entry_time")) or datetime.min.replace(tzinfo=timezone.utc)) >= jstart]
+        post_rows = (trades.select("julianday(json_extract(payload,'$.entry_time'))>=julianday(?)", (_iso(jstart),))
+                     if isinstance(trades, DiskRows) else
+                     [t for t in trades if (_parse_dt_any(t.get("entry_time")) or datetime.min.replace(tzinfo=timezone.utc)) >= jstart])
     open_unrealized = sum(_num(p.get("unrealized_pl")) for p in positions)
     open_intraday = sum(_num(p.get("unrealized_intraday_pl")) for p in positions)
-    top_losses = sorted(trades, key=lambda x:_num(x.get("gross_pnl_usd")))[:10]
-    top_winners = sorted(trades, key=lambda x:_num(x.get("gross_pnl_usd")), reverse=True)[:10]
+    top_losses = (list(trades.select(order="pnl,seq", limit=10)) if isinstance(trades, DiskRows) else
+                  sorted(trades, key=lambda x:_num(x.get("gross_pnl_usd")))[:10])
+    top_winners = (list(trades.select(order="pnl DESC,seq", limit=10)) if isinstance(trades, DiskRows) else
+                   sorted(trades, key=lambda x:_num(x.get("gross_pnl_usd")), reverse=True)[:10])
     cr = status.get("cloud_runtime") if isinstance(status.get("cloud_runtime"), dict) else {}
     return {
         "all_matched_trades": _metric_block(trades),
@@ -803,23 +973,40 @@ def _trade_path_stats(trade: Dict[str, Any], bars: List[Dict[str, Any]]) -> Dict
     ep = _num(trade.get("entry_price"), 0.0); xp = _num(trade.get("exit_price"), 0.0)
     if not et or not xt or ep <= 0:
         return {}
-    hold = [b for b in bars if (_bar_dt(b) is not None and et <= _bar_dt(b) <= xt)]
-    highs = [_num(b.get("h"), 0.0) for b in hold if _num(b.get("h"), 0.0) > 0]
-    lows = [_num(b.get("l"), 0.0) for b in hold if _num(b.get("l"), 0.0) > 0]
+    if isinstance(bars, DiskRows):
+        bars = bars.select("stamp>=? AND stamp<=?", (et.timestamp(), max(et, xt).timestamp()+60*60+240))
+    count = 0
+    highest = lowest = None
+    targets = {f"entry_outcome_{mins}m_pct": (et+timedelta(minutes=mins), ep) for mins in (5,15,60)}
+    if xp > 0:
+        targets.update({f"post_exit_{mins}m_pct": (xt+timedelta(minutes=mins), xp) for mins in (5,15,60)})
+    outcomes = {}
+    for bar in bars:
+        dt = _bar_dt(bar)
+        if dt is None:
+            continue
+        if et <= dt <= xt:
+            count += 1
+            high, low = _num(bar.get("h")), _num(bar.get("l"))
+            if high > 0:
+                highest = high if highest is None else max(highest, high)
+            if low > 0:
+                lowest = low if lowest is None else min(lowest, low)
+        for key, (target, basis) in targets.items():
+            delta = (dt-target).total_seconds()
+            if 0 <= delta <= 240 and (key not in outcomes or delta < outcomes[key][0]):
+                outcomes[key] = (delta, _num(bar.get("c")), basis)
     out: Dict[str, Any] = {
-        "bars_during_hold": len(hold),
-        "mfe_pct": round((max(highs)/ep-1.0)*100.0, 4) if highs else None,
-        "mae_pct": round((min(lows)/ep-1.0)*100.0, 4) if lows else None,
+        "bars_during_hold": count,
+        "mfe_pct": round((highest/ep-1.0)*100.0, 4) if highest else None,
+        "mae_pct": round((lowest/ep-1.0)*100.0, 4) if lowest else None,
     }
-    for mins in (5,15,60):
-        p = _bar_close_at_or_after(bars, et + timedelta(minutes=mins), max_delay_sec=240)
-        out[f"entry_outcome_{mins}m_pct"] = round((p/ep-1.0)*100.0, 4) if p else None
-        if xp > 0:
-            q = _bar_close_at_or_after(bars, xt + timedelta(minutes=mins), max_delay_sec=240)
-            out[f"post_exit_{mins}m_pct"] = round((q/xp-1.0)*100.0, 4) if q else None
+    for key in targets:
+        match = outcomes.get(key)
+        out[key] = round((match[1]/match[2]-1.0)*100, 4) if match and match[1] > 0 else None
     return out
 
-def _fetch_trade_bars(api: Any, trades: List[Dict[str, Any]], manifest: Dict[str, Any], days: int) -> Tuple[Dict[str, List[Dict[str, Any]]], List[str]]:
+def _fetch_trade_bars(api: Any, trades: List[Dict[str, Any]], manifest: Dict[str, Any], days: int, *, _store=None) -> Tuple[Dict[str, List[Dict[str, Any]]], List[str]]:
     errors: List[str] = []
     syms = sorted({str(t.get("symbol") or "").upper() for t in trades if t.get("symbol")})
     stock = [s for s in syms if "/" not in s]
@@ -834,6 +1021,52 @@ def _fetch_trade_bars(api: Any, trades: List[Dict[str, Any]], manifest: Dict[str
             feed = api.resolve_stock_feed()
         except Exception:
             feed = "iex"
+    if _store is not None:
+        # Page directly into the spool. The engine's convenience bars() method
+        # accumulates every page for every symbol before returning it.
+        rows = _store.rows("historical_bars")
+        data_base = getattr(getattr(api, "cfg", None), "data_base", None)
+        for symbol in syms:
+            try:
+                if data_base and hasattr(api, "_req"):
+                    token = None
+                    endpoint = "/v1beta3/crypto/us/bars" if "/" in symbol else "/v2/stocks/bars"
+                    for _ in range(1000):
+                        params = {"symbols": symbol, "timeframe": "1Min", "limit": 1000,
+                                  "start": start, "end": end, "sort": "asc"}
+                        if "/" not in symbol:
+                            params.update(feed=feed, adjustment="raw")
+                        if token:
+                            params["page_token"] = token
+                        result = api._req("GET", f"{data_base}{endpoint}", params=params)
+                        if not isinstance(result, dict) or not isinstance(result.get("bars", {}), dict):
+                            raise RuntimeError("unexpected market-bar response")
+                        page = result.get("bars", {}).get(symbol) or []
+                        if not isinstance(page, list):
+                            raise RuntimeError("unexpected market-bar rows")
+                        for bar in page:
+                            rows.append({**bar, "symbol": symbol}, identity=symbol + "|" + str(bar.get("t") or bar.get("timestamp")), replace=True)
+                        following = result.get("next_page_token")
+                        if not following:
+                            break
+                        if following == token:
+                            raise RuntimeError("market-bar pagination stalled")
+                        token = following
+                    else:
+                        raise RuntimeError("market-bar page limit reached")
+                else:
+                    # Offline API adapters remain supported, one symbol at a
+                    # time. Production Alpaca uses the paged path above.
+                    result = (api.crypto_bars([symbol], "1Min", limit, start, end) if "/" in symbol else
+                              api.bars([symbol], "1Min", limit, start, end, feed))
+                    for bar in (result or {}).get(symbol, []):
+                        rows.append({**bar, "symbol": symbol}, identity=symbol + "|" + str(bar.get("t") or bar.get("timestamp")), replace=True)
+                out[symbol] = rows.select("symbol=?", (symbol,), order="stamp,seq")
+            except Exception as exc:
+                if isinstance(exc, MemoryError) or str(exc).startswith(("REPORT_", "MEMORY_STATUS_UNAVAILABLE")):
+                    raise
+                errors.append(f"market_bars:{symbol}:{type(exc).__name__}:{str(exc)[:120]}")
+        return out, errors
     def chunks(xs: List[str], n: int = 10):
         for i in range(0, len(xs), n): yield xs[i:i+n]
     for chunk in chunks(stock):
@@ -877,10 +1110,16 @@ def build_ai_analysis_export(days: int, state_dir: str | Path, bot_version: str,
     sanitized evidence needed to independently recalculate them. The user can
     upload the ZIP as-is; there is no need to unpack 15+ files.
     """
+    with ReportStore() as store:
+        store.check_resources()
+        return _build_ai_analysis_export(days, state_dir, bot_version, api, output=output, store=store)
+
+
+def _build_ai_analysis_export(days, state_dir, bot_version, api=None, *, output=None, store):
     if api is None:
         cfg = trading_bot.load_cfg()
         api = trading_bot.AlpacaRest(cfg)
-    data = _collect_analysis_data(days, state_dir, bot_version, api)
+    data = _collect_analysis_data(days, state_dir, bot_version, api, store=store)
     manifest = data["manifest"]
     summary = data["summary"]
     account = data["keep_account"]
@@ -896,6 +1135,9 @@ def build_ai_analysis_export(days: int, state_dir: str | Path, bot_version: str,
     fills = data["fills"]
     fees = data["fees"]
     portfolio_rows = data["portfolio_rows"]
+    ledger = data.get("trade_ledger")
+    if ledger is None:
+        ledger = _trade_ledger(fills)
     # Preserve the historical CSV-derived field types without serializing an
     # intermediate archive or keeping duplicate raw byte buffers in memory.
     decisions = _csv_compatible_rows(decisions, inplace=True)
@@ -904,10 +1146,10 @@ def build_ai_analysis_export(days: int, state_dir: str | Path, bot_version: str,
     portfolio_rows = _csv_compatible_rows(portfolio_rows)
     del data
     cutoff = _parse_dt_any(manifest.get("range_end_utc"))
-    decisions = [d for d in decisions if (_parse_dt_any(d.get("ts")) is not None and _parse_dt_any(d["ts"]) <= cutoff)]
-    ledger = _trade_ledger([dict(x) for x in activities if str(x.get("activity_type") or x.get("type") or "").upper()=="FILL"])
-    omap = _flatten_order_map(orders if isinstance(orders, list) else [])
-    enriched: List[Dict[str, Any]] = []
+    decisions = (decisions.select("stamp<=?", (cutoff.timestamp(),)) if isinstance(decisions, DiskRows) else
+                 [d for d in decisions if (_parse_dt_any(d.get("ts")) is not None and _parse_dt_any(d["ts"]) <= cutoff)])
+    omap = _flatten_order_map(orders)
+    enriched = store.rows("enriched_before_path")
     for t in ledger:
         row = dict(t)
         eo = omap.get(str(row.get("entry_order_id") or ""), {})
@@ -915,12 +1157,8 @@ def build_ai_analysis_export(days: int, state_dir: str | Path, bot_version: str,
         et = _parse_dt_any(row.get("entry_time")); xt = _parse_dt_any(row.get("exit_time"))
         entry_dec = _decision_window(decisions, str(row.get("symbol") or ""), et)
         exit_dec = _decision_window(decisions, str(row.get("symbol") or ""), xt)
-        entry_exact = next((d for d in decisions if d.get("event_type") == "ENTRY" and
-                            ((eo.get("client_order_id") and d.get("client_order_id") == eo.get("client_order_id")) or
-                             (eo.get("id") and d.get("order_id") == eo.get("id")))), None)
-        exit_exact = next((d for d in decisions if d.get("event_type") == "EXIT_REQUEST" and
-                           ((xo.get("client_order_id") and d.get("client_order_id") == xo.get("client_order_id")) or
-                            (xo.get("id") and d.get("order_id") == xo.get("id")))), None)
+        entry_exact = _exact_decision(decisions, "ENTRY", eo)
+        exit_exact = _exact_decision(decisions, "EXIT_REQUEST", xo)
         entry_dec = entry_exact or entry_dec
         exit_dec = exit_exact or exit_dec
         legs = eo.get("legs") or []
@@ -961,32 +1199,37 @@ def build_ai_analysis_export(days: int, state_dir: str | Path, bot_version: str,
             "exit_slippage_vs_decision_bps": round((xp/xdp-1.0)*10000.0, 3) if xp>0 and xdp>0 else None,
         })
         enriched.append(row)
-    trade_bars, bar_errors = _fetch_trade_bars(api, enriched, manifest, days)
-    evidence = read_evidence(state_dir, manifest.get("range_start_utc"), manifest.get("range_end_utc"))
+    trade_bars, bar_errors = _fetch_trade_bars(api, enriched, manifest, days, _store=store)
+    evidence = runtime_evidence(store, state_dir, manifest.get("range_start_utc"), manifest.get("range_end_utc"))
     path_sources = {}
     for symbol in {str(t.get("symbol") or "").upper() for t in enriched}:
         historical = trade_bars.get(symbol) or []
         local = evidence["bars"].get(symbol) or []
-        combined = {str(b.get("t") or b.get("timestamp")): b for b in local}
-        combined.update({str(b.get("t") or b.get("timestamp")): b for b in historical})
-        trade_bars[symbol] = sorted(combined.values(), key=lambda b: str(b.get("t") or b.get("timestamp")))
+        combined = store.rows("combined_bars").select("symbol=?", (symbol,), order="stamp,seq")
+        for source in (local, historical):
+            for bar in source:
+                bar = {**bar, "symbol": symbol}
+                combined.append(bar, identity=symbol + "|" + str(bar.get("t") or bar.get("timestamp")), replace=True)
+        trade_bars[symbol] = combined
         path_sources[symbol] = {"historical_bars": len(historical), "local_bars": len(local),
                                 "combined_bars": len(combined)}
+    completed = store.rows("completed_trades")
     for row in enriched:
         row["market_path"] = _trade_path_stats(row, trade_bars.get(str(row.get("symbol") or "").upper(), []))
-        risk_event = next((e for e in reversed(evidence["events"]) if e.get("kind") == "RISK_EXIT" and
-                           ((row.get("exit_order_id") and e["data"].get("order_id") == row["exit_order_id"]) or
-                            (row.get("exit_client_order_id") and e["data"].get("client_order_id") == row["exit_client_order_id"]))), None)
+        risk_event = evidence["events"].select(
+            "event_kind='RISK_EXIT' AND ((order_id<>'' AND order_id=?) OR (client_order_id<>'' AND client_order_id=?))",
+            (row.get("exit_order_id"), row.get("exit_client_order_id")), order="seq DESC", limit=1).first()
         row["exit_risk_event_exact"] = risk_event
         if risk_event and risk_event["data"].get("reason"):
             row["exit_reason_inferred"] = risk_event["data"]["reason"]
+        completed.append(row)
+    enriched = completed
     diagnostics = _trade_diagnostics(enriched, positions if isinstance(positions,list) else [], portfolio_rows, decisions, status, manifest)
     diagnostics["market_path_errors"] = bar_errors
     diagnostics["path_data_coverage"] = path_sources
     diagnostics["storage_health"] = storage_health(state_dir)
     diagnostics["storage_backup"] = backup_health(state_dir)
     diagnostics["broker_history"] = status.get("broker_history", {})
-    diagnostics["api_history_complete"] = not bool(manifest.get("errors"))
     diagnostics["fill_matching_coverage"] = summary.get("fill_matching_coverage", {})
     usd_fees = sum(_num(f.get("net_amount")) for f in fees if str(f.get("currency") or "").upper()=="USD")
     diagnostics["recorded_costs"] = {"usd_fee_cashflows":round(usd_fees,6),
@@ -994,22 +1237,30 @@ def build_ai_analysis_export(days: int, state_dir: str | Path, bot_version: str,
         "non_usd_fee_rows":sum(1 for f in fees if str(f.get("currency") or "").upper()!="USD"),
         "note":"Account fee posting period may differ from trade period. Non-USD fees are not converted or assumed zero."}
     diagnostics["by_entry_version"] = {
-        version: _metric_block([t for t in enriched if (t.get("entry_version_tag") or "untagged") == version])
-        for version in sorted({t.get("entry_version_tag") or "untagged" for t in enriched})}
-    shadow_rows = _shadow_rows(state_dir, manifest.get("range_start_utc"), manifest.get("range_end_utc"))
-    shadow_rows = [r for r in shadow_rows if _parse_dt_any(r.get("ts")) and _parse_dt_any(r["ts"]) <= cutoff]
+        version: _metric_block(enriched.select("version=?", (version,)))
+        for version in enriched.distinct("version")}
+    shadow_rows = store.add("shadow", journal_rows(state_dir, "shadow_signals", manifest.get("range_start_utc"),
+                                                  manifest.get("range_end_utc"), manifest["errors"]))
     shadow_summary: Dict[str, Any] = {}
-    for model in sorted({str(r.get("model") or "") for r in shadow_rows if r.get("model")}):
-        vals = [_num(r.get("outcome_15m")) for r in shadow_rows if str(r.get("model") or "") == model and r.get("outcome_15m") is not None]
-        if vals:
+    for model in (m for m in shadow_rows.distinct("model") if m):
+        count = wins = 0
+        total = 0.0
+        for row in shadow_rows.select("model=?", (model,)):
+            if row.get("outcome_15m") is not None:
+                value = _num(row["outcome_15m"])
+                count += 1; wins += int(value > 0); total += value
+        if count:
             shadow_summary[model] = {
-                "samples": len(vals),
-                "win_rate_pct": round(sum(1 for x in vals if x > 0) / len(vals) * 100.0, 2),
-                "avg_return_bps": round(sum(vals) / len(vals) * 10000.0, 3),
+                "samples": count,
+                "win_rate_pct": round(wins / count * 100.0, 2),
+                "avg_return_bps": round(total / count * 10000.0, 3),
             }
         else:
             shadow_summary[model] = {"samples": 0, "win_rate_pct": None, "avg_return_bps": None}
     diagnostics["champion_challenger"] = shadow_summary
+    archive = broker_evidence(store, state_dir, manifest.get("range_start_utc"), manifest.get("range_end_utc"))
+    diagnostics["api_history_complete"] = not bool(manifest.get("api_errors", manifest.get("errors")))
+    diagnostics["evidence_read_complete"] = not bool(manifest.get("errors") or evidence["errors"] or archive.get("warning"))
     coverage_warning = diagnostics.get("decision_journal", {}).get("warning")
     payload = {
         "format": "TradingBot-AI-Audit-v3",
@@ -1041,7 +1292,7 @@ def build_ai_analysis_export(days: int, state_dir: str | Path, bot_version: str,
         "runtime_events": evidence["events"],
         "local_market_bars": evidence["bars"],
         "audit_read_errors": evidence["errors"],
-        "broker_archive": archived_evidence(state_dir,manifest.get("range_start_utc"),manifest.get("range_end_utc")),
+        "broker_archive": archive,
         "model_limitations": "P(up) is a directional model, not a validated probability of TP before SL. EV is hypothetical; time/signal exits may differ.",
         "market_path_note": "MFE/MAE use 1-minute bars, not tick paths; missing data remains null. Local fallback may have gaps.",
     }
@@ -1051,6 +1302,9 @@ def build_ai_analysis_export(days: int, state_dir: str | Path, bot_version: str,
     ai_manifest["inside_zip"] = ["AI_ANALYSE.json"]
     ai_manifest["build_id"] = status.get("build_id")
     ai_manifest["server_started_at_utc"] = status.get("server_started_at_utc")
+    ai_manifest["working_data_storage"] = "temporary_disk_sqlite"
+    ai_manifest["memory_policy"] = {"sqlite_cache_kib": 1024, "market_bar_page_rows": 1000,
+                                    "minimum_headroom_mib": 64, "partial_report_on_resource_pressure": False}
     payload["meta"] = ai_manifest
     out = output if output is not None else io.BytesIO()
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:

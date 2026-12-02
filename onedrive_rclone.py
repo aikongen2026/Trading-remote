@@ -63,6 +63,7 @@ class RcloneBackup:
             "destination": self.folder,
             "last_success_utc": self.health.get("last_success_utc"),
             "last_error": self.health.get("last_error", ""),
+            "deferred_reason": self.health.get("deferred_reason", ""),
             "files_verified": int(self.health.get("files_verified", 0) or 0),
             "local_snapshots_pruned": int(self.health.get("local_snapshots_pruned", 0) or 0),
             "interval_sec": EVERY_SEC,
@@ -330,6 +331,29 @@ class RcloneBackup:
                 self._save_health()
                 return False
 
+    def _scheduled_attempt(self):
+        """Return True only if a scheduled backup actually passed admission."""
+        if not self.connected():
+            return False
+        from memory_runtime import HEAVY_WORK_LOCK, export_memory_status
+        if not HEAVY_WORK_LOCK.acquire(blocking=False):
+            self.health['deferred_reason'] = 'HEAVY_WORK_IN_PROGRESS'
+            self._save_health()
+            return False
+        try:
+            memory = export_memory_status(reserve_mb=128)
+            if not memory['allowed']:
+                self.health['deferred_reason'] = memory['error']
+                self._save_health()
+                return False
+            self.health['deferred_reason'] = ''
+            self.backup_once()
+            # A failed transfer is still an attempted backup and should respect
+            # the retry interval. A lock/memory deferral must not consume it.
+            return True
+        finally:
+            HEAVY_WORK_LOCK.release()
+
     def start(self):
         if self.thread and self.thread.is_alive():
             return
@@ -341,8 +365,8 @@ class RcloneBackup:
                 except (ValueError, TypeError, KeyError):
                     last = 0
                 if self.connected() and time.time() - last >= EVERY_SEC and time.time()-last_attempt >= 3600:
-                    last_attempt = time.time()
-                    self.backup_once()
+                    if self._scheduled_attempt():
+                        last_attempt = time.time()
                 self.wake.wait(300)
                 self.wake.clear()
         self.thread = threading.Thread(target=worker, name="rclone-onedrive-backup", daemon=True)

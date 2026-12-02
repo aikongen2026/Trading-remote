@@ -1,4 +1,4 @@
-# Per-symbol profit/loss — release 4.19.2
+# Per-symbol profit/loss
 
 The Symbols / Positions table contains one **Gevinst/tap · USD** column after
 Handling. It separates two amounts; they are not summed:
@@ -15,6 +15,24 @@ to bot-generated client order IDs. Amounts are before unallocated fees, so they
 are not claimed as net profit or tax accounting. Alpaca's own average-entry
 calculation can differ from strict FIFO; open and realized results therefore
 remain separate. Unconfigured, stale or missing data never becomes a zero.
+
+## Finding the actual results
+
+The table opens on **Resultater**, containing symbols with a completed close,
+an open holding, or an incomplete realized result requiring attention. Sold
+positions remain in this view when current quantity is zero. The most recent
+closes are listed first, followed by current holdings. **Alle**, **Aksjer** and
+**Krypto** still expose the full watchlist; result-bearing rows stay ahead of
+symbols without trades. **Åpne posisjoner** limits the view to current holdings.
+The text filter works within the selected view and explains an empty result.
+
+Labels and values occupy a bounded grid within the result column, so wide tables
+cannot push amounts into the visual area of the error column. Positive and
+negative amounts carry a sign, a green/red color, and a Gevinst/Tap caption.
+The count identifies closing executions, not round trips: a single order can
+have multiple fills. The open result also shows the broker's return percentage.
+The history status identifies how many symbols have calculable sales results,
+open results and incomplete basis. These counts do not claim a portfolio total.
 
 ## Evidence and update schedule
 
@@ -58,6 +76,7 @@ contact settings are changed.
 `tests/test_symbol_pnl.py` exercises accounting and coherent broker snapshots.
 `tests/test_symbol_pnl_view.py` checks broker-only open P/L, historical rows,
 unknown/stale states, symbol aliases, USD valuation and presentation isolation.
-`node symbol_pnl_test.js` checks the formatter and the actual 14-cell table
-renderer, including losing closed positions and unsafe input. The existing Linux
+`node symbol_pnl_test.js` checks the formatter, actual 14-cell table renderer,
+result-first sorting and live filter functions, including sold losing positions
+with zero current quantity, open holdings, unknown basis and unsafe input. The existing Linux
 and execution-safety workflows remain required before deployment.

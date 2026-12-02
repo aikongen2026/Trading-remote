@@ -11,12 +11,14 @@ assert.equal(closed.realized.className,'neg');
 assert.equal(closed.realized.text,'−12,50 USD');
 assert.equal(closed.open.text,'Ingen posisjon');
 assert.equal(closed.open.value,null);
+assert.equal(closed.realized.caption,'Tap · 2 avslutninger');
 
 const mixed = model({realized_state:'OK',realized_gross_usd:45,open_state:'OK',unrealized_usd:-8.25,unrealized_pct:-0.025});
 assert.equal(mixed.realized.text,'+45,00 USD');
 assert.equal(mixed.realized.className,'pos');
 assert.equal(mixed.open.text,'−8,25 USD');
 assert.match(mixed.open.detail,/−2,50 %/);
+assert.equal(mixed.open.caption,'−2,50 % · urealisert');
 
 // Known break-even is zero; absence of evidence is never coerced to zero.
 assert.equal(model({realized_state:'OK',realized_gross_usd:0,open_state:'OK',unrealized_usd:'0'}).realized.text,'0,00 USD');
@@ -71,6 +73,23 @@ assert.match(pnl.status({status:'PENDING'}),/Avventer avstemming/);
 assert.match(pnl.status({status:'UNAVAILABLE'}),/utilgjengelig/);
 assert.match(pnl.status({status:'OK'}),/hvert femte minutt/);
 assert.ok(!pnl.status({status:'<img>',asof:'<script>'}).includes('<'));
+assert.match(pnl.status({status:'OK',asof:stamp,realized_value_rows:12,open_value_rows:2},now),/12 symboler med beregnet salgsresultat.*2 med åpent resultat/);
+
+// Results include both losing sold holdings and current buys. No-position
+// market rows must not bury them or be mistaken for completed trades.
+const sampleRows={
+  AAA:{market:'STOCK',pos_qty:0,pnl:{realized_state:'NO_CLOSED_TRADES',open_state:'FLAT'}},
+  AEP:{market:'STOCK',pos_qty:2,pnl:{realized_state:'NO_CLOSED_TRADES',open_state:'OK',unrealized_usd:-4.32}},
+  ZZZ:{market:'STOCK',pos_qty:0,pnl:{realized_state:'OK',realized_gross_usd:-8,closed_count:2,last_exit_at:'2026-12-01T17:00:00Z'}},
+  MSFT:{market:'STOCK',pos_qty:0,pnl:{realized_state:'OK',realized_gross_usd:2,closed_count:1,last_exit_at:'2026-11-30T17:00:00Z'}},
+  'BTC/USD':{market:'CRYPTO',pos_qty:0,pnl:{realized_state:'NO_CLOSED_TRADES',open_state:'FLAT'}},
+};
+assert.deepEqual(pnl.sortedSymbols(sampleRows),['ZZZ','MSFT','AEP','BTC/USD','AAA']);
+assert.equal(pnl.hasResult(sampleRows.ZZZ),true);
+assert.equal(pnl.hasResult(sampleRows.AEP),true);
+assert.equal(pnl.hasResult(sampleRows.AAA),false);
+assert.equal(pnl.hasResult({signal:1,pos_qty:0}),false);
+assert.equal(pnl.hasResult({pnl:{realized_state:'INCOMPLETE',closed_count:1}}),true);
 
 // Exercise the actual dashboard renderer: the inserted result cell must match
 // the header order and keep a closed, loss-making symbol visible when flat.
@@ -81,7 +100,8 @@ const renderer=source.slice(source.indexOf('function renderSymbols('),source.ind
 const rows=[];
 const body={innerHTML:'',appendChild:row=>rows.push(row)};
 const statusNode={textContent:''};
-const context={window:{TradingSymbolPnl:{render:row=>pnl.render(row,now),status:meta=>pnl.status(meta,now)}},document:{getElementById:id=>id==='symbolPnlStatus'?statusNode:body,createElement:()=>({dataset:{},innerHTML:''})},safeHtml:x=>String(x??''),fmt:x=>x??'-',filterSymbols:()=>{}};
+const countNode={textContent:''};
+const context={window:{TradingSymbolPnl:{...pnl,render:row=>pnl.render(row,now),status:meta=>pnl.status(meta,now)}},document:{getElementById:id=>id==='symbolPnlStatus'?statusNode:id==='symbolResultCount'?countNode:body,createElement:()=>({dataset:{},innerHTML:'',style:{}})},safeHtml:x=>String(x??''),fmt:x=>x??'-',filterSymbols:()=>{}};
 vm.createContext(context);
 vm.runInContext(renderer,context);
 context.renderSymbols({AAPL:{market:'STOCK',pos_qty:0,action:'HOLD',pnl:{realized_state:'OK',realized_gross_usd:-12.5,open_state:'FLAT',realized_asof:stamp,open_asof:stamp}}},{status:'PENDING'});
@@ -92,9 +112,37 @@ assert.equal(cells.length,14);
 assert.match(cells[12][1],/−12,50 USD/);
 assert.match(cells[12][1],/Ingen posisjon/);
 assert.equal(cells[13][1],'');
+assert.equal(rows[0].dataset.result,'true');
+assert.equal(countNode.textContent,'(1)');
 const header=source.match(/<table class="symbolsTable"[^>]*><thead><tr>(.*?)<\/tr>/)[1];
 assert.equal((header.match(/<th\b/g)||[]).length,14);
 assert.ok(header.indexOf('Handling')<header.indexOf('Gevinst/tap'));
 assert.ok(header.indexOf('Gevinst/tap')<header.indexOf('Feil'));
 assert.ok(source.indexOf('src="/static/symbol-pnl.js')<source.indexOf('function renderSymbols('));
+
+// Run the actual filter with the screenshot's mixture of traded and untraded
+// symbols. Closed positions are visible in Resultater even when qty is zero.
+rows.length=0;
+context.renderSymbols(sampleRows,{status:'OK',asof:stamp});
+const searchNode={value:''}, emptyNode={hidden:true,textContent:''};
+context.document.getElementById=id=>id==='symbolSearch'?searchNode:id==='symbolFilterEmpty'?emptyNode:null;
+context.document.querySelectorAll=()=>rows;
+context.symbolFilter='results';
+vm.runInContext(source.slice(source.indexOf('function filterSymbols('),source.indexOf('function renderSymbols(')),context);
+context.filterSymbols();
+const shown=()=>rows.filter(row=>row.style.display!=='none').map(row=>row.dataset.symbol);
+assert.deepEqual(shown(),['ZZZ','MSFT','AEP']);
+assert.equal(emptyNode.hidden,true);
+context.symbolFilter='active';context.filterSymbols();
+assert.deepEqual(shown(),['AEP']);
+context.symbolFilter='stocks';context.filterSymbols();
+assert.deepEqual(shown(),['ZZZ','MSFT','AEP','AAA']);
+context.symbolFilter='all';context.filterSymbols();
+assert.equal(shown().length,5);
+context.symbolFilter='results';searchNode.value='zzz';context.filterSymbols();
+assert.deepEqual(shown(),['ZZZ']);
+searchNode.value='missing';context.filterSymbols();
+assert.equal(shown().length,0);
+assert.equal(emptyNode.hidden,false);
+assert.match(emptyNode.textContent,/Ingen symboler passer søket/);
 console.log('Symbol P/L: gains, losses, closed/open positions, unknown basis, precision and unsafe inputs passed.');

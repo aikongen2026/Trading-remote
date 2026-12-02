@@ -12,6 +12,7 @@ never submit orders.  This module provides:
 from __future__ import annotations
 
 import math
+import copy
 import os
 import sqlite3
 from contextlib import closing
@@ -233,6 +234,8 @@ class ShadowLab:
         self.lock = threading.Lock()
         self.last_log: Dict[Tuple[str, str], float] = {}
         self._last_outcome_check: Dict[str, float] = {}
+        self._summary_lock = threading.Lock()
+        self._summary_cache = None
         Path(state_dir).mkdir(parents=True, exist_ok=True)
         self._ensure()
 
@@ -338,7 +341,25 @@ class ShadowLab:
             pass
 
     def summary(self) -> Dict[str, Any]:
-        out: Dict[str, Any] = {"enabled": True, "models": {}}
+        """Dashboard diagnostics, refreshed at most once per minute.
+
+        The engine asks for these counts every cycle. Repeatedly scanning the
+        growing journal churns the filesystem cache and competes with orders.
+        This cache is never used by the router, signal gates or order sizing.
+        """
+        with self._summary_lock:
+            now = time.monotonic()
+            if self._summary_cache and now - self._summary_cache[0] < 60:
+                return copy.deepcopy(self._summary_cache[1])
+            out = self._build_summary()
+            out["refresh_interval_sec"] = 60
+            if out.get("available"):
+                out["asof"] = datetime.now(UTC).isoformat()
+                self._summary_cache = (time.monotonic(), copy.deepcopy(out))
+            return out
+
+    def _build_summary(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"enabled": True, "available": True, "models": {}}
         try:
             with self.lock, closing(sqlite3.connect(self.path, timeout=3)) as db, db:
                 for model in self.MODELS:
@@ -373,6 +394,6 @@ class ShadowLab:
                         "win_rate_pct": round(wins / n * 100.0, 1) if n else None,
                         "avg_return_bps": round(sum(vals) / n * 10000.0, 2) if n else None,
                     }
-        except Exception:
-            pass
+        except Exception as exc:
+            out.update(available=False, error=type(exc).__name__, models={})
         return out

@@ -73,6 +73,17 @@ ONEDRIVE_BACKUP = OneDriveBackup(trading_bot.STATE_DIR)
 register_onedrive_oauth(app, ONEDRIVE_BACKUP)
 RCLONE_BACKUP = RcloneBackup(trading_bot.STATE_DIR)
 GOOGLE_BACKUP = GoogleDriveBackup(trading_bot.STATE_DIR)
+
+def report_storage_status():
+    rclone = RCLONE_BACKUP.status()
+    graph = ONEDRIVE_BACKUP.status()
+    return {
+        'connected': bool(rclone['connected'] or (graph['configured'] and graph['connected'])),
+        'destination': rclone['destination'],
+        'rclone': rclone, 'graph': graph,
+    }
+
+app.extensions['report_storage_status'] = report_storage_status
 # Safe startup diagnostics: log filenames/presence and sizes only, no
 # trading credentials or SQLite data. Needed to explain 503 evidence exports.
 try:
@@ -229,6 +240,13 @@ def watchdog() -> None:
             start_engine()
 
 
+def memory_monitor() -> None:
+    from memory_runtime import memory_snapshot
+    import json
+    while not STOP_EVENT.wait(60):
+        print('MEMORY_RUNTIME ' + json.dumps(memory_snapshot(), sort_keys=True), flush=True)
+
+
 def initialise_state() -> None:
     trading_bot.ensure_control_file()
     safe_start = env_bool("CLOUD_SAFE_START", True)
@@ -306,6 +324,7 @@ def main() -> None:
     RCLONE_BACKUP.start()
     GOOGLE_BACKUP.start()
     threading.Thread(target=watchdog, name="engine-watchdog", daemon=True).start()
+    threading.Thread(target=memory_monitor, name="memory-monitor", daemon=True).start()
     host = "0.0.0.0"
     port = int(os.getenv("PORT", "10000"))
     print(f"Tradingbot remote dashboard listening on {host}:{port}")
