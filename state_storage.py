@@ -189,12 +189,31 @@ class StateBackup:
             self.status['local_snapshot_error']=type(exc).__name__
         self._save_health()
 
+    def _scheduled_attempt(self):
+        """Keep scheduled snapshots separate from other memory-heavy work."""
+        from memory_runtime import HEAVY_WORK_LOCK, export_memory_status
+        if not HEAVY_WORK_LOCK.acquire(blocking=False):
+            self.status['deferred_reason'] = 'HEAVY_WORK_IN_PROGRESS'
+            self._save_health()
+            return False
+        try:
+            memory = export_memory_status(reserve_mb=192)
+            if not memory['allowed']:
+                self.status['deferred_reason'] = memory['error']
+                self._save_health()
+                return False
+            self.status['deferred_reason'] = ''
+            # Restore is startup-only. A scheduled attempt never restores stale
+            # state over databases the trading engine has already opened.
+            self.checkpoint()
+            self.local_snapshot()
+            return True
+        finally:
+            HEAVY_WORK_LOCK.release()
+
     def start(self):
         def run():
             while not self.stop.is_set():
-                # Restore is a startup operation. Never overwrite a database after
-                # the engine has opened it; a failed restore requires a restart.
-                self.checkpoint()
-                self.local_snapshot()
+                self._scheduled_attempt()
                 self.stop.wait(300)
         threading.Thread(target=run,name='audit-checkpoints',daemon=True).start()

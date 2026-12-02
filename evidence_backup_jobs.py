@@ -97,7 +97,15 @@ class BackupJobManager:
 
     def _build(self, job_id, state_dir):
         handle = None
+        from memory_runtime import HEAVY_WORK_LOCK, export_memory_status
+        acquired = HEAVY_WORK_LOCK.acquire(blocking=False)
         try:
+            from local_backup_export import EvidenceArchiveError
+            if not acquired:
+                raise EvidenceArchiveError('heavy_work_in_progress')
+            memory = export_memory_status()
+            if not memory['allowed']:
+                raise EvidenceArchiveError(memory['error'])
             handle, digest, _manifest = make_archive(state_dir)
             handle.seek(0, os.SEEK_END)
             length = handle.tell()
@@ -130,6 +138,9 @@ class BackupJobManager:
                         phase="error", error=error,
                         completed_monotonic=time.monotonic(),
                     )
+        finally:
+            if acquired:
+                HEAVY_WORK_LOCK.release()
 
     def start(self, state_dir):
         with self.lock:

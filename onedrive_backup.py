@@ -78,6 +78,7 @@ class OneDriveBackup:
             "destination": self.folder,
             "last_success_utc": self.health_data.get("last_success_utc"),
             "last_error": self.health_data.get("last_error", ""),
+            "deferred_reason": self.health_data.get("deferred_reason", ""),
             "files_verified": self.health_data.get("files_verified", 0),
             "local_snapshots_pruned": self.health_data.get("local_snapshots_pruned", 0),
             "interval_sec": INTERVAL_SEC,
@@ -333,6 +334,29 @@ class OneDriveBackup:
         finally:
             self.backup_lock.release()
 
+    def _scheduled_attempt(self):
+        """Reserve space for the legacy in-memory Graph snapshot before work."""
+        if not self.configured() or not self.connected():
+            return False
+        from memory_runtime import HEAVY_WORK_LOCK, export_memory_status
+        if not HEAVY_WORK_LOCK.acquire(blocking=False):
+            self.health_data['deferred_reason'] = 'HEAVY_WORK_IN_PROGRESS'
+            self._save_health()
+            return False
+        try:
+            # _snapshot_db can hold SQLite, serialized bytes and gzip output
+            # together. Its larger reserve is intentional; rclone streams files.
+            memory = export_memory_status(reserve_mb=192)
+            if not memory['allowed']:
+                self.health_data['deferred_reason'] = memory['error']
+                self._save_health()
+                return False
+            self.health_data['deferred_reason'] = ''
+            self.backup_once()
+            return True
+        finally:
+            HEAVY_WORK_LOCK.release()
+
     def start(self):
         if self._thread and self._thread.is_alive():
             return
@@ -343,7 +367,7 @@ class OneDriveBackup:
                 except (KeyError, TypeError, ValueError):
                     last = 0.0
                 if self.connected() and time.time() - last >= INTERVAL_SEC:
-                    self.backup_once()
+                    self._scheduled_attempt()
                 self.wake.wait(300)
                 self.wake.clear()
         self._thread = threading.Thread(target=worker, name="onedrive-evidence-backup", daemon=True)

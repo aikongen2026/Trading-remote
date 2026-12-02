@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Dict
 from state_storage import resolve_state_dir
 from resource_policy import register_compact_responses, compact_status, disk_budget
+from memory_runtime import HEAVY_WORK_LOCK, export_memory_status, memory_snapshot
 
 from flask import Flask, Response, jsonify, redirect, render_template_string, request, session, url_for, send_file
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -62,7 +63,7 @@ app.config.update(
 
 _LOGIN_ATTEMPTS: Dict[str, list[float]] = {}
 _PROFIT_TRADES_CACHE: Dict[int, tuple[float, Dict[str, Any]]] = {}
-_EXPORT_LOCK = threading.Lock()
+_EXPORT_LOCK = HEAVY_WORK_LOCK
 _EVIDENCE_EXPORT_LOCK = threading.Lock()
 _CONTROL_LOCK = threading.RLock()  # Serialize dashboard control changes
 
@@ -2408,11 +2409,14 @@ HTML = r"""\n<!doctype html>
     }
     .symbolsTable{min-width:1290px !important;width:100% !important}
     .symbolsTable th,.symbolsTable td{padding:7px 8px !important;line-height:1.3 !important}
-    .symbolsTable .symbolPnlCell,.symbolsTable .symbolPnlHeader{min-width:186px;white-space:normal}
-    .symbolPnl{display:grid;gap:4px;min-width:170px;font-variant-numeric:tabular-nums}
-    .symbolPnlLine{display:flex;justify-content:space-between;align-items:baseline;gap:10px;white-space:nowrap}
-    .symbolPnlLabel{font-size:9px;color:#9ab8cc;font-weight:500}
-    .symbolPnlLine strong{font-size:10px}
+    .symbolsTable .symbolPnlCell,.symbolsTable .symbolPnlHeader{width:208px;min-width:208px;white-space:normal}
+    .symbolPnl{display:grid;gap:5px;width:198px;max-width:100%;font-variant-numeric:tabular-nums}
+    .symbolPnlLine{display:grid;grid-template-columns:76px minmax(0,1fr);align-items:baseline;gap:8px;white-space:normal}
+    .symbolPnlLabel{font-size:10px;color:#9ab8cc;font-weight:500}
+    .symbolPnlValue{display:grid;gap:2px;min-width:0;text-align:left}
+    .symbolPnlLine strong{font-size:12px;line-height:1.25;overflow-wrap:anywhere}
+    .symbolPnlDetail{font-size:9px;color:#9ab8cc;font-weight:500}
+    .symbolFilterEmpty{padding:14px 12px;color:#aac7da;font-size:12px}
     .symbolPnlUnknown{color:#97b1c5;font-weight:500 !important}
     .symbolPnlZero{color:#c7dce9}
     .symbolPnlNote{font-size:11px;line-height:1.45;color:#9ab8cc;margin:7px 12px 10px;max-width:1100px}
@@ -2591,7 +2595,10 @@ HTML = r"""\n<!doctype html>
       <section class="sideCard exportBox">
         <div class="sideTitle"><span style="color:var(--purple)">✦</span> AI-Analyse</div>
         <select id="exportDays" aria-label="Velg analyseperiode"><option value="1">Siste 1 dag</option><option value="3">Siste 3 dager</option><option value="7" selected>Siste 7 dager</option><option value="14">Siste 14 dager</option><option value="30">Siste 30 dager</option></select>
-        <button class="exportBtn" onclick="downloadAnalysis()">⇩ LAST NED ÉN AI-FIL</button>
+        <button id="analysisDownload" class="exportBtn" onclick="downloadAnalysis()">⇩ LAST NED ÉN AI-FIL</button>
+        <button id="analysisFolder" class="miniBtn" type="button" onclick="chooseReportFolder()">Velg OneDrive-mappe</button>
+        <div id="analysisStatus" class="profitFoot" role="status" aria-live="polite">Rapporten bygges stykkevis. Du kan fortsette å bruke oversikten mens den klargjøres.</div>
+        <div id="analysisStorage" class="profitFoot">Kontrollerer rapportlagring…</div>
         <div class="profitFoot">Komplett sanitert audit for analyse: trades, exits, score/EV, P/L, ordre, fills, datahelse og rådata. Ingen API-nøkler.</div>
       </section>
     </aside>
@@ -2642,17 +2649,19 @@ HTML = r"""\n<!doctype html>
     <div class="tableHead">
       <div class="tableTitle"><span class="titleIcon">≋</span><div><h2>Symboler / Posisjoner</h2><div class="sub">Live marked, edge og handling</div></div></div>
       <div class="filterArea">
-        <button class="filterBtn active" onclick="setSymbolFilter('all',this)">Alle</button>
-        <button class="filterBtn" onclick="setSymbolFilter('stocks',this)">Aksjer</button>
-        <button class="filterBtn" onclick="setSymbolFilter('crypto',this)">Krypto</button>
-        <button class="filterBtn" onclick="setSymbolFilter('active',this)">Aktive</button>
+        <button class="filterBtn active" data-symbol-filter="results" aria-pressed="true" onclick="setSymbolFilter('results',this)">Resultater <span id="symbolResultCount"></span></button>
+        <button class="filterBtn" data-symbol-filter="all" aria-pressed="false" onclick="setSymbolFilter('all',this)">Alle</button>
+        <button class="filterBtn" data-symbol-filter="stocks" aria-pressed="false" onclick="setSymbolFilter('stocks',this)">Aksjer</button>
+        <button class="filterBtn" data-symbol-filter="crypto" aria-pressed="false" onclick="setSymbolFilter('crypto',this)">Krypto</button>
+        <button class="filterBtn" data-symbol-filter="active" aria-pressed="false" onclick="setSymbolFilter('active',this)">Åpne posisjoner</button>
         <input id="symbolSearch" class="searchBox" placeholder="Søk symbol…" oninput="filterSymbols()">
         <button class="filterBtn" onclick="refresh(true)">↻ Oppdater</button>
       </div>
     </div>
-    <p id="symbolPnlNote" class="symbolPnlNote">Gevinst/tap for Alpaca-kontoen i USD, inkludert manuelle handler. «Realisert 7 d» er resultat fra utførte handler med FIFO (eldste kjøp først), før gebyrer. «Åpen» er meglerens løpende, urealiserte resultat. Manglende grunnlag vises som ukjent eller ufullstendig.</p>
+    <p id="symbolPnlNote" class="symbolPnlNote">Gevinst/tap for Alpaca-kontoen i USD, inkludert manuelle handler. «Realisert 7 d» er resultat fra utførte handler med FIFO (eldste kjøp først), før gebyrer. «Åpen» er meglerens løpende, urealiserte resultat. Resultater viser solgte og åpne posisjoner; velg Alle for hele markedet. Manglende grunnlag vises som ukjent eller ufullstendig.</p>
     <p id="symbolPnlStatus" class="symbolPnlStatus" role="status">Venter på handelshistorikk…</p>
     <div class="tableWrap"><table class="symbolsTable" aria-describedby="symbolPnlNote"><thead><tr><th>Marked</th><th>Symbol</th><th>Pris</th><th>Bid</th><th>Ask</th><th>Spread bps</th><th>Edge</th><th>Score</th><th>Signal</th><th>Pos</th><th>Avg</th><th>Handling</th><th class="symbolPnlHeader">Gevinst/tap · USD</th><th>Feil</th></tr></thead><tbody id="tblSymbols"></tbody></table></div>
+    <p id="symbolFilterEmpty" class="symbolFilterEmpty" role="status" hidden></p>
   </section>
 
   <details class="ordersDetails">
@@ -2664,7 +2673,7 @@ HTML = r"""\n<!doctype html>
 <script src="/static/world-intelligence.js?v={{ build_id }}"></script>
 <script src="/static/symbol-pnl.js?v={{ build_id }}"></script>
 <script>
-let installPrompt=null, alertsEnabled=false,symbolFilter='all';
+let installPrompt=null, alertsEnabled=false,symbolFilter='results';
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();installPrompt=e;document.getElementById('installBtn').style.display='inline-block';});
 window.addEventListener('appinstalled',()=>{installPrompt=null;const b=document.getElementById('installBtn');if(b)b.style.display='none';const h=document.getElementById('installHelp');if(h){h.style.display='block';h.textContent='Trading Bot er installert på denne enheten.';}});
 if(window.matchMedia('(display-mode: standalone)').matches){const b=document.getElementById('installBtn');if(b)b.style.display='none';}
@@ -2815,10 +2824,46 @@ function hudNavigate(target){
   }
 }
 document.addEventListener('keydown',event=>{if(event.key==='Escape')hudClose()});
-function downloadAnalysis(){const el=document.getElementById('exportDays');let d=parseInt(el?.value||'7',10);if(!Number.isFinite(d))d=7;d=Math.max(1,Math.min(30,d));window.location.href='/api/export?days='+encodeURIComponent(d)}
-function setSymbolFilter(f,btn){symbolFilter=f;document.querySelectorAll('.filterBtn').forEach(x=>x.classList.remove('active'));if(btn)btn.classList.add('active');filterSymbols()}
-function filterSymbols(){const q=(document.getElementById('symbolSearch')?.value||'').trim().toUpperCase();document.querySelectorAll('#tblSymbols tr').forEach(tr=>{const market=(tr.dataset.market||'').toLowerCase(),pos=Number(tr.dataset.pos||0);const matchFilter=symbolFilter==='all'||(symbolFilter==='stocks'&&market==='stock')||(symbolFilter==='crypto'&&market==='crypto')||(symbolFilter==='active'&&pos!==0);const matchQ=!q||(tr.dataset.symbol||'').includes(q);tr.style.display=matchFilter&&matchQ?'':'none'})}
-function renderSymbols(s,pnlMeta){const pnlStatus=document.getElementById('symbolPnlStatus');if(pnlStatus)pnlStatus.textContent=window.TradingSymbolPnl?window.TradingSymbolPnl.status(pnlMeta):'Venter på resultatvisning';const b=document.getElementById('tblSymbols');b.innerHTML='';Object.keys(s||{}).sort((a,c)=>(s[a]?.market==='CRYPTO'?0:1)-(s[c]?.market==='CRYPTO'?0:1)||a.localeCompare(c)).forEach(sym=>{const x=s[sym]||{},sig=x.signal===1?'BUY':x.signal===-1?'SELL':(x.signal??'0');const tr=document.createElement('tr');tr.dataset.market=String(x.market||'');tr.dataset.pos=String(x.pos_qty??0);tr.dataset.symbol=String(sym).toUpperCase();const edge=x.debug?.p_tp_before_sl_pct!=null?('TP '+x.debug.p_tp_before_sl_pct+'% / EV '+(x.debug.ev_bps>=0?'+':'')+x.debug.ev_bps+'bp'):(x.debug?.prob_up_pct!=null?('P '+x.debug.prob_up_pct+'% / EV '+(x.debug.ev_bps>=0?'+':'')+x.debug.ev_bps+'bp'):'-');const marketBadge='<span class="marketBadge '+String(x.market||'').toLowerCase()+'">'+safeHtml(x.market||'-')+'</span>';const action=String(x.action||'NONE');const actionClass=/BUY|ENTRY|SUBMIT|FILLED/.test(action)?'pos':/SELL|EXIT|STOP|LOSS|ERROR|RECONCILE/.test(action)?'neg':'';tr.innerHTML=`<td>${marketBadge}</td><td><b class="symName">${safeHtml(sym)}</b></td><td>${fmt(x.price)}</td><td>${fmt(x.bid)}</td><td>${fmt(x.ask)}</td><td>${x.debug?.spread_bps??'-'}</td><td class="edgeCell">${edge}</td><td><b>${x.debug?.intel_score??'-'}</b></td><td>${sig}</td><td>${x.pos_qty??0}</td><td>${fmt(x.avg_entry)}</td><td class="${actionClass}">${safeHtml(action)}</td><td class="symbolPnlCell">${window.TradingSymbolPnl?window.TradingSymbolPnl.render(x.pnl):'<span class="symbolPnlUnknown">Venter på resultatvisning</span>'}</td><td class="neg">${safeHtml(x.error||'')}</td>`;b.appendChild(tr)});filterSymbols()}
+function setSymbolFilter(f,btn){
+  symbolFilter=f;
+  document.querySelectorAll('[data-symbol-filter]').forEach(x=>{const active=x.dataset.symbolFilter===f;x.classList.toggle('active',active);x.setAttribute('aria-pressed',String(active))});
+  filterSymbols();
+}
+function filterSymbols(){
+  const q=(document.getElementById('symbolSearch')?.value||'').trim().toUpperCase();
+  let visible=0;
+  document.querySelectorAll('#tblSymbols tr').forEach(tr=>{
+    const market=(tr.dataset.market||'').toLowerCase(),pos=Number(tr.dataset.pos||0);
+    const matchFilter=symbolFilter==='all'||(symbolFilter==='results'&&tr.dataset.result==='true')||(symbolFilter==='stocks'&&market==='stock')||(symbolFilter==='crypto'&&market==='crypto')||(symbolFilter==='active'&&pos!==0);
+    const matchQ=!q||(tr.dataset.symbol||'').includes(q);
+    const show=matchFilter&&matchQ;tr.style.display=show?'':'none';if(show)visible++;
+  });
+  const empty=document.getElementById('symbolFilterEmpty');
+  if(empty){empty.hidden=visible>0;empty.textContent=q?'Ingen symboler passer søket og valgt filter.':symbolFilter==='results'?'Ingen salgsresultater eller åpne posisjoner vises ennå. Se historikkstatusen over, eller velg Alle for markedssymbolene.':symbolFilter==='active'?'Ingen åpne posisjoner i denne visningen.':'Ingen symboler i valgt visning.'}
+}
+function renderSymbols(s,pnlMeta){
+  const helper=window.TradingSymbolPnl;
+  const pnlStatus=document.getElementById('symbolPnlStatus');
+  if(pnlStatus)pnlStatus.textContent=helper?helper.status(pnlMeta):'Venter på resultatvisning';
+  const b=document.getElementById('tblSymbols');b.innerHTML='';
+  const keys=helper?helper.sortedSymbols(s):Object.keys(s||{}).sort();
+  let resultCount=0;
+  keys.forEach(sym=>{
+    const x=s[sym]||{},sig=x.signal===1?'BUY':x.signal===-1?'SELL':(x.signal??'0');
+    const tr=document.createElement('tr');
+    tr.dataset.market=String(x.market||'');tr.dataset.pos=String(x.pos_qty??0);tr.dataset.symbol=String(sym).toUpperCase();
+    const hasResult=helper?helper.hasResult(x):Number(x.pos_qty||0)!==0;
+    tr.dataset.result=String(hasResult);if(hasResult)resultCount++;
+    const edge=x.debug?.p_tp_before_sl_pct!=null?('TP '+x.debug.p_tp_before_sl_pct+'% / EV '+(x.debug.ev_bps>=0?'+':'')+x.debug.ev_bps+'bp'):(x.debug?.prob_up_pct!=null?('P '+x.debug.prob_up_pct+'% / EV '+(x.debug.ev_bps>=0?'+':'')+x.debug.ev_bps+'bp'):'-');
+    const marketBadge='<span class="marketBadge '+String(x.market||'').toLowerCase()+'">'+safeHtml(x.market||'-')+'</span>';
+    const action=String(x.action||'NONE');
+    const actionClass=/BUY|ENTRY|SUBMIT|FILLED/.test(action)?'pos':/SELL|EXIT|STOP|LOSS|ERROR|RECONCILE/.test(action)?'neg':'';
+    tr.innerHTML=`<td>${marketBadge}</td><td><b class="symName">${safeHtml(sym)}</b></td><td>${fmt(x.price)}</td><td>${fmt(x.bid)}</td><td>${fmt(x.ask)}</td><td>${x.debug?.spread_bps??'-'}</td><td class="edgeCell">${edge}</td><td><b>${x.debug?.intel_score??'-'}</b></td><td>${sig}</td><td>${x.pos_qty??0}</td><td>${fmt(x.avg_entry)}</td><td class="${actionClass}">${safeHtml(action)}</td><td class="symbolPnlCell">${helper?helper.render(x.pnl):'<span class="symbolPnlUnknown">Venter på resultatvisning</span>'}</td><td class="neg">${safeHtml(x.error||'')}</td>`;
+    b.appendChild(tr);
+  });
+  const count=document.getElementById('symbolResultCount');if(count)count.textContent='('+resultCount+')';
+  filterSymbols();
+}
 function renderOrders(o){const b=document.getElementById('tblOrders');b.innerHTML='';(o||[]).forEach(x=>{const tr=document.createElement('tr'),t=String(x.filled_at||x.submitted_at||x.created_at||'').replace('T',' ').replace('Z','');tr.innerHTML=`<td class="mono small">${t||'-'}</td><td><b>${x.symbol||''}</b></td><td>${x.side||''}</td><td>${x.qty||x.notional||''}</td><td>${x.type||''}</td><td>${x.status||''}</td><td class="mono small">${x.id||''}</td>`;b.appendChild(tr)})}
 function setKpi(id,value,kind=''){const el=document.getElementById(id);if(!el)return;el.textContent=value??'-';el.className='kpiValue '+kind}
 let dashboardRefreshMs=10000;
@@ -2837,7 +2882,7 @@ document.getElementById('st_strategy').textContent=(currentStrategy===selectedSt
   if(['scalp','hype','trend','cross'].includes(saved))select.value=saved;
 }document.getElementById('paperTests').style.display=s.paper===false?'none':'block';selectedControl(s);const aepPanel=document.getElementById('aepProtection');if(aepPanel)aepPanel.style.display=unmanaged.AEP?.protection_status==='NO_STOP_ORDER'?'block':'none';const ab=document.getElementById('authBanner');if(unverified.length){ab.className='banner bad';ab.textContent='ADVARSEL: '+unverified.map(sym=>sym+' ('+String(unmanaged[sym]?.protection_status||'ukjent')+')').join(', ')+'. Posisjonen styres ikke automatisk av boten. Sjekk Alpaca PAPER; ingen ordre er lagt inn.';}else if(unmanagedSymbols.length){ab.className='banner warn';ab.textContent='Manuell PAPER-posisjon (ikke automatisk forvaltet): '+unmanagedSymbols.join(', ')+'. Synlig stopordre er registrert, men boten forvalter den ikke.';}else if(s.auth_ok===false){ab.className='banner bad';ab.textContent='Alpaca avviser API-nøklene.'}else if(live&&cr.render&&cr.always_on_expected===false){ab.className='banner warn';ab.textContent='Trading kjører, men Render FREE kan sovne når dashboardet lukkes. Oppgrader Compute til 0.5c-512mb for ekte 24/7.'}else if(live){ab.className='banner good';ab.textContent=running?'Motor ONLINE – trading er STARTET.':'Motor ONLINE – trading er STOPPET/PAUSET.'}else{ab.className='banner warn';ab.textContent='Motoren starter eller restarter…'}renderSymbols(s.symbols||{},s.symbol_pnl);renderOrders(s.orders||[]);const lo=(s.orders||[])[0]?.id||'-';document.getElementById('lastOrderId').textContent=lo}catch(e){document.getElementById('liveDot').className='dot bad';document.getElementById('liveText').textContent='OFFLINE'}}
 async function refreshLoop(){await refresh(false);setTimeout(refreshLoop,dashboardRefreshMs)}refreshLoop();
-</script><script src="/static/paper-research.js"></script></body></html>\n"""
+</script><script src="/static/paper-research.js"></script><script src="/static/report-download.js?v={{ build_id }}"></script></body></html>\n"""
 
 
 @app.get("/")
@@ -2874,7 +2919,7 @@ def healthz():
             pass
     engine = st.get("engine_state") if isinstance(st, dict) else None
     ok = engine not in {"AUTH_ERROR", "CRASHED"}
-    return jsonify({"ok": bool(ok), "engine_state": engine or "STARTING", "status_age_sec": age, "version": BOT_VERSION, "cloud_runtime": st.get("cloud_runtime", {}), "broker_history": st.get("broker_history", {}), "storage_backup": st.get("storage_backup", {})}), (200 if ok else 503)
+    return jsonify({"ok": bool(ok), "engine_state": engine or "STARTING", "status_age_sec": age, "version": BOT_VERSION, "cloud_runtime": st.get("cloud_runtime", {}), "broker_history": st.get("broker_history", {}), "storage_backup": st.get("storage_backup", {}), "memory": memory_snapshot()}), (200 if ok else 503)
 
 
 @app.post("/api/aep-protection/preview")
@@ -3049,6 +3094,31 @@ def api_profit_trades():
 
 @app.get("/api/export")
 def api_export():
+    if request.method == 'HEAD':
+        # A link probe must neither build nor consume a report.
+        return Response(status=405, headers={'Allow': 'GET'})
+    job_id = request.args.get('job')
+    if job_id:
+        from analysis_jobs import ANALYSIS_JOBS
+        job, error = ANALYSIS_JOBS.begin_download(job_id)
+        if error:
+            return jsonify(ok=False, error=error), 409
+        try:
+            resp = send_file(job['handle'], mimetype='application/zip', as_attachment=True,
+                             download_name=job['filename'], max_age=0, conditional=False)
+            resp.content_length = job['size_bytes']
+            resp.headers['Cache-Control'] = 'no-store'
+            resp.headers['X-TradingBot-SHA256'] = job['sha256']
+            resp.headers['X-TradingBot-Export-Version'] = job['schema']
+            resp.headers['X-Content-Type-Options'] = 'nosniff'
+            # Wrap the iterable: direct_passthrough may skip Response.close callbacks.
+            from werkzeug.wsgi import ClosingIterator
+            resp.response = ClosingIterator(resp.response,
+                lambda: ANALYSIS_JOBS.finish_download(job_id))
+            return resp
+        except Exception:
+            ANALYSIS_JOBS.finish_download(job_id)
+            return jsonify(ok=False, error='report_download_failed'), 500
     try:
         days = int(request.args.get("days", "7"))
     except Exception:
@@ -3062,6 +3132,10 @@ def api_export():
         return response
     export_file = None
     try:
+        memory = export_memory_status()
+        if not memory['allowed']:
+            return jsonify(ok=False, error=memory['error'], memory=memory), 503
+        print('ANALYSIS_EXPORT_LEGACY_START ' + json.dumps({'days': days, 'memory': memory_snapshot()}), flush=True)
         from trade_export import build_ai_analysis_export_file
         export_file, manifest = build_ai_analysis_export_file(days, STATE_DIR, BOT_VERSION)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -3073,6 +3147,7 @@ def api_export():
         resp.call_on_close(export_file.close)
         resp.headers["Cache-Control"] = "no-store, max-age=0"
         resp.headers["X-TradingBot-Export-Version"] = str(manifest.get("export_schema") or "")
+        print('ANALYSIS_EXPORT_LEGACY_READY ' + json.dumps({'days': days, 'bytes': resp.content_length, 'memory': memory_snapshot()}), flush=True)
         return resp
     except Exception as exc:
         if export_file is not None:
@@ -3080,6 +3155,42 @@ def api_export():
         return jsonify({"ok": False, "error": "export_failed", "detail": str(exc)[:500]}), 500
     finally:
         _EXPORT_LOCK.release()
+
+
+@app.post('/api/analysis/start')
+def api_analysis_start():
+    if not _aep_same_origin_request():
+        return jsonify(ok=False, error='origin_denied'), 403
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error='json_required'), 400
+    from analysis_jobs import ANALYSIS_JOBS
+    status, code = ANALYSIS_JOBS.start(data.get('days', 7), STATE_DIR, BOT_VERSION)
+    response = jsonify(status)
+    response.status_code = code
+    response.headers['Cache-Control'] = 'no-store'
+    if code in {429, 503}:
+        response.headers['Retry-After'] = '30'
+    return response
+
+
+@app.get('/api/analysis/status')
+def api_analysis_status():
+    from analysis_jobs import ANALYSIS_JOBS
+    response = jsonify(ANALYSIS_JOBS.status(request.args.get('job')))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@app.get('/api/report-storage')
+def api_report_storage():
+    status = app.extensions.get('report_storage_status')
+    result = status() if status else {'connected': False, 'destination': 'AI/TR bots/Lagring'}
+    response = jsonify({**result, 'reports_destination': 'selected_browser_folder_or_download',
+        'reports_uploaded_by_server': False,
+        'note': 'Velg den lokale OneDrive-mappen for rapporter. OneDrive-programmet synkroniserer filen; synkronisering kan ikke bekreftes av denne appen.'})
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 @app.post("/api/evidence-backup/start")
@@ -3104,6 +3215,9 @@ def api_evidence_backup_status():
 @app.get("/api/evidence-backup")
 def api_evidence_backup():
     """Download only a ready, verified export. Never build during HTTP GET."""
+    if request.method == "HEAD":
+        # Link probes must not consume a ready archive or reserve bandwidth.
+        return Response(status=405, headers={"Allow": "GET"})
     from evidence_backup_jobs import BACKUP_JOBS
     job, error = BACKUP_JOBS.begin_download(STATE_DIR)
     if error:
@@ -3124,7 +3238,11 @@ def api_evidence_backup():
         result.headers["X-TradingBot-SHA256"] = job["zip_sha256"]
         result.headers["X-TradingBot-Evidence-Format"] = "tradingbot-paper-evidence-v1"
         result.content_length = job["size_bytes"]
-        result.call_on_close(lambda: BACKUP_JOBS.finish_download(job["job_id"]))
+        # send_file's direct passthrough skips Response.close callbacks.
+        # The WSGI iterable is closed on both completion and disconnect.
+        from werkzeug.wsgi import ClosingIterator
+        result.response = ClosingIterator(result.response,
+            lambda: BACKUP_JOBS.finish_download(job["job_id"]))
         return result
     except Exception:
         BACKUP_JOBS.finish_download(job["job_id"])

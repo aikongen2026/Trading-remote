@@ -13,6 +13,9 @@ jobs:
       - run: pip install -r requirements.txt ruff
       - run: python -m unittest saxo_oauth_test saxo_oauth_flow_test -v
       - run: node sw_test.js
+      - run: node symbol_pnl_test.js
+      - run: node report_download_test.js
+      - run: python -m unittest tests.test_analysis_jobs tests.test_memory_runtime tests.test_diagnostic_summary_cache tests.test_report_streaming tests.test_scheduled_backup_memory -v
       - run: python -m unittest v414_test -v
       - run: python -m unittest export_memory_test -v
       - run: python v442_test.py

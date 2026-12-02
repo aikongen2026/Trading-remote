@@ -118,7 +118,22 @@ def register_research(app, state_dir, read_json, same_origin):
         return saved if isinstance(saved, dict) else {}
 
     def run():
+        from memory_runtime import HEAVY_WORK_LOCK, export_memory_status
+        acquired = HEAVY_WORK_LOCK.acquire(blocking=False)
+        if not acquired:
+            with lock:
+                state.update(busy=False, last_started=0,
+                             error='heavy_work_in_progress')
+            return
         try:
+            try:
+                memory = export_memory_status(reserve_mb=128)
+            except Exception:
+                memory = {'allowed': False, 'error': 'MEMORY_STATUS_UNAVAILABLE'}
+            if not memory['allowed']:
+                with lock:
+                    state.update(last_started=0, error=memory['error'])
+                return
             if not is_paper():
                 raise ValueError('paper_only_required')
             candles = load_candles(root)
@@ -174,6 +189,7 @@ def register_research(app, state_dir, read_json, same_origin):
             state['error'] = type(exc).__name__
             print('PAPER_RESEARCH_ERROR ' + type(exc).__name__, flush=True)
         finally:
+            HEAVY_WORK_LOCK.release()
             with lock:
                 state['busy'] = False
 

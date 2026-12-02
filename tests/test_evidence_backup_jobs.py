@@ -1,4 +1,5 @@
 """Async PAPER backup job guard tests (no network or Render activity)."""
+import hashlib
 import json
 import os
 import sqlite3
@@ -26,7 +27,33 @@ class BackupJobTests(unittest.TestCase):
                 db.execute("create table evidence (x integer)")
                 db.execute("insert into evidence values (1)")
         self.manager = BackupJobManager()
+        self.addCleanup(self.manager._discard)
         self.meter(2.97)
+
+    def ready_http_download(self):
+        """Exercise the real Flask/Werkzeug close lifecycle, with a tiny file."""
+        import control_server as cs
+        import evidence_backup_jobs as jobs
+        for module, name, value in (
+            (cs, "AUTH_REQUIRED", False),
+            (cs, "STATE_DIR", self.root),
+            (jobs, "BACKUP_JOBS", self.manager),
+        ):
+            mocked = patch.object(module, name, value)
+            mocked.start()
+            self.addCleanup(mocked.stop)
+        data = b"PK" + b"synthetic-evidence" * 2048
+        handle = tempfile.TemporaryFile("w+b")
+        handle.write(data)
+        handle.seek(0)
+        self.addCleanup(handle.close)
+        self.manager.job = {
+            "id": "synthetic-http-backup", "phase": "ready", "handle": handle,
+            "started_utc": datetime.now(timezone.utc).isoformat(),
+            "completed_monotonic": time.monotonic(), "size_bytes": len(data),
+            "zip_sha256": hashlib.sha256(data).hexdigest(), "error": "",
+        }
+        return cs.app.test_client(), handle, data
 
     def meter(self, used, source="render_api"):
         (self.root / "render_usage.json").write_text(json.dumps({
@@ -88,6 +115,37 @@ class BackupJobTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(status["phase"], "ready")
         self.manager._discard()
+
+    def test_http_completed_download_releases_job(self):
+        client, handle, data = self.ready_http_download()
+        response = client.get("/api/evidence-backup", buffered=False)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content_length, len(data))
+        self.assertEqual(response.headers["X-TradingBot-SHA256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(response.get_data(), data)
+        self.assertEqual(self.manager.status()["phase"], "downloading")
+        response.close()
+        self.assertTrue(handle.closed)
+        self.assertEqual(self.manager.status()["phase"], "idle")
+
+    def test_http_aborted_download_releases_job(self):
+        client, handle, _data = self.ready_http_download()
+        response = client.get("/api/evidence-backup", buffered=False)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.manager.status()["phase"], "downloading")
+        response.close()  # Disconnect before consuming the full response.
+        self.assertTrue(handle.closed)
+        self.assertEqual(self.manager.status()["phase"], "idle")
+
+    def test_http_head_does_not_consume_archive_or_reserve_bandwidth(self):
+        client, handle, _data = self.ready_http_download()
+        response = client.head("/api/evidence-backup")
+        self.assertEqual(response.status_code, 405)
+        self.assertEqual(response.headers["Allow"], "GET")
+        response.close()
+        self.assertEqual(self.manager.status()["phase"], "ready")
+        self.assertFalse(handle.closed)
+        self.assertEqual(self.manager.sent_reserved_bytes, 0)
 
 
 if __name__ == "__main__":

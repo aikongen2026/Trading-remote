@@ -37,6 +37,24 @@
     if(!Number.isFinite(at) || !Number.isFinite(now) || at>now)return 'UNAVAILABLE';
     return now-at>maxAgeSeconds*1000?'STALE':'OK';
   }
+  function hasResult(row) {
+    const r=row && typeof row==='object'?row:{}, p=r.pnl||{};
+    const qty=amount(r.pos_qty), count=amount(p.closed_count);
+    return (qty!==null && qty!==0) || (count!==null && count>0)
+      || ['OK','INCOMPLETE'].includes(p.realized_state) || p.open_state==='OK';
+  }
+  function sortedSymbols(symbols) {
+    const rows=symbols && typeof symbols==='object'?symbols:{};
+    const exitAt=row=>{const n=Date.parse(row?.pnl?.last_exit_at||'');return Number.isFinite(n)?n:0};
+    return Object.keys(rows).sort((a,b)=>{
+      const x=rows[a]||{}, y=rows[b]||{};
+      return Number(hasResult(y))-Number(hasResult(x))
+        || exitAt(y)-exitAt(x)
+        || Number((amount(y.pos_qty)||0)!==0)-Number((amount(x.pos_qty)||0)!==0)
+        || (x.market==='CRYPTO'?0:1)-(y.market==='CRYPTO'?0:1)
+        || a.localeCompare(b);
+    });
+  }
   function model(pnl, now=Date.now()) {
     const p=pnl && typeof pnl==='object'?pnl:{};
     const days=Number.isInteger(p.window_days) && p.window_days>0 && p.window_days<=365?p.window_days:7;
@@ -54,6 +72,12 @@
     const openAmount=openState==='OK'?amount(p.unrealized_usd):null;
     const realized={label:'Realisert '+days+' d',value:realizedAmount, text:money(realizedAmount),className:color(realizedAmount),
       detail:'Bruttoresultat på Alpaca-kontoen fra utførte handler de siste '+days+' dagene, inkludert manuelle handler. FIFO: eldste kjøp kobles mot salgene. Gebyrer er ikke trukket fra.'};
+    const closedCount=amount(p.closed_count);
+    realized.caption=realizedAmount===null?'':(realizedAmount>0?'Gevinst':realizedAmount<0?'Tap':'I null');
+    if(closedCount!==null && Number.isInteger(closedCount) && closedCount>0 && ['OK','INCOMPLETE'].includes(realizedState)){
+      realized.caption+=(realized.caption?' · ':'')+closedCount+' avslutning'+(closedCount===1?'':'er');
+      realized.detail+=' '+closedCount+' utførelser lukket beholdning; én ordre kan ha flere delutførelser.';
+    }
     if(realizedState==='NO_CLOSED_TRADES')realized.text='Ingen avsluttede';
     else if(realizedState==='PENDING'){
       realized.text='Venter på historikk';
@@ -71,6 +95,7 @@
     if(realizedAt)realized.detail+=' Historikk kontrollert '+realizedAt+' (norsk tid).';
     const open={label:'Åpen',value:openAmount,text:money(openAmount),className:color(openAmount),
       detail:'Urealisert gevinst eller tap på posisjonen som fortsatt er åpen, rapportert av Alpaca.'};
+    open.caption=openAmount===null?'':amount(p.unrealized_pct)===null?'Urealisert':percent(p.unrealized_pct)+' · urealisert';
     if(openState==='FLAT'){
       open.text='Ingen posisjon';
       open.detail='Ingen åpen posisjon i siste bekreftede meglersnapshot.';
@@ -86,7 +111,7 @@
   function render(pnl, now) {
     const m=model(pnl,now);
     return '<div class="symbolPnl">'+[m.realized,m.open].map(row=>
-      '<div class="symbolPnlLine" title="'+escapeHtml(row.detail)+'"><span class="symbolPnlLabel">'+escapeHtml(row.label)+'</span><strong class="'+row.className+'">'+escapeHtml(row.text)+'</strong></div>'
+      '<div class="symbolPnlLine" title="'+escapeHtml(row.detail)+'"><span class="symbolPnlLabel">'+escapeHtml(row.label)+'</span><span class="symbolPnlValue"><strong class="'+row.className+'">'+escapeHtml(row.text)+'</strong>'+(row.caption?'<small class="symbolPnlDetail">'+escapeHtml(row.caption)+'</small>':'')+'</span></div>'
     ).join('')+'</div>';
   }
   function status(meta, now=Date.now()) {
@@ -94,9 +119,14 @@
     let state=String(m.status||'PENDING').toUpperCase();
     if(state==='OK')state=freshness(m.asof,now,660);
     const label=state==='OK'?'Handelshistorikk avstemt':state==='STALE'?'Handelshistorikk utdatert':state==='UNAVAILABLE'?'Handelshistorikk utilgjengelig':'Avventer avstemming av utførte handler';
-    return label+(at?' · datagrunnlag '+at+' (norsk tid)':'')+'. Historikken oppdateres omtrent hvert femte minutt.';
+    const closed=amount(m.realized_value_rows), opened=amount(m.open_value_rows), incomplete=amount(m.incomplete_rows);
+    const counts=[];
+    if(state==='OK' && closed!==null)counts.push(closed+' symboler med beregnet salgsresultat');
+    if(opened!==null)counts.push(opened+' med åpent resultat');
+    if(state==='OK' && incomplete>0)counts.push(incomplete+' med ufullstendig grunnlag');
+    return label+(at?' · datagrunnlag '+at+' (norsk tid)':'')+(counts.length?' · '+counts.join(' · '):'')+'. Historikken oppdateres omtrent hvert femte minutt.';
   }
-  const api={render,model,money,percent,amount,status};
+  const api={render,model,money,percent,amount,status,hasResult,sortedSymbols};
   if(typeof module!=='undefined' && module.exports)module.exports=api;
   else window.TradingSymbolPnl=api;
 })();
