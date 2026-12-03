@@ -8,7 +8,7 @@ class StorageInventoryTests(unittest.TestCase):
     def test_read_only_inventory_excludes_secrets_and_caps_walk(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            (root / "record.sqlite").write_bytes(b"x" * 2048)
+            (root / "record.sqlite").write_bytes(b"x" * 16384)
             (root / "onedrive_tokens.json").write_text("secret-contents")
             archive = root / "edge_snapshot_archives"
             archive.mkdir()
