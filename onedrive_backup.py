@@ -138,6 +138,8 @@ class OneDriveBackup:
             "deferred_reason": self.health_data.get("deferred_reason", ""),
             "files_verified": self.health_data.get("files_verified", 0),
             "local_snapshots_pruned": self.health_data.get("local_snapshots_pruned", 0),
+            "archives_offloaded": self.health_data.get("archives_offloaded", 0),
+            "archive_last_success_utc": self.health_data.get("archive_last_success_utc"),
             "interval_sec": INTERVAL_SEC,
         }
 
@@ -519,6 +521,93 @@ class OneDriveBackup:
             raise OneDriveBackupError("REMOTE_CHECKSUM_MISMATCH")
         return remote["id"]
 
+    def _offload_legacy_archives(self, access, folder_id):
+        """Offload only immutable, validated Edge archives to existing Backups.
+
+        A source archive is removed only after BOTH the .gz and its manifest
+        have been read back byte-for-byte from Graph, a durable local receipt
+        is committed, and the source metadata is unchanged. Live databases,
+        orders, positions and research rows are never removed here.
+        """
+        import gzip
+        from archive_safety import PATTERN
+        from storage_maintenance import _archive_digest
+        root = self.state / "edge_snapshot_archives"
+        if not root.is_dir():
+            return 0
+        count = 0
+        for packed in sorted(root.glob("snapshots-*.jsonl.gz"))[:8]:
+            if (packed.is_symlink() or not
+                    re.fullmatch(r"snapshots-[a-f0-9]{24}\.jsonl\.gz", packed.name)):
+                continue
+            manifest = Path(str(packed) + ".json")
+            receipt = Path(str(packed) + ".offloaded.json")
+            if manifest.is_symlink() or receipt.is_symlink():
+                raise OneDriveBackupError("ARCHIVE_SYMLINK_BLOCKED")
+            if not manifest.is_file() or manifest.stat().st_size > 65536:
+                raise OneDriveBackupError("ARCHIVE_MANIFEST_INVALID")
+            before = (packed.stat(), manifest.stat())
+            try:
+                meta = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise OneDriveBackupError("ARCHIVE_MANIFEST_INVALID") from exc
+            if (not isinstance(meta, dict) or
+                    meta.get("format") not in ("edge-snapshot-rows-v1", "edge-observation-rows-v2") or
+                    not isinstance(meta.get("rows"), int) or meta["rows"] < 0 or
+                    not isinstance(meta.get("sha256_uncompressed"), str) or
+                    not re.fullmatch(r"[0-9a-f]{64}", meta["sha256_uncompressed"])):
+                raise OneDriveBackupError("ARCHIVE_MANIFEST_INVALID")
+            try:
+                digest, rows = _archive_digest(packed)
+                if (digest, rows) != (meta["sha256_uncompressed"], meta["rows"]):
+                    raise OneDriveBackupError("ARCHIVE_CHECKSUM_MISMATCH")
+                # Decompress only bounded chunks to check the *actual* content;
+                # checking .gz bytes alone could leak keys hidden in JSONL rows.
+                previous = b""
+                unpacked = 0
+                with gzip.open(packed, "rb") as source:
+                    for chunk in iter(lambda: source.read(IO_CHUNK_BYTES), b""):
+                        unpacked += len(chunk)
+                        if unpacked > MAX_DB_BYTES:
+                            raise OneDriveBackupError("ARCHIVE_UNPACKED_TOO_LARGE")
+                        if PATTERN.search(previous + chunk):
+                            raise OneDriveBackupError("ARCHIVE_CREDENTIAL_PATTERN_BLOCKED")
+                        previous = (previous + chunk)[-1024:]
+            except (OSError, ValueError, EOFError) as exc:
+                raise OneDriveBackupError("ARCHIVE_CONTENT_INVALID") from exc
+            remote_name = "archived-" + packed.name
+            packed_id = self._upload_verified(
+                access, folder_id, remote_name, packed, "application/gzip")
+            manifest_id = self._upload_verified(
+                access, folder_id, remote_name + ".json", manifest, "application/json")
+            if (packed.stat().st_size != before[0].st_size or
+                    packed.stat().st_mtime_ns != before[0].st_mtime_ns or
+                    manifest.stat().st_size != before[1].st_size or
+                    manifest.stat().st_mtime_ns != before[1].st_mtime_ns):
+                raise OneDriveBackupError("ARCHIVE_CHANGED_DURING_UPLOAD")
+            pending = Path(str(receipt) + ".tmp")
+            data = {"remote_archive_id": packed_id, "remote_manifest_id": manifest_id,
+                    "archive": packed.name,
+                    "sha256_uncompressed": meta["sha256_uncompressed"],
+                    "rows": meta["rows"], "verified_utc": datetime.now(timezone.utc).isoformat()}
+            try:
+                with pending.open("x", encoding="utf-8") as output:
+                    os.chmod(pending, 0o600)
+                    json.dump(data, output, sort_keys=True)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(pending, receipt)
+                with closing(os.fdopen(os.open(root, os.O_RDONLY), "rb")) as folder:
+                    os.fsync(folder.fileno())
+            finally:
+                pending.unlink(missing_ok=True)
+            packed.unlink()
+            count += 1
+            self.health_data["archives_offloaded"] = self.health_data.get("archives_offloaded", 0) + 1
+            self.health_data["archive_last_success_utc"] = data["verified_utc"]
+            self._save_health()
+        return count
+
     def _prune_local_snapshots(self, filenames, keep=2):
         # Only prune redundant, local rotated copies AFTER every database and
         # the manifest have been uploaded AND re-read successfully from OneDrive.
@@ -551,6 +640,7 @@ class OneDriveBackup:
             self._save_health()
             token = self._access_token()
             folder_id = self._verify_user_and_folder(token)
+            self._offload_legacy_archives(token, folder_id)
             from state_storage import FILES  # includes optional V4.9 recorder
             names = [name for name in FILES if (self.state / name).is_file()]
             if len(names) != len(FILES):
