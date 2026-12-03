@@ -11,67 +11,33 @@ button:disabled{opacity:.5;cursor:wait}p,li{max-width:75ch}code{background:#0615
 .small{color:#a7c3d2;font-size:13px}.status{white-space:pre-wrap;background:#071727;padding:12px;border-radius:8px}strong{color:#e7f6b1}
 </style></head><body><main>
 <p><a href="/">← Tilbake til Trading Bot Remote</a></p>
-<h1>Backup til OneDrive – status</h1>
-<p><strong>Direkte Render → OneDrive</strong> lar boten arkivere uten Windows-PC. Godkjenn Microsoft-tilgangen én gang; selve backupen er en separat prosess. Engangsgodkjenning alene frigjør ikke Render-disk eller RAM.</p>
-<section class="box" id="directGraphSetup">
-<h2>1. Gjør klar engangsgodkjenning hos Microsoft</h2>
-<p id="graphStatus" class="status" role="status" aria-live="polite">Kontrollerer Microsoft-appoppsett …</p>
-<p>Microsoft krever at en app er registrert for å gi Render sikker tilgang. Dette er gratis, men organisasjonen kan kreve godkjenning fra Microsoft-administrator.</p>
-<ol>
-<li>Åpne <a href="https://entra.microsoft.com/" target="_blank" rel="noopener noreferrer">Microsoft Entra</a> og gå til <strong>Identitet → Applikasjoner → Appregistreringer → Ny registrering</strong>. Navn: <strong>TradingBot OneDrive Backup</strong>; velg kontoer i denne organisasjonen.</li>
-<li>Under <strong>Authentication</strong>: legg til plattform <strong>Web</strong> og nøyaktig Redirect URI:
-<code>https://trading-remote.onrender.com/onedrive/oauth/callback</code>.</li>
-<li>Under <strong>API permissions</strong>: Microsoft Graph, <strong>delegated</strong> <code>Files.ReadWrite</code> og <code>User.Read</code>. Microsoft ber også om <code>offline_access</code> ved samtykke. Noen bedrifter krever admin-godkjenning.</li>
-<li>Under <strong>Certificates &amp; secrets</strong>: opprett en ny <strong>Client secret</strong>. Kopier <em>Value</em>, ikke Secret ID. Kopier også <strong>Application (client) ID</strong> fra Overview.</li>
-</ol>
-<p class="small">Ikke legg Client secret i ChatGPT eller GitHub. Skjemaet under sender den direkte over HTTPS til din Render-tjeneste, hvor den lagres med begrensede filrettigheter. Den blir ikke vist igjen.</p>
-<form id="graphAppForm" autocomplete="off">
-<label for="graphClientId">Application (client) ID</label><input id="graphClientId" type="text" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" required autocomplete="off">
-<label for="graphClientSecret">Client secret – Value</label><input id="graphClientSecret" type="password" required autocomplete="off">
-<label for="graphTenant">Tenant / Directory ID (valgfritt)</label><input id="graphTenant" type="text" placeholder="organizations" autocomplete="off">
-<label for="graphPass">Tradingbot-passord</label><input id="graphPass" type="password" required autocomplete="off">
-<button id="graphConnectButton" type="submit">Lagre oppsett og åpne Microsoft-godkjenning</button>
-<p id="graphSetupResult" class="status" role="status" aria-live="polite">Ingen Microsoft-app er registrert gjennom skjemaet.</p>
-</form>
-<p><a href="/onedrive/backup" id="graphApproveLink">2. Godkjenn OneDrive hos Microsoft</a> – knappen er klar når appregistreringen er lagret.</p>
-<p class="small">Kun PAPER/SIM. OneDrive-tilgangen er til arkivering; den kan ikke sende handelsordre.</p>
+<h1>OneDrive-backup direkte fra Render</h1>
+<p><strong>rclone – løsningen uten Entra-registrering.</strong> Ingen ny Microsoft-app, Client ID eller Client Secret. Etter engangsgodkjenning kjører backup fra Render uten at Windows-PC-en må være på.</p>
+<section class="box"><h2>Direkte tilkobling og sikkerhetskopi</h2>
+<div id="serverStatus" class="status" role="status" aria-live="polite">Sjekker …</div>
+<button id="refreshStatus" type="button">Oppdater status</button>
+<p class="small">Tilkoblet betyr at Render har tilgang til OneDrive. En sikkerhetskopi regnes ikke som ferdig før opplastingen er kontrollert.</p>
 </section>
-<details class="box"><summary style="cursor:pointer;font-size:17px;font-weight:700">Alternativ: Windows-kopi med eksisterende OneDrive-synkronisering</summary>
-<section class="box">
-<h2>Anbefalt: OneDrive uten ny Microsoft-innlogging</h2>
-<p>Bruk OneDrive-programmet som allerede er logget inn i Windows. Installer den lokale
-bakgrunnskopien én gang. Den kjører ved Windows-pålogging og sjekker kl. 03.30 og 08.15 om ny,
-SHA256-verifisert PAPER-backup må hentes fra Render.</p>
-<p><a href="https://github.com/aikongen2026/Trading-remote/blob/main/scripts/install-local-onedrive-backup.ps1" target="_blank" rel="noopener noreferrer">Åpne Windows-installasjonsskriptet</a> (velg <strong>Download raw file</strong> på GitHub).
-Lagre filen på PC-en og kjør den med PowerShell. Du trenger bare passordet til
-Tradingbot-nettsiden én gang, <strong>ikke Microsoft-passordet</strong>.</p>
-<p>Arkivet lagres i <code>OneDrive - Straye AS / AI / TR bots / Lagring / Backups</code>.
-Når PC-en er avslått, fortsetter boten å handle i PAPER, men selve OneDrive-overføringen
-blir utsatt til neste Windows-pålogging. Ingen lagringsfiler slettes fra Render automatisk.</p>
-<p class="small">Sjekk at OneDrive-ikonet viser at opplastingen er ferdig før du regner
-kopien som sikkerhetskopiert i skyen. Den sikre, direkte serverkoblingen nedenfor krever separat Microsoft-godkjenning
-og kan ikke aktiveres uten det.</p>
-</details>
-<section class="box"><h2>Pågående PAPER-backup på Render</h2>
-<p>Dette viser bygging og nedlasting på Render, ikke om Windows har synkronisert filen til OneDrive. Fullført cloud-sync bekreftes i OneDrive-mappen.</p>
-<div id="backupJobStatus" class="status" role="status" aria-live="polite">Henter backupstatus …</div>
-<button id="refreshJobStatus" type="button">Oppdater backupstatus</button></section>
-<section class="box"><h2>Direkte OneDrive-tilkobling</h2><p class="small">Det må stå «TILKOBLET» etter at Microsoft-godkjenningen er fullført. En komplett arkivkopi må deretter verifiseres separat.</p><div id="serverStatus" class="status" role="status" aria-live="polite">Kontrollerer …</div><button id="refreshStatus" type="button">Oppdater status</button></section>
-<details class="box"><summary style="cursor:pointer;font-size:18px;font-weight:700">Bare for direkte Render → OneDrive (krever separat Microsoft-godkjenning)</summary>
-<p class="small">Denne funksjonen er ikke nødvendig for Windows-backupen. La den være lukket dersom du ikke ønsker en ny Microsoft-godkjenning.</p>
+<section class="box"><h2>Godkjenn rclone én gang</h2>
+<p>Du har allerede <code>rclone.exe</code> i <code>OneDrive - Straye AS / AI / TR bots / Lagring / rclone-v1.76.0-windows-amd64</code>. Den behøves kun til første godkjenning, ikke til den senere automatiske overføringen.</p>
 <ol>
-<li>Installer <a href="https://rclone.org/downloads/" target="_blank" rel="noopener noreferrer">rclone (gratis)</a> på Windows-PC-en om det ikke allerede er installert.</li>
-<li>Åpne PowerShell i mappen med rclone.exe og kjør <code>.\rclone.exe authorize "onedrive"</code>. Logg inn med OneDrive-kontoen som har mappen <strong>AI / TR bots / Lagring</strong>.</li>
-<li>Kopier kun JSON-objektet som rclone skriver ut, ikke annen terminaltekst. Lim det inn under. <strong>Dette er en hemmelig nøkkel – aldri lim den inn i chat eller GitHub.</strong></li>
-<li>Fyll inn det vanlige Tradingbot-passordet, og klikk <strong>Koble OneDrive til server</strong>. Serveren kontrollerer tilgang til riktig OneDrive-mappe før koblingen lagres.</li>
+<li>Åpne PowerShell én gang i mappen med <code>rclone.exe</code> og kjør <code>.\rclone.exe authorize "onedrive"</code>.</li>
+<li>Godkjenn rclone i nettleseren med Microsoft-kontoen som har <code>AI / TR bots / Lagring</code>. Du oppretter ingen Entra-app.</li>
+<li>Kopier bare JSON-objektet som vises mellom «Paste the following» og «End paste» til feltet under. Ikke send det i chatten eller lagre det i OneDrive.</li>
+<li>Legg inn Tradingbot-passordet og velg <strong>Koble rclone til Render</strong>. Serveren kontrollerer riktig OneDrive-mappe og lagrer fornyelsestilgangen privat.</li>
 </ol>
 <form id="oneDrivePairForm" autocomplete="off">
-<label for="oneDriveToken">OneDrive-autorisasjon (JSON)</label>
+<label for="oneDriveToken">Engangsautorisasjon fra rclone (hemmelig JSON)</label>
 <textarea id="oneDriveToken" spellcheck="false" autocapitalize="off" autocomplete="off" required placeholder='{"access_token":"…","refresh_token":"…","expiry":"…"}'></textarea>
 <label for="dashboardPass">Passord for Trading Bot Remote</label>
 <input id="dashboardPass" type="password" autocomplete="off" required>
-<button id="connectButton" type="submit">Koble OneDrive til server</button>
-<p id="pairResult" class="status" role="status" aria-live="polite">Ingen token er sendt.</p>
+<button id="connectButton" type="submit">Koble rclone til Render</button>
+<p id="pairResult" class="status" role="status" aria-live="polite">Venter på engangsgodkjenning.</p>
 </form>
-<p class="small">Passord og autorisasjon lagres ikke av denne siden. Serveren oppbevarer fornyelsesnøkkelen privat på sin vedvarende disk når mappen er verifisert. Ingen data slettes automatisk uten kvittert overføring.</p></details>
+<p class="small">Token er en hemmelig tilgangsnøkkel. Lim den kun inn på Tradingbot-nettsiden over HTTPS – aldri i ChatGPT, e-post eller GitHub. Windows er ikke involvert i senere sikkerhetskopiering.</p>
+</section>
+<section class="box"><h2>Lavest mulig Render-belastning</h2>
+<p>Serveren arkiverer ferdige data i mindre deler og frigjør bare lokale arkivkopier etter verifisert opplasting. Aktive databaser, kjøp/salg, PAPER/SIM og risikoinnstillinger beholdes på Render.</p>
+<p class="small">Kopiering begrenses av tilgjengelig minne, disk og Render-båndbredde. Ingen fil slettes før verifisering, og tilkobling alene reduserer ikke databaseplassen.</p>
+</section>
 </main><script src="/static/onedrive-setup.js" defer></script></body></html>
