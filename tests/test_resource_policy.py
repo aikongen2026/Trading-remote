@@ -83,6 +83,18 @@ class BudgetTests(unittest.TestCase):
             self.assertTrue(result['new_entries_blocked'])
             self.assertTrue(path.exists())
 
+    def test_optional_snapshots_do_not_restart_with_only_86mb_remaining(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+                os.environ, {'TRADINGBOT_STATE_BUDGET_MB': '256'}):
+            path = Path(root) / 'learning_v3.sqlite'
+            with path.open('wb') as stream:
+                stream.truncate(170 * 1024 * 1024)
+            status = disk_budget(root, refresh=True)
+            self.assertLess(status['remaining_mb'], 96)
+            self.assertFalse(status['telemetry_allowed'])
+            self.assertFalse(status['new_entries_blocked'])
+            self.assertEqual(status['telemetry_resume_threshold_mb'], 96)
+
     def test_compact_diagnostics_does_not_mutate_original(self):
         original = {'intelligence': {'latest_news': ['large'], 'regime_score': 50}, 'paper': True}
         compact = compact_status(original)

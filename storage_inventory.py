@@ -1,6 +1,8 @@
 """Read-only, bounded state volume inventory; never reads data or credentials."""
 from __future__ import annotations
 import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 MAX_FILES = 20000
@@ -61,3 +63,26 @@ def state_file_inventory(root, *, max_files=MAX_FILES):
         "largest_storage_files": [{"name": name, "mb": round(size / 1048576, 2)} for size, name in largest],
         "read_only": True,
     }
+
+
+def learning_sqlite_pages(root):
+    """Constant-time, read-only metadata. Never inspect SQL rows or secrets."""
+    path = Path(root) / "learning_v3.sqlite"
+    if not path.is_file():
+        return {"available": False}
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro",
+                                     uri=True, timeout=2)) as db:
+            db.execute("PRAGMA query_only=ON")
+            pages = int(db.execute("PRAGMA page_count").fetchone()[0])
+            free = int(db.execute("PRAGMA freelist_count").fetchone()[0])
+            size = int(db.execute("PRAGMA page_size").fetchone()[0])
+            mode = int(db.execute("PRAGMA auto_vacuum").fetchone()[0])
+        return {"available": True, "page_count": pages,
+                "freelist_pages": free, "page_size": size,
+                "auto_vacuum_mode": mode,
+                "freelist_mb": round(free * size / 1048576, 2),
+                "file_mb": round(pages * size / 1048576, 2),
+                "read_only": True}
+    except (sqlite3.Error, OSError, ValueError):
+        return {"available": False, "reason": "SQLITE_READ_ONLY_QUERY_FAILED"}

@@ -87,9 +87,11 @@ GOOGLE_BACKUP = GoogleDriveBackup(trading_bot.STATE_DIR)
 def report_storage_status():
     rclone = RCLONE_BACKUP.status()
     graph = ONEDRIVE_BACKUP.status()
+    use_graph = bool(graph['configured'] and graph['connected'])
     return {
-        'connected': bool(rclone['connected'] or (graph['configured'] and graph['connected'])),
-        'destination': rclone['destination'],
+        'connected': bool(rclone['connected'] or use_graph),
+        'destination': graph['destination'] if use_graph else rclone['destination'],
+        'backend': 'microsoft_graph' if use_graph else ('rclone' if rclone['connected'] else 'none'),
         'rclone': rclone, 'graph': graph,
     }
 
@@ -127,6 +129,45 @@ def onedrive_server_setup():
         "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
     )
     return response
+
+
+@app.get("/api/onedrive/graph-status")
+def onedrive_graph_status():
+    response = jsonify(ONEDRIVE_BACKUP.status())
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.post("/api/onedrive/graph-app")
+def onedrive_graph_app():
+    """Authenticated one-time Entra app registration for browser OAuth approval."""
+    if not request.is_secure:
+        return jsonify({"ok": False, "error": "https_required"}), 403
+    now = time.monotonic()
+    with _PAIR_LOCK:
+        _PAIR_FAILURES[:] = [x for x in _PAIR_FAILURES if now - x < 3600]
+        if len(_PAIR_FAILURES) >= 10:
+            return jsonify({"ok": False, "error": "rate_limited"}), 429
+        supplied = request.headers.get("X-Setup-Password", "")
+        expected = os.getenv("DASHBOARD_PASSWORD", "").strip()
+        if not expected or not hmac.compare_digest(supplied, expected):
+            _PAIR_FAILURES.append(now)
+            return jsonify({"ok": False, "error": "unauthorized"}), 401
+    if not env_bool("ALPACA_PAPER", True):
+        return jsonify({"ok": False, "error": "paper_only_required"}), 403
+    if not request.is_json or request.content_length is None or request.content_length > 2048:
+        return jsonify({"ok": False, "error": "invalid_content"}), 400
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "invalid_request"}), 400
+    try:
+        ONEDRIVE_BACKUP.configure_app(
+            data.get("client_id"), data.get("client_secret"),
+            data.get("tenant") or "organizations")
+    except OneDriveBackupError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True, "status": ONEDRIVE_BACKUP.status(),
+                    "authorize_url": "/onedrive/backup"})
 
 
 @app.post("/api/onedrive/pair")
@@ -199,7 +240,9 @@ def google_drive_status():
 
 @app.get("/api/onedrive/status")
 def onedrive_status():
-    return jsonify(RCLONE_BACKUP.status())
+    response = jsonify(report_storage_status())
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 ENGINE_THREAD: threading.Thread | None = None
@@ -376,6 +419,9 @@ def main() -> None:
         state_file_inventory(trading_bot.STATE_DIR), sort_keys=True), flush=True)
     print('STATE_STORAGE_BUDGET ' + __import__('json').dumps(
         disk_budget(trading_bot.STATE_DIR, refresh=True), sort_keys=True), flush=True)
+    from storage_inventory import learning_sqlite_pages
+    print('LEARNING_SQLITE_PAGES ' + __import__('json').dumps(
+        learning_sqlite_pages(trading_bot.STATE_DIR), sort_keys=True), flush=True)
     print('ONEDRIVE_STORAGE_STATUS ' + __import__('json').dumps({
         'destination': RCLONE_BACKUP.folder,
         'rclone_drive_configured': bool(RCLONE_BACKUP.drive_id),

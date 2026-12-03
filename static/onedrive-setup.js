@@ -17,8 +17,10 @@ function summary(data) {
    + "\nSiste verifiserte backup: " + (r.last_success_utc || "Ingen ennå")
    + "\nSist verifisert arkiv: " + (r.archive_last_success_utc || "Ingen ennå")
    + "\nBackupfeil: " + (r.last_error || "Ingen registrert");
- if (g.configured && g.connected) return "Microsoft Graph-kobling aktiv.\nMappe: " + destination
-   + "\nSiste verifiserte backup: " + (g.last_success_utc || "Ingen ennå");
+ if (g.configured && g.connected) return "Microsoft Graph-kobling: TILKOBLET\nMappe: " + (g.destination || destination)
+   + "\nSiste verifiserte backup: " + (g.last_success_utc || "Ingen ennå")
+   + "\nSiste backupforsøk: " + (g.last_attempt_utc || "Ingen")
+   + "\nFeil: " + (g.last_error || "Ingen registrert");
  return "Direkte skyforbindelse: IKKE TILKOBLET (helt normalt med Windows-backup)\nMappe: " + destination
    + "\nDenne statusen er uavhengig av PC-ens OneDrive-synkronisering.";
 }
@@ -69,6 +71,51 @@ async function refreshBackup() {
  }
 }
 dom.addEventListener("DOMContentLoaded",()=>{
+ const graphForm=byId("graphAppForm");
+ graphForm?.addEventListener("submit",async event=>{
+  event.preventDefault();
+  const button=byId("graphConnectButton"),out=byId("graphSetupResult");
+  button.disabled=true;
+  out.textContent="Lagrer konfigurasjonen sikkert på Render …";
+  const token=byId("graphClientSecret").value;
+  const password=byId("graphPass").value;
+  try {
+   const response=await fetch("/api/onedrive/graph-app",{
+    method:"POST",credentials:"same-origin",cache:"no-store",
+    headers:{"Content-Type":"application/json","X-Setup-Password":password},
+    body:JSON.stringify({
+     client_id:byId("graphClientId").value.trim(),
+     client_secret:token,tenant:byId("graphTenant").value.trim()||"organizations"
+    })
+   });
+   const value=await response.json();
+   if(!response.ok||value.ok!==true)throw new Error(value.error||"setup_failed");
+   out.textContent="Appen er lagret. Åpner Microsoft for din godkjenning …";
+   root.location.assign("/onedrive/backup");
+  }catch(err){out.textContent="Kunne ikke lagre appregistreringen: "+(err.message||"ukjent feil")+
+   ". Kontroller Client ID, Client secret, passord og appregistreringen.";}
+  finally {
+   byId("graphClientSecret").value="";byId("graphPass").value="";
+   button.disabled=false;
+  }
+ });
+ async function refreshGraph() {
+  const elem=byId("graphStatus");
+  try {
+   const r=await fetch("/api/onedrive/graph-status",{credentials:"same-origin",cache:"no-store"});
+   if(!r.ok)throw new Error("status_error");
+   const s=await r.json();
+   elem.textContent=s.connected?
+    "Microsoft er koblet til.\nSiste verifiserte OneDrive-backup: "+(s.last_success_utc||"INGEN ENNÅ")+
+    "\nSiste backupforsøk: "+(s.last_attempt_utc||"ingen")+
+    "\nSiste feil: "+(s.last_error||"ingen registrert")+
+    "\nUtsatt fordi: "+(s.deferred_reason||"ikke utsatt")+
+    "\nAntall databaser i verifisert backup: "+(s.files_verified||0):
+    s.configured?"Microsoft-appen er registrert. Klikk «Godkjenn OneDrive hos Microsoft».":
+    "Appregistrering mangler på Render. Gjennomfør trinnene under én gang.";
+  }catch{elem.textContent="Appstatus utilgjengelig. Ingen OneDrive-forbindelse kan bekreftes.";}
+ }
+ refreshGraph();
  byId("refreshStatus").addEventListener("click",refresh);
  byId("refreshJobStatus")?.addEventListener("click",refreshBackup);
  byId("oneDrivePairForm").addEventListener("submit",async event=>{
