@@ -103,7 +103,12 @@ dom.addEventListener("DOMContentLoaded",()=>{
    const r=await fetch("/api/onedrive/graph-status",{credentials:"same-origin",cache:"no-store"});
    if(!r.ok)throw new Error("status_error");
    const s=await r.json();
-   elem.textContent=s.connected?"Microsoft er koblet til. Siste vellykkede backup: "+(s.last_success_utc||"ingen ennå"):
+   elem.textContent=s.connected?
+    "Microsoft er koblet til.\nSiste verifiserte OneDrive-backup: "+(s.last_success_utc||"INGEN ENNÅ")+
+    "\nSiste backupforsøk: "+(s.last_attempt_utc||"ingen")+
+    "\nSiste feil: "+(s.last_error||"ingen registrert")+
+    "\nUtsatt fordi: "+(s.deferred_reason||"ikke utsatt")+
+    "\nAntall databaser i verifisert backup: "+(s.files_verified||0):
     s.configured?"Microsoft-appen er registrert. Klikk «Godkjenn OneDrive hos Microsoft».":
     "Appregistrering mangler på Render. Gjennomfør trinnene under én gang.";
   }catch{elem.textContent="Appstatus utilgjengelig. Ingen OneDrive-forbindelse kan bekreftes.";}
