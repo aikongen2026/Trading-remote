@@ -146,7 +146,21 @@ function Invoke-Backup {
     $temp = Join-Path $env:TEMP ('.trbot-' + [Guid]::NewGuid().ToString('N') + '.partial')
     try {
         # Build ZIP in the cloud first, then transfer it only once it is ready.
-        $started = Invoke-RestMethod -Uri "$baseUrl/api/evidence-backup/start" -Method POST -WebSession $http -ContentType 'application/json' -Body '{}' -TimeoutSec 40
+        try {
+            $started = Invoke-RestMethod -Uri "$baseUrl/api/evidence-backup/start" -Method POST -WebSession $http -ContentType 'application/json' -Body '{}' -TimeoutSec 40
+        } catch {
+            $httpStatus = $null
+            if ($null -ne $_.Exception.Response) {
+                try { $httpStatus = [int]$_.Exception.Response.StatusCode } catch {}
+            }
+            # The busy-session / bandwidth guard returns HTTP 429.
+            # No archive is created, no Windows data is deleted.
+            if ($httpStatus -eq 429) {
+                Write-Host 'Backup utsatt av Render (handelsaktivitet eller kapasitet). Automatisk nytt forsoek ved neste planlagte stilleperiode.' -ForegroundColor Yellow
+                return $null
+            }
+            throw
+        }
         $jobId = [string]$started.id
         if (-not $jobId -or $started.phase -notin @('ready','building')) {
             throw ('Backup ble ikke startet: ' + [string]$started.error)
@@ -254,18 +268,26 @@ if (-not $SkipScheduling) {
             $scriptPath.Replace('"','') + '" -RunBackup -TargetDirectory "' +
             $TargetDirectory.Replace('"','') + '" -MinHoursBetweenBackups ' + $MinHoursBetweenBackups
     $taskAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $args
+    # Both attempts fall outside the extended US equity session, including
+    # US/EU DST transitions. In Europe/Oslo: 03:30 / 08:15.
+    # Other host timezones should adjust these triggers manually.
+    $taskEarly = New-ScheduledTaskTrigger -Daily -At '03:30'
     $taskDaily = New-ScheduledTaskTrigger -Daily -At '08:15'
     $taskLogon = New-ScheduledTaskTrigger -AtLogOn -User $identity
     $taskSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 3)
     $taskPrincipal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $taskName -Action $taskAction -Trigger @($taskDaily,$taskLogon) -Settings $taskSettings -Principal $taskPrincipal -Force | Out-Null
-    Write-Host ('AUTOMATISK BACKUP PLANLAGT: ' + $taskName + ' / daglig og ved Windows-paalogging.') -ForegroundColor Green
+    Register-ScheduledTask -TaskName $taskName -Action $taskAction -Trigger @($taskEarly,$taskDaily,$taskLogon) -Settings $taskSettings -Principal $taskPrincipal -Force | Out-Null
+    Write-Host ('AUTOMATISK BACKUP PLANLAGT: ' + $taskName + ' / 03:30, 08:15 og ved Windows-paalogging.') -ForegroundColor Green
     Write-Host ('Nytt uttrekk hoyst hver ' + $MinHoursBetweenBackups + '. time, med nett-/kapasitetsvern fra Render.')
 }
 Write-Host 'Tester komplett sikkerhetskopi fra Render (ingen Microsoft-innlogging) ...'
 try {
-    $null = Invoke-Backup
-    Write-Host 'FERDIG: Verifisert kopi lagret lokalt i OneDrive-mappen.' -ForegroundColor Green
+    $verifiedArchive = Invoke-Backup
+    if ($verifiedArchive) {
+        Write-Host 'FERDIG: Verifisert kopi lagret lokalt i OneDrive-mappen.' -ForegroundColor Green
+    } else {
+        Write-Host 'BACKUP UTSATT: Ingen ny ZIP bekreftet. Planlagt jobb proever igjen automatisk.' -ForegroundColor Yellow
+    }
 } catch {
     Write-Warning ('Foerste backup ble ikke verifisert: ' + $_.Exception.Message)
     Write-Warning 'Ingen serverdata er slettet. Den planlagte jobben prover igjen ved neste kjoering.'
