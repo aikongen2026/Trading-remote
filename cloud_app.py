@@ -387,6 +387,7 @@ def main() -> None:
     print('ONEDRIVE_STORAGE_STATUS ' + __import__('json').dumps({
         'destination': RCLONE_BACKUP.folder,
         'rclone_drive_configured': bool(RCLONE_BACKUP.drive_id),
+        'rclone_binary_ready': bool(RCLONE_BACKUP.binary),
         'rclone_connected': RCLONE_BACKUP.connected(),
         'graph_configured': ONEDRIVE_BACKUP.configured(),
         'graph_connected': ONEDRIVE_BACKUP.connected(),
