@@ -12,7 +12,31 @@ button:disabled{opacity:.5;cursor:wait}p,li{max-width:75ch}code{background:#0615
 </style></head><body><main>
 <p><a href="/">← Tilbake til Trading Bot Remote</a></p>
 <h1>Backup til OneDrive – status</h1>
-<p><strong>Du har valgt Windows-løsningen uten ny Microsoft-innlogging.</strong> Du skal ikke fylle inn autorisasjons-JSON nedenfor. Windows henter arkivet fra Render, og ditt allerede innloggede OneDrive-program synkroniserer filen når den er ferdig.</p>
+<p><strong>Direkte Render → OneDrive</strong> lar boten arkivere uten Windows-PC. Godkjenn Microsoft-tilgangen én gang; selve backupen er en separat prosess. Engangsgodkjenning alene frigjør ikke Render-disk eller RAM.</p>
+<section class="box" id="directGraphSetup">
+<h2>1. Gjør klar engangsgodkjenning hos Microsoft</h2>
+<p id="graphStatus" class="status" role="status" aria-live="polite">Kontrollerer Microsoft-appoppsett …</p>
+<p>Microsoft krever at en app er registrert for å gi Render sikker tilgang. Dette er gratis, men organisasjonen kan kreve godkjenning fra Microsoft-administrator.</p>
+<ol>
+<li>Åpne <a href="https://entra.microsoft.com/" target="_blank" rel="noopener noreferrer">Microsoft Entra</a> og gå til <strong>Identitet → Applikasjoner → Appregistreringer → Ny registrering</strong>. Navn: <strong>TradingBot OneDrive Backup</strong>; velg kontoer i denne organisasjonen.</li>
+<li>Under <strong>Authentication</strong>: legg til plattform <strong>Web</strong> og nøyaktig Redirect URI:
+<code>https://trading-remote.onrender.com/onedrive/oauth/callback</code>.</li>
+<li>Under <strong>API permissions</strong>: Microsoft Graph, <strong>delegated</strong> <code>Files.ReadWrite</code> og <code>User.Read</code>. Microsoft ber også om <code>offline_access</code> ved samtykke. Noen bedrifter krever admin-godkjenning.</li>
+<li>Under <strong>Certificates &amp; secrets</strong>: opprett en ny <strong>Client secret</strong>. Kopier <em>Value</em>, ikke Secret ID. Kopier også <strong>Application (client) ID</strong> fra Overview.</li>
+</ol>
+<p class="small">Ikke legg Client secret i ChatGPT eller GitHub. Skjemaet under sender den direkte over HTTPS til din Render-tjeneste, hvor den lagres med begrensede filrettigheter. Den blir ikke vist igjen.</p>
+<form id="graphAppForm" autocomplete="off">
+<label for="graphClientId">Application (client) ID</label><input id="graphClientId" type="text" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" required autocomplete="off">
+<label for="graphClientSecret">Client secret – Value</label><input id="graphClientSecret" type="password" required autocomplete="off">
+<label for="graphTenant">Tenant / Directory ID (valgfritt)</label><input id="graphTenant" type="text" placeholder="organizations" autocomplete="off">
+<label for="graphPass">Tradingbot-passord</label><input id="graphPass" type="password" required autocomplete="off">
+<button id="graphConnectButton" type="submit">Lagre oppsett og åpne Microsoft-godkjenning</button>
+<p id="graphSetupResult" class="status" role="status" aria-live="polite">Ingen Microsoft-app er registrert gjennom skjemaet.</p>
+</form>
+<p><a href="/onedrive/backup" id="graphApproveLink">2. Godkjenn OneDrive hos Microsoft</a> – knappen er klar når appregistreringen er lagret.</p>
+<p class="small">Kun PAPER/SIM. OneDrive-tilgangen er til arkivering; den kan ikke sende handelsordre.</p>
+</section>
+<details class="box"><summary style="cursor:pointer;font-size:17px;font-weight:700">Alternativ: Windows-kopi med eksisterende OneDrive-synkronisering</summary>
 <section class="box">
 <h2>Anbefalt: OneDrive uten ny Microsoft-innlogging</h2>
 <p>Bruk OneDrive-programmet som allerede er logget inn i Windows. Installer den lokale
@@ -27,12 +51,12 @@ blir utsatt til neste Windows-pålogging. Ingen lagringsfiler slettes fra Render
 <p class="small">Sjekk at OneDrive-ikonet viser at opplastingen er ferdig før du regner
 kopien som sikkerhetskopiert i skyen. Den sikre, direkte serverkoblingen nedenfor krever separat Microsoft-godkjenning
 og kan ikke aktiveres uten det.</p>
-</section>
+</details>
 <section class="box"><h2>Pågående PAPER-backup på Render</h2>
 <p>Dette viser bygging og nedlasting på Render, ikke om Windows har synkronisert filen til OneDrive. Fullført cloud-sync bekreftes i OneDrive-mappen.</p>
 <div id="backupJobStatus" class="status" role="status" aria-live="polite">Henter backupstatus …</div>
 <button id="refreshJobStatus" type="button">Oppdater backupstatus</button></section>
-<section class="box"><h2>Direkte skytilkobling – valgfritt</h2><p class="small">«IKKE TILKOBLET» her er normalt når Windows-PC-en brukes som mellomledd. Du trenger ikke gjøre noe i denne delen.</p><div id="serverStatus" class="status" role="status" aria-live="polite">Kontrollerer …</div><button id="refreshStatus" type="button">Oppdater status</button></section>
+<section class="box"><h2>Direkte OneDrive-tilkobling</h2><p class="small">Det må stå «TILKOBLET» etter at Microsoft-godkjenningen er fullført. En komplett arkivkopi må deretter verifiseres separat.</p><div id="serverStatus" class="status" role="status" aria-live="polite">Kontrollerer …</div><button id="refreshStatus" type="button">Oppdater status</button></section>
 <details class="box"><summary style="cursor:pointer;font-size:18px;font-weight:700">Bare for direkte Render → OneDrive (krever separat Microsoft-godkjenning)</summary>
 <p class="small">Denne funksjonen er ikke nødvendig for Windows-backupen. La den være lukket dersom du ikke ønsker en ny Microsoft-godkjenning.</p>
 <ol>

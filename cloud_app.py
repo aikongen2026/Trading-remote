@@ -129,6 +129,45 @@ def onedrive_server_setup():
     return response
 
 
+@app.get("/api/onedrive/graph-status")
+def onedrive_graph_status():
+    response = jsonify(ONEDRIVE_BACKUP.status())
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.post("/api/onedrive/graph-app")
+def onedrive_graph_app():
+    """Authenticated one-time Entra app registration for browser OAuth approval."""
+    if not request.is_secure:
+        return jsonify({"ok": False, "error": "https_required"}), 403
+    now = time.monotonic()
+    with _PAIR_LOCK:
+        _PAIR_FAILURES[:] = [x for x in _PAIR_FAILURES if now - x < 3600]
+        if len(_PAIR_FAILURES) >= 10:
+            return jsonify({"ok": False, "error": "rate_limited"}), 429
+        supplied = request.headers.get("X-Setup-Password", "")
+        expected = os.getenv("DASHBOARD_PASSWORD", "").strip()
+        if not expected or not hmac.compare_digest(supplied, expected):
+            _PAIR_FAILURES.append(now)
+            return jsonify({"ok": False, "error": "unauthorized"}), 401
+    if not env_bool("ALPACA_PAPER", True):
+        return jsonify({"ok": False, "error": "paper_only_required"}), 403
+    if not request.is_json or request.content_length is None or request.content_length > 2048:
+        return jsonify({"ok": False, "error": "invalid_content"}), 400
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "invalid_request"}), 400
+    try:
+        ONEDRIVE_BACKUP.configure_app(
+            data.get("client_id"), data.get("client_secret"),
+            data.get("tenant") or "organizations")
+    except OneDriveBackupError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True, "status": ONEDRIVE_BACKUP.status(),
+                    "authorize_url": "/onedrive/backup"})
+
+
 @app.post("/api/onedrive/pair")
 def onedrive_pair():
     # Strictly isolated setup endpoint; no browser session, no trading actions.

@@ -86,6 +86,27 @@ class OneDriveBackupTests(unittest.TestCase):
         self.env.stop()
         self.dir.cleanup()
 
+    def test_private_graph_app_registration_survives_restart(self):
+        with patch.dict(os.environ, {"ONEDRIVE_CLIENT_ID": "", "ONEDRIVE_CLIENT_SECRET": ""}):
+            app = OneDriveBackup(self.root, session=self.session)
+            self.assertFalse(app.configured())
+            client_id = "01234567-89ab-cdef-0123-456789abcdef"
+            app.configure_app(client_id, "test-secret-value-01234567", "organizations")
+            self.assertTrue(app.configured())
+            self.assertTrue(app.app_config_path.is_file())
+            data = json.loads(app.app_config_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["client_id"], client_id)
+            self.assertEqual(data["client_secret"], "test-secret-value-01234567")
+            self.assertEqual(app.app_config_path.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn("client_secret", app.status())
+            after_restart = OneDriveBackup(self.root, session=self.session)
+            self.assertTrue(after_restart.configured())
+            self.assertNotIn("test-secret", json.dumps(after_restart.status()))
+            with self.assertRaisesRegex(OneDriveBackupError, "CLIENT_ID_INVALID"):
+                app.configure_app("invalid-id", "test-secret-value-01234567")
+            with self.assertRaisesRegex(OneDriveBackupError, "CLIENT_SECRET_INVALID"):
+                app.configure_app(client_id, "short")
+
     def test_sqlite_snapshot_integrity(self):
         db = self.root / "learning_v3.sqlite"
         with sqlite3.connect(db) as conn:

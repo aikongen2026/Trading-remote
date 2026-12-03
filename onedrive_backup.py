@@ -49,9 +49,13 @@ def _read_json(path):
 class OneDriveBackup:
     def __init__(self, state_dir, session=None):
         self.state = Path(state_dir)
-        self.client_id = os.getenv("ONEDRIVE_CLIENT_ID", "").strip()
-        self.client_secret = os.getenv("ONEDRIVE_CLIENT_SECRET", "").strip()
-        self.tenant = os.getenv("ONEDRIVE_TENANT", "organizations").strip()
+        self.app_config_path = self.state / ".onedrive_graph_app.json"
+        # An owner-provisioned confidential Entra app is stored only on the
+        # private persistent Render volume, never in GitHub or a web response.
+        local_config = _read_json(self.app_config_path)
+        self.client_id = os.getenv("ONEDRIVE_CLIENT_ID", "").strip() or str(local_config.get("client_id") or "").strip()
+        self.client_secret = os.getenv("ONEDRIVE_CLIENT_SECRET", "").strip() or str(local_config.get("client_secret") or "")
+        self.tenant = (os.getenv("ONEDRIVE_TENANT", "").strip() or str(local_config.get("tenant") or "organizations").strip())
         self.folder = os.getenv("ONEDRIVE_FOLDER", "AI/tradingbot").strip("/")
         self.expected_email = os.getenv("ONEDRIVE_EXPECTED_EMAIL", "").strip().lower()
         self.token_path = self.state / "onedrive_tokens.json"
@@ -68,6 +72,50 @@ class OneDriveBackup:
 
     def configured(self):
         return bool(self.client_id and self.client_secret)
+
+    def configure_app(self, client_id, client_secret, tenant="organizations"):
+        """One-time setup of the owner's Microsoft Entra confidential app.
+
+        The browser talks directly to the authenticated trading dashboard.
+        These values are never returned to the browser after submission.
+        """
+        if os.getenv("ALPACA_PAPER", "true").lower() not in ("true", "1", "yes", "on"):
+            raise OneDriveBackupError("PAPER_ONLY_REQUIRED")
+        if os.getenv("ONEDRIVE_CLIENT_ID", "").strip() or os.getenv("ONEDRIVE_CLIENT_SECRET", "").strip():
+            raise OneDriveBackupError("RENDER_ENV_OVERRIDES_SETUP")
+        if self.connected():
+            raise OneDriveBackupError("ALREADY_CONNECTED")
+        if not isinstance(client_id, str) or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", client_id.strip()):
+            raise OneDriveBackupError("CLIENT_ID_INVALID")
+        if not isinstance(client_secret, str) or not (12 <= len(client_secret) <= 512) or any(ord(c) < 32 for c in client_secret):
+            raise OneDriveBackupError("CLIENT_SECRET_INVALID")
+        if not isinstance(tenant, str) or not re.fullmatch(r"organizations|[0-9a-fA-F-]{36}", tenant.strip()):
+            raise OneDriveBackupError("TENANT_INVALID")
+        with self.lock:
+            config = {"client_id": client_id.strip(), "client_secret": client_secret, "tenant": tenant.strip()}
+            self.state.mkdir(parents=True, exist_ok=True)
+            temporary = None
+            try:
+                fd, tmp = tempfile.mkstemp(dir=self.state, prefix=".onedrive-graph-app-")
+                temporary = Path(tmp)
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(config, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, self.app_config_path)
+                os.chmod(self.app_config_path, 0o600)
+            except OSError as exc:
+                raise OneDriveBackupError("APP_CONFIG_STORAGE_ERROR") from exc
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+            self.client_id = config["client_id"]
+            self.client_secret = config["client_secret"]
+            self.tenant = config["tenant"]
+            self.health_data["last_error"] = ""
+            self._save_health()
+            self.wake.set()
 
     def connected(self):
         return bool(_read_json(self.token_path).get("refresh_token"))

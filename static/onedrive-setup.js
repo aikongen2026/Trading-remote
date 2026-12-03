@@ -69,6 +69,46 @@ async function refreshBackup() {
  }
 }
 dom.addEventListener("DOMContentLoaded",()=>{
+ const graphForm=byId("graphAppForm");
+ graphForm?.addEventListener("submit",async event=>{
+  event.preventDefault();
+  const button=byId("graphConnectButton"),out=byId("graphSetupResult");
+  button.disabled=true;
+  out.textContent="Lagrer konfigurasjonen sikkert på Render …";
+  const token=byId("graphClientSecret").value;
+  const password=byId("graphPass").value;
+  try {
+   const response=await fetch("/api/onedrive/graph-app",{
+    method:"POST",credentials:"same-origin",cache:"no-store",
+    headers:{"Content-Type":"application/json","X-Setup-Password":password},
+    body:JSON.stringify({
+     client_id:byId("graphClientId").value.trim(),
+     client_secret:token,tenant:byId("graphTenant").value.trim()||"organizations"
+    })
+   });
+   const value=await response.json();
+   if(!response.ok||value.ok!==true)throw new Error(value.error||"setup_failed");
+   out.textContent="Appen er lagret. Åpner Microsoft for din godkjenning …";
+   root.location.assign("/onedrive/backup");
+  }catch(err){out.textContent="Kunne ikke lagre appregistreringen: "+(err.message||"ukjent feil")+
+   ". Kontroller Client ID, Client secret, passord og appregistreringen.";}
+  finally {
+   byId("graphClientSecret").value="";byId("graphPass").value="";
+   button.disabled=false;
+  }
+ });
+ async function refreshGraph() {
+  const elem=byId("graphStatus");
+  try {
+   const r=await fetch("/api/onedrive/graph-status",{credentials:"same-origin",cache:"no-store"});
+   if(!r.ok)throw new Error("status_error");
+   const s=await r.json();
+   elem.textContent=s.connected?"Microsoft er koblet til. Siste vellykkede backup: "+(s.last_success_utc||"ingen ennå"):
+    s.configured?"Microsoft-appen er registrert. Klikk «Godkjenn OneDrive hos Microsoft».":
+    "Appregistrering mangler på Render. Gjennomfør trinnene under én gang.";
+  }catch{elem.textContent="Appstatus utilgjengelig. Ingen OneDrive-forbindelse kan bekreftes.";}
+ }
+ refreshGraph();
  byId("refreshStatus").addEventListener("click",refresh);
  byId("refreshJobStatus")?.addEventListener("click",refreshBackup);
  byId("oneDrivePairForm").addEventListener("submit",async event=>{
