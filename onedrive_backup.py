@@ -415,6 +415,7 @@ class OneDriveBackup:
             if not part:
                 raise OneDriveBackupError("UPLOAD_SOURCE_TRUNCATED")
             end = offset+len(part)-1
+            self._release_read_cache(stream, offset, len(part))
             headers = {"Content-Length": str(len(part)),
                        "Content-Range": f"bytes {offset}-{end}/{total}",
                        "Content-Type": "application/octet-stream"}
@@ -454,13 +455,24 @@ class OneDriveBackup:
         return remote
 
     @staticmethod
+    @staticmethod
+    def _release_read_cache(handle, offset, size):
+        """Best effort: scanned file pages do not need to occupy Render cache."""
+        try:
+            if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                os.posix_fadvise(handle.fileno(), offset, size, os.POSIX_FADV_DONTNEED)
+        except (OSError, ValueError):
+            pass
+
     def _stream_hash(stream, maximum):
         digest, total = hashlib.sha256(), 0
         while chunk := stream.read(IO_CHUNK_BYTES):
+            offset = total
             total += len(chunk)
             if total > maximum:
                 raise OneDriveBackupError("BACKUP_TOO_LARGE")
             digest.update(chunk)
+            OneDriveBackup._release_read_cache(stream, offset, len(chunk))
         return digest.hexdigest(), total
 
     def _upload_verified(self, access, folder_id, filename, data, content_type):
