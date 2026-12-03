@@ -337,17 +337,47 @@ class OneDriveBackup:
                     raise OneDriveBackupError("DATABASE_TOO_LARGE")
                 from archive_safety import verify_no_credentials
                 try:
-                    verify_no_credentials(copied)  # Fixed-size scan, including chunk-boundary overlap.
+                    verify_no_credentials(copied)
                 except ValueError as exc:
-                    raise OneDriveBackupError("ARCHIVE_CREDENTIAL_PATTERN_BLOCKED") from exc
+                    if str(exc) != "ARCHIVE_CREDENTIAL_PATTERN_BLOCKED":
+                        raise OneDriveBackupError("ARCHIVE_SCAN_FAILED") from exc
+                    # SQLite snapshots can retain deleted-page remnants.
+                    # Compact ONLY a disposable copy, then rescan: active
+                    # credentials still block export, with no source changes.
+                    compact = Path(temporary) / "compact.sqlite"
+                    if shutil.disk_usage(temporary).free < copied.stat().st_size + 128 * 1024 * 1024:
+                        raise OneDriveBackupError("ARCHIVE_COMPACTION_SPACE_LOW") from exc
+                    try:
+                        with closing(sqlite3.connect(copied, timeout=15)) as compact_source:
+                            compact_source.execute("PRAGMA cache_size=-1024")
+                            compact_source.execute("PRAGMA temp_store=FILE")
+                            compact_source.execute("PRAGMA mmap_size=0")
+                            compact_source.execute("VACUUM INTO ?", (str(compact),))
+                        with closing(sqlite3.connect(compact, timeout=15)) as check:
+                            if check.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                                raise OneDriveBackupError("ARCHIVE_COMPACTION_INVALID")
+                    except sqlite3.Error as sql_error:
+                        raise OneDriveBackupError("ARCHIVE_COMPACTION_FAILED") from sql_error
+                    try:
+                        verify_no_credentials(compact)
+                    except ValueError as still_present:
+                        raise OneDriveBackupError("ARCHIVE_CREDENTIAL_PATTERN_BLOCKED") from still_present
+                    os.replace(compact, copied)
                 raw_digest = hashlib.sha256()
                 with copied.open("rb") as raw, destination.open("xb") as packed_file:
                     created = True
                     with gzip.GzipFile(filename="", mode="wb", fileobj=packed_file,
                                        compresslevel=3, mtime=0) as compressed:
+                        position = 0
                         while chunk := raw.read(IO_CHUNK_BYTES):
                             raw_digest.update(chunk)
                             compressed.write(chunk)
+                            try:
+                                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                                    os.posix_fadvise(raw.fileno(), position, len(chunk), os.POSIX_FADV_DONTNEED)
+                            except OSError:
+                                pass
+                            position += len(chunk)
                             if packed_file.tell() > MAX_UPLOAD_BYTES:
                                 raise OneDriveBackupError("BACKUP_TOO_LARGE")
                 with destination.open("rb") as packed:
@@ -550,8 +580,12 @@ class OneDriveBackup:
             self._save_health()
             return False
         try:
-            # Keep the existing conservative admission reserve. Snapshotting,
-            # hashing, gzip, upload and remote verification now use bounded I/O.
+            from evidence_backup_jobs import _backup_conflicts_with_us_stock_session
+            if _backup_conflicts_with_us_stock_session():
+                self.health_data['deferred_reason'] = 'EQUITY_SESSION'
+                self._save_health()
+                return False
+            # Keep memory headroom for risk checks and the market engine.
             memory = export_memory_status(reserve_mb=192)
             if not memory['allowed']:
                 self.health_data['deferred_reason'] = memory['error']
