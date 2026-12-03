@@ -1,10 +1,25 @@
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from storage_inventory import state_file_inventory
+from storage_inventory import state_file_inventory, learning_sqlite_pages
 
 
 class StorageInventoryTests(unittest.TestCase):
+    def test_read_only_learning_db_pages_never_inspects_rows(self):
+        with tempfile.TemporaryDirectory() as root:
+            dbfile = Path(root) / "learning_v3.sqlite"
+            with sqlite3.connect(dbfile) as db:
+                db.execute("CREATE TABLE decisions(data TEXT)")
+                db.execute("INSERT INTO decisions VALUES('private_test_value')")
+            before = dbfile.read_bytes()
+            result = learning_sqlite_pages(root)
+            self.assertTrue(result["available"])
+            self.assertTrue(result["read_only"])
+            self.assertGreater(result["page_count"], 0)
+            self.assertNotIn("private_test_value", str(result))
+            self.assertEqual(before, dbfile.read_bytes())
+
     def test_read_only_inventory_excludes_secrets_and_caps_walk(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
