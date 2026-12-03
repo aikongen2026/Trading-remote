@@ -5,4 +5,7 @@ for(const bad of ['not json','{}','{"refresh_token":"b","expiry":"c"}','[]'])ass
 assert.match(summary({destination:"AI/TR bots/Lagring",rclone:{connected:false}}),/IKKE TILKOBLET/);
 assert.match(summary({destination:"AI/TR bots/Lagring",rclone:{connected:true,last_success_utc:"2026-12-03"}}),/2026-12-03/);
 assert.match(summary({rclone:{connected:true}}),/Ingen ennå/);
+assert.match(require('./static/onedrive-setup.js').evidenceStatus({phase:'building',elapsed_seconds:88,stage:'snapshot',database:'learning_v3.sqlite',database_pages_percent:21}),/21 %/);
+assert.match(require('./static/onedrive-setup.js').evidenceStatus({phase:'error',error:'EVIDENCE_BUILD_TIMEOUT'}),/EVIDENCE_BUILD_TIMEOUT/);
+assert.match(require('./static/onedrive-setup.js').evidenceStatus({phase:'idle'}),/Ingen backupjobb/);
 console.log('server OneDrive setup tests passed');
