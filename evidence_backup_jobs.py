@@ -116,7 +116,7 @@ class BackupJobManager:
             # allowlist, credentials, account details or archive contents.
             def report(stage, filename, done, total):
                 stage = stage if stage in {
-                    "snapshot", "integrity", "credential_check", "hashing",
+                    "snapshot", "integrity", "credential_check", "compact", "hashing",
                     "compressing", "completed", "archive_hash"
                 } else "building"
                 filename = filename if filename in EVIDENCE_FILES or filename == "market_discovery.sqlite" else ""
@@ -162,7 +162,15 @@ class BackupJobManager:
             if handle is not None:
                 handle.close()
             # Only allow published error codes, no exception strings or paths.
-            error = str(exc) if type(exc).__name__ == "EvidenceArchiveError" else "archive_build_failed"
+            if isinstance(exc, EvidenceArchiveError):
+                error = str(exc)
+            elif isinstance(exc, ValueError) and str(exc) == "ARCHIVE_CREDENTIAL_PATTERN_BLOCKED":
+                error = "EVIDENCE_CREDENTIAL_PATTERN_BLOCKED"
+            elif isinstance(exc, OSError):
+                # Do not reveal paths, secret values or user information.
+                error = "EVIDENCE_TEMP_STORAGE_IO_ERROR"
+            else:
+                error = "archive_build_failed"
             print("EVIDENCE_BACKUP_FAILURE " + json.dumps({"code": error}), flush=True)
             with self.lock:
                 if self.job and self.job["id"] == job_id:

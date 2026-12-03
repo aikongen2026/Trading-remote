@@ -105,8 +105,39 @@ class EvidenceBackupTests(unittest.TestCase):
             db.execute('CREATE TABLE test_payload(value TEXT)')
             db.execute('INSERT INTO test_payload VALUES(?)',
                        ('{"access_token":"synthetic_test_credential_1234567890"}',))
-        with self.assertRaisesRegex(ValueError, 'ARCHIVE_CREDENTIAL_PATTERN_BLOCKED'):
+        with self.assertRaisesRegex(EvidenceArchiveError, 'EVIDENCE_CREDENTIAL_PATTERN_BLOCKED'):
             make_archive(self.root)
+
+
+    def test_deleted_credential_bytes_are_removed_only_from_temporary_snapshot(self):
+        """A safely compacted backup may not contain deleted token remnants."""
+        from archive_safety import PATTERN
+        self.create_data()
+        original = self.root / EVIDENCE_FILES[0]
+        marker = '{"refresh_token":"synthetic_deleted_test_token_1234567890"}'
+        with closing(sqlite3.connect(original)) as db, db:
+            db.execute("PRAGMA secure_delete=OFF")
+            db.execute("CREATE TABLE disposable(value TEXT)")
+            db.execute("INSERT INTO disposable VALUES(?)", (marker * 800,))
+            db.execute("DELETE FROM disposable")
+            db.execute("INSERT INTO disposable VALUES('keep_this_row')")
+        raw_before = original.read_bytes()
+        self.assertIsNotNone(PATTERN.search(raw_before))
+        stream, _, manifest = make_archive(self.root)
+        try:
+            with zipfile.ZipFile(stream) as archive:
+                exported = archive.read(EVIDENCE_FILES[0])
+                self.assertIsNone(PATTERN.search(exported))
+                with tempfile.TemporaryDirectory() as temp:
+                    destination = Path(temp) / "restored.sqlite"
+                    destination.write_bytes(exported)
+                    with closing(sqlite3.connect(destination)) as db:
+                        self.assertEqual(db.execute("SELECT value FROM disposable").fetchall(),
+                                         [("keep_this_row",)])
+                        self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        finally:
+            stream.close()
+        self.assertEqual(raw_before, original.read_bytes())
 
     def test_progress_is_reported_and_snapshot_can_abort_without_source_changes(self):
         self.create_data()
