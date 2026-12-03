@@ -415,6 +415,9 @@ def main() -> None:
         state_file_inventory(trading_bot.STATE_DIR), sort_keys=True), flush=True)
     print('STATE_STORAGE_BUDGET ' + __import__('json').dumps(
         disk_budget(trading_bot.STATE_DIR, refresh=True), sort_keys=True), flush=True)
+    from storage_inventory import learning_sqlite_pages
+    print('LEARNING_SQLITE_PAGES ' + __import__('json').dumps(
+        learning_sqlite_pages(trading_bot.STATE_DIR), sort_keys=True), flush=True)
     print('ONEDRIVE_STORAGE_STATUS ' + __import__('json').dumps({
         'destination': RCLONE_BACKUP.folder,
         'rclone_drive_configured': bool(RCLONE_BACKUP.drive_id),
