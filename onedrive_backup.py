@@ -638,8 +638,11 @@ class OneDriveBackup:
                     output.flush()
                     os.fsync(output.fileno())
                 os.replace(pending, receipt)
-                with closing(os.fdopen(os.open(root, os.O_RDONLY), "rb")) as folder:
-                    os.fsync(folder.fileno())
+                directory_fd = os.open(root, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
             finally:
                 pending.unlink(missing_ok=True)
             packed.unlink()
