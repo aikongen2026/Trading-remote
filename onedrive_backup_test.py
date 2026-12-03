@@ -124,6 +124,14 @@ class OneDriveBackupTests(unittest.TestCase):
             with self.assertRaisesRegex(OneDriveBackupError, "CLIENT_SECRET_INVALID"):
                 app.configure_app(client_id, "short")
 
+    def test_failed_backup_records_attempt_and_preserves_originals(self):
+        self.backup._store_refresh_token("R"*25)
+        self.assertFalse(self.backup.backup_once())
+        self.assertIsNotNone(self.backup.status()["last_attempt_utc"])
+        self.assertEqual(self.backup.status()["last_error"], "EVIDENCE_DATABASES_MISSING")
+        self.assertEqual(self.backup.status()["retry_after_failure_sec"],
+                         onedrive_backup.FAILED_ATTEMPT_RETRY_SEC)
+
     def test_sqlite_snapshot_integrity(self):
         db = self.root / "learning_v3.sqlite"
         with sqlite3.connect(db) as conn:
