@@ -109,6 +109,26 @@ except (OSError, ValueError) as _backup_diag_err:
 _PAIR_FAILURES = []
 _PAIR_LOCK = threading.Lock()
 
+@app.get("/onedrive/server-setup")
+def onedrive_server_setup():
+    """Authenticated, no-store self-service pairing for the existing backup worker.
+
+    The user's OAuth token and dashboard password are submitted only by the
+    browser over HTTPS to the existing /api/onedrive/pair endpoint. Never
+    expose them in a URL, cookie, log, rendered template or public repository.
+    """
+    from flask import make_response, render_template
+    response = make_response(render_template("onedrive-server-setup.html"))
+    response.headers["Cache-Control"] = "no-store, max-age=0"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; "
+        "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    )
+    return response
+
+
 @app.post("/api/onedrive/pair")
 def onedrive_pair():
     # Strictly isolated setup endpoint; no browser session, no trading actions.
@@ -351,6 +371,9 @@ def main() -> None:
     from storage_maintenance import archive_legacy_edge_snapshots
     archive_legacy_edge_snapshots(trading_bot.STATE_DIR)
     from resource_policy import disk_budget
+    from storage_inventory import state_file_inventory
+    print('STATE_FILE_INVENTORY ' + __import__('json').dumps(
+        state_file_inventory(trading_bot.STATE_DIR), sort_keys=True), flush=True)
     print('STATE_STORAGE_BUDGET ' + __import__('json').dumps(
         disk_budget(trading_bot.STATE_DIR, refresh=True), sort_keys=True), flush=True)
     print('ONEDRIVE_STORAGE_STATUS ' + __import__('json').dumps({
