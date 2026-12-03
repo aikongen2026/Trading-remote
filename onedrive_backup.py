@@ -455,7 +455,6 @@ class OneDriveBackup:
         return remote
 
     @staticmethod
-    @staticmethod
     def _release_read_cache(handle, offset, size):
         """Best effort: scanned file pages do not need to occupy Render cache."""
         try:
@@ -464,6 +463,7 @@ class OneDriveBackup:
         except (OSError, ValueError):
             pass
 
+    @staticmethod
     def _stream_hash(stream, maximum):
         digest, total = hashlib.sha256(), 0
         while chunk := stream.read(IO_CHUNK_BYTES):
