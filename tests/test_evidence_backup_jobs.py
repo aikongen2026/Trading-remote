@@ -61,6 +61,24 @@ class BackupJobTests(unittest.TestCase):
             "checked_at": datetime.now(timezone.utc).isoformat()
         }))
 
+    def test_large_export_yields_to_us_equity_market_without_affecting_trading(self):
+        from evidence_backup_jobs import _backup_conflicts_with_us_stock_session
+        busy = datetime(2026, 12, 3, 18, 30, tzinfo=timezone.utc)
+        quiet = datetime(2026, 12, 3, 7, 30, tzinfo=timezone.utc)
+        weekend = datetime(2026, 12, 5, 18, 30, tzinfo=timezone.utc)
+        with patch.dict(os.environ, {"RENDER": "true"}):
+            self.assertTrue(_backup_conflicts_with_us_stock_session(busy))
+            self.assertFalse(_backup_conflicts_with_us_stock_session(quiet))
+            self.assertFalse(_backup_conflicts_with_us_stock_session(weekend))
+            with patch("evidence_backup_jobs.datetime") as clock:
+                clock.now.return_value = busy
+                result, code = self.manager.start(self.root)
+            self.assertEqual(code, 429)
+            self.assertEqual(result["error"], "backup_deferred_equity_session")
+            self.assertEqual(self.manager.status()["phase"], "idle")
+        with patch.dict(os.environ, {"RENDER": "false"}):
+            self.assertFalse(_backup_conflicts_with_us_stock_session(busy))
+
     def test_async_build_ready_download_and_cleanup(self):
         result, code = self.manager.start(self.root)
         self.assertEqual(code, 202)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import time
 import tempfile
@@ -32,13 +33,30 @@ class EvidenceArchiveError(Exception):
     pass
 
 
-def _file_hash(path):
+def _drop_read_cache(file, offset, length):
+    """Best-effort Linux page-cache reclaim after a chunk has been processed.
+
+    Failure never affects file bytes or archive correctness; the original
+    evidence databases on the persistent Render disk are not modified.
+    """
+    try:
+        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+            os.posix_fadvise(file.fileno(), offset, length, os.POSIX_FADV_DONTNEED)
+    except (OSError, ValueError):
+        pass
+
+
+def _file_hash(path, *, on_progress=None):
     digest = hashlib.sha256()
     size = 0
     with open(path, "rb") as src:
         for block in iter(lambda: src.read(1024 * 1024), b""):
             digest.update(block)
+            offset = size
             size += len(block)
+            if on_progress and size % (8 * 1024 * 1024) < len(block):
+                on_progress(size)
+            _drop_read_cache(src, offset, len(block))
     return digest.hexdigest(), size
 
 
@@ -91,11 +109,68 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None):
                         raise EvidenceArchiveError("EVIDENCE_SNAPSHOT_FAILED") from exc
                     pulse("credential_check", name)
                     from archive_safety import verify_no_credentials
-                    verify_no_credentials(temp_db)
+                    def checked_scan(path):
+                        total = path.stat().st_size
+                        verify_no_credentials(path, on_progress=lambda done: pulse(
+                            "credential_check", name, done, total))
+                    try:
+                        checked_scan(temp_db)
+                    except ValueError as exc:
+                        if str(exc) != "ARCHIVE_CREDENTIAL_PATTERN_BLOCKED":
+                            raise
+                        # Raw SQLite pages can retain bytes of deleted records.
+                        # VACUUM INTO rewrites *only a temporary snapshot* to
+                        # eliminate non-live remnants while retaining SQL rows.
+                        # A pattern in a LIVE SQL row must still block export.
+                        pulse("compact", name)
+                        compact = Path(work) / (name + ".compacted")
+                        required = max(64 * 1024 * 1024, temp_db.stat().st_size + 64 * 1024 * 1024)
+                        if shutil.disk_usage(work).free < required:
+                            raise EvidenceArchiveError("EVIDENCE_COMPACTION_DISK_LOW")
+                        timed_out = [False]
+                        with closing(sqlite3.connect(str(temp_db), timeout=15)) as compactor:
+                            def vacuum_watchdog():
+                                try:
+                                    pulse("compact", name)
+                                except EvidenceArchiveError:
+                                    timed_out[0] = True
+                                    return 1
+                                return 0
+                            compactor.set_progress_handler(vacuum_watchdog, 50000)
+                            try:
+                                compactor.execute("VACUUM INTO ?", (str(compact),))
+                            except sqlite3.OperationalError as sql_error:
+                                if timed_out[0]:
+                                    raise EvidenceArchiveError("EVIDENCE_BUILD_TIMEOUT") from sql_error
+                                raise EvidenceArchiveError("EVIDENCE_COMPACTION_FAILED") from sql_error
+                            finally:
+                                compactor.set_progress_handler(None, 0)
+                        pulse("integrity", name)
+                        with closing(sqlite3.connect(str(compact), timeout=15)) as check:
+                            if check.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                                raise EvidenceArchiveError("EVIDENCE_COMPACTION_INVALID")
+                        try:
+                            checked_scan(compact)
+                        except ValueError as actual:
+                            if str(actual) == "ARCHIVE_CREDENTIAL_PATTERN_BLOCKED":
+                                raise EvidenceArchiveError("EVIDENCE_CREDENTIAL_PATTERN_BLOCKED") from actual
+                            raise
+                        os.replace(compact, temp_db)
+                        pulse("credential_check", name, temp_db.stat().st_size, temp_db.stat().st_size)
                     pulse("hashing", name)
-                    digest, size = _file_hash(temp_db)
+                    digest, size = _file_hash(temp_db, on_progress=lambda done: pulse(
+                        "hashing", name, done, temp_db.stat().st_size))
                     pulse("compressing", name)
-                    output.write(temp_db, arcname=name)
+                    with open(temp_db, "rb") as src, output.open(name, "w", force_zip64=True) as dst:
+                        offset = 0
+                        total = size
+                        for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                            dst.write(chunk)
+                            length = len(chunk)
+                            _drop_read_cache(src, offset, length)
+                            offset += length
+                            if offset % (8 * 1024 * 1024) < length or offset >= total:
+                                pulse("compressing", name, offset, total)
                     temp_db.unlink()
                     pulse("completed", name)
                     items.append({"name": name, "sha256": digest, "bytes": size})
