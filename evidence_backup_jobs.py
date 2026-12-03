@@ -13,6 +13,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from local_backup_export import EVIDENCE_FILES, make_archive
 
@@ -23,6 +24,24 @@ RESERVE_BYTES = 750_000_000
 MAX_METER_AGE_SEC = 3600
 READY_LIFETIME_SEC = 1800
 MAX_BUILD_SECONDS = 13 * 60
+
+
+def _backup_conflicts_with_us_stock_session(now_utc=None):
+    """Conservatively keep optional 700+ MB exports out of US equity sessions.
+
+    This is a backup admission rule, not a trading control. The busy window
+    includes pre/post-market (04:00–20:00 ET) and respects US DST automatically.
+    It deliberately yields rather than risking stale quotes or delayed exits.
+    Weekend exports remain eligible, and no provider API call is required.
+    """
+    if os.getenv("RENDER", "").lower() not in {"true", "1", "yes", "on"}:
+        return False
+    now = now_utc or datetime.now(timezone.utc)
+    try:
+        eastern = now.astimezone(ZoneInfo("America/New_York"))
+    except (ZoneInfoNotFoundError, ValueError):
+        return True  # fail closed on Render when timezone data is missing
+    return eastern.weekday() < 5 and 4 <= (eastern.hour + eastern.minute / 60.0) < 20
 
 
 class BackupJobManager:
@@ -193,6 +212,11 @@ class BackupJobManager:
                 if self.job["phase"] == "error" and duration < 30:
                     return self._snapshot(), 503
                 self._discard()
+            if _backup_conflicts_with_us_stock_session():
+                return {
+                    "phase": "blocked", "error": "backup_deferred_equity_session",
+                    "detail": "An existing PAPER trading session takes priority over optional large exports."
+                }, 429
             _raw_size, error = self._size_and_budget(state_dir)
             if error:
                 code = 403 if error == "paper_only_required" else 429 if "budget" in error else 503
@@ -222,6 +246,8 @@ class BackupJobManager:
             job = self.job
             if not job or job["phase"] != "ready":
                 return None, "backup_not_ready"
+            if _backup_conflicts_with_us_stock_session():
+                return None, "backup_deferred_equity_session"
             _raw_size, error = self._size_and_budget(state_dir)
             if error:
                 return None, error
