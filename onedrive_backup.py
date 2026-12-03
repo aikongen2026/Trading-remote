@@ -20,7 +20,7 @@ import time
 from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -28,10 +28,15 @@ GRAPH = "https://graph.microsoft.com/v1.0"
 AUTH_BASE = "https://login.microsoftonline.com"
 SCOPE = "offline_access Files.ReadWrite User.Read"
 REDIRECT_URI = "https://trading-remote.onrender.com/onedrive/oauth/callback"
-MAX_DB_BYTES = 64 * 1024 * 1024
-MAX_UPLOAD_BYTES = 80 * 1024 * 1024
-INTERVAL_SEC = 3600
+# Weekly consistent disk snapshots. Compressed evidence is uploaded in
+# bounded Microsoft Graph chunks; no large HTTP request is built in RAM.
+MAX_DB_BYTES = 1024 * 1024 * 1024
+MAX_UPLOAD_BYTES = 1024 * 1024 * 1024
+INTERVAL_SEC = 7 * 86400
 IO_CHUNK_BYTES = 256 * 1024
+SIMPLE_UPLOAD_BYTES = 4 * 1024 * 1024
+GRAPH_CHUNK_BYTES = 16 * 327680
+
 
 
 class OneDriveBackupError(Exception):
@@ -357,6 +362,64 @@ class OneDriveBackup:
                 destination.unlink(missing_ok=True)
             raise
 
+
+    def _resumable_upload(self, access, folder_id, filename, stream, total):
+        """Bounded upload session for >4 MiB evidence files."""
+        endpoint = "/me/drive/items/" + quote(folder_id, safe="") + ":/" + quote(filename, safe="") + ":/createUploadSession"
+        payload = {"item": {"@microsoft.graph.conflictBehavior": "rename", "name": filename}}
+        info = self._json_graph("POST", endpoint, access, data=json.dumps(payload),
+                                headers={"Content-Type": "application/json"})
+        url = info.get("uploadUrl")
+        parsed = urlparse(url) if isinstance(url, str) else None
+        host = (parsed.hostname or "").lower() if parsed else ""
+        if (not parsed or parsed.scheme != "https" or parsed.username or parsed.password
+                or not (host.endswith(".up.1drv.com") or
+                        host.endswith(".sharepoint.com") or host.endswith(".onedrive.com"))):
+            raise OneDriveBackupError("UPLOAD_SESSION_HOST_INVALID")
+        offset, remote = 0, None
+        while offset < total:
+            part = stream.read(min(GRAPH_CHUNK_BYTES, total-offset))
+            if not part:
+                raise OneDriveBackupError("UPLOAD_SOURCE_TRUNCATED")
+            end = offset+len(part)-1
+            headers = {"Content-Length": str(len(part)),
+                       "Content-Range": f"bytes {offset}-{end}/{total}",
+                       "Content-Type": "application/octet-stream"}
+            for attempt in range(3):
+                try:
+                    response = self.session.put(url, data=part, headers=headers, timeout=(8, 120))
+                except requests.RequestException as exc:
+                    if attempt == 2:
+                        raise OneDriveBackupError("UPLOAD_NETWORK_ERROR") from exc
+                    time.sleep(attempt+1)
+                    continue
+                if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                    retry = response.headers.get("Retry-After", "")
+                    response.close()
+                    time.sleep(min(15, int(retry) if retry.isdigit() else attempt+2))
+                    continue
+                break
+            else:
+                raise OneDriveBackupError("UPLOAD_RETRIES_EXHAUSTED")
+            try:
+                if response.status_code not in (200, 201, 202):
+                    raise OneDriveBackupError(f"UPLOAD_HTTP_{response.status_code}")
+                result = response.json()
+                if not isinstance(result, dict):
+                    raise OneDriveBackupError("UPLOAD_RESPONSE_INVALID")
+                if response.status_code in (200, 201):
+                    if end != total - 1:
+                        raise OneDriveBackupError("UPLOAD_EARLY_COMMIT")
+                    remote = result
+                elif end == total-1:
+                    raise OneDriveBackupError("UPLOAD_FINAL_INCOMPLETE")
+            finally:
+                response.close()
+            offset = end+1
+        if remote is None:
+            raise OneDriveBackupError("UPLOAD_REMOTE_MISSING")
+        return remote
+
     @staticmethod
     def _stream_hash(stream, maximum):
         digest, total = hashlib.sha256(), 0
@@ -383,8 +446,13 @@ class OneDriveBackup:
                     raise OneDriveBackupError("BACKUP_TOO_LARGE")
             else:
                 raise OneDriveBackupError("BACKUP_BODY_INVALID")
-            remote = self._json_graph("PUT", endpoint, access, data=body,
-                                      headers={"Content-Type": content_type, "Content-Length": str(size)})
+            if size > SIMPLE_UPLOAD_BYTES:
+                if not hasattr(body, "read"):
+                    raise OneDriveBackupError("LARGE_UPLOAD_BODY_NOT_STREAM")
+                remote = self._resumable_upload(access, folder_id, filename, body, size)
+            else:
+                remote = self._json_graph("PUT", endpoint, access, data=body,
+                                          headers={"Content-Type": content_type, "Content-Length": str(size)})
         if not remote.get("id") or int(remote.get("size", -1)) != size:
             raise OneDriveBackupError("REMOTE_SIZE_MISMATCH")
         # Confirm actual remote content before claiming the backup is usable
