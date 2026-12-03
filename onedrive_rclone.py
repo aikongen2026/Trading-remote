@@ -242,7 +242,7 @@ class RcloneBackup:
                 folder = self.state/'edge_snapshot_archives'
                 if not folder.is_dir():
                     return True
-                for packed in sorted(folder.glob('snapshots-*.jsonl.gz')):
+                for packed in sorted(folder.glob('snapshots-*.jsonl.gz'))[:8]:
                     if packed.is_symlink() or not re.fullmatch(r'snapshots-[a-f0-9]{24}\.jsonl\.gz', packed.name):
                         continue
                     manifest = Path(str(packed)+'.json')
@@ -254,6 +254,18 @@ class RcloneBackup:
                         raise OneDriveBackupError('ARCHIVE_FORMAT_INVALID')
                     if _archive_digest(packed) != (meta['sha256_uncompressed'], meta['rows']):
                         raise OneDriveBackupError('ARCHIVE_CHECKSUM_MISMATCH')
+                    # Scan the decompressed immutable archive for credentials.
+                    # A checksum alone does not protect against secret leakage.
+                    from archive_safety import PATTERN
+                    previous, scanned = b'', 0
+                    with gzip.open(packed, 'rb') as source:
+                        while chunk := source.read(256*1024):
+                            scanned += len(chunk)
+                            if scanned > MAX_DB_BYTES:
+                                raise OneDriveBackupError('ARCHIVE_UNPACKED_TOO_LARGE')
+                            if PATTERN.search(previous + chunk):
+                                raise OneDriveBackupError('ARCHIVE_CREDENTIAL_PATTERN_BLOCKED')
+                            previous = (previous + chunk)[-1024:]
                     remote = self.folder+'/Archives/'+packed.name
                     self._verified_upload(packed, remote)
                     self._verified_upload(manifest, remote+'.json')
