@@ -157,7 +157,10 @@ function Invoke-Backup {
             Start-Sleep -Seconds 6
             $status = Invoke-RestMethod -Uri "$baseUrl/api/evidence-backup/status" -WebSession $http -TimeoutSec 30
             if ([string]$status.id -ne $jobId) { throw 'Backupjobb-ID endret. Ingen data ble lastet ned.' }
-            Write-Host ('Backup forberedes i Render ... ' + $status.phase)
+            $stage = if ($status.stage) { [string]$status.stage } else { [string]$status.phase }
+            $percent = if ($null -ne $status.database_pages_percent) { ' ' + [string]$status.database_pages_percent + '%' } else { '' }
+            $elapsed = if ($null -ne $status.elapsed_seconds) { ' (' + [math]::Round([double]$status.elapsed_seconds / 60, 1) + ' min)' } else { '' }
+            Write-Host ('Backup forberedes i Render ... ' + $stage + ' ' + [string]$status.database + $percent + $elapsed)
         }
         if ($status.phase -ne 'ready') {
             throw ('Backup ikke klar: ' + [string]$status.error)

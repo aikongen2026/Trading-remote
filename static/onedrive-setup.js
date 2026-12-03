@@ -19,11 +19,29 @@ function summary(data) {
    + "\nBackupfeil: " + (r.last_error || "Ingen registrert");
  if (g.configured && g.connected) return "Microsoft Graph-kobling aktiv.\nMappe: " + destination
    + "\nSiste verifiserte backup: " + (g.last_success_utc || "Ingen ennå");
- return "Serverkobling: IKKE TILKOBLET\nMappe: " + destination
-   + "\nRapporter fra PC-en er ikke automatisk serverbackup.";
+ return "Direkte skyforbindelse: IKKE TILKOBLET (helt normalt med Windows-backup)\nMappe: " + destination
+   + "\nDenne statusen er uavhengig av PC-ens OneDrive-synkronisering.";
+}
+function evidenceStatus(data) {
+ const phase=String(data?.phase||"idle");
+ if (phase==="idle") return "Ingen backupjobb kjører nå på Render. Dette beviser ikke om filen finnes på PC-en.";
+ if (phase==="error"||phase==="blocked") return "Backup mislyktes på Render: "+String(data.error||"ukjent feil")+
+   "\nIngen tradingdata er slettet. Ikke start flere forsøk før feilen er undersøkt.";
+ if (phase==="ready") return "Backuparkivet er ferdig bygget på Render og klart for sikker nedlasting til PC-en.\nStørrelse: "+(Number.isFinite(data.size_bytes)?Math.round(data.size_bytes/1048576)+" MiB":"ukjent");
+ if (phase==="downloading") return "Backupen lastes ned fra Render. Kontroller at ZIP-filen kommer frem til OneDrive-mappen og synkroniseres ferdig.";
+ if (phase==="building") {
+  const parts=["Backupen bygges på Render."];
+  if (Number.isFinite(data.elapsed_seconds))parts.push("Tid brukt: "+Math.floor(data.elapsed_seconds/60)+" min "+Math.floor(data.elapsed_seconds%60)+" sek.");
+  if (data.stage)parts.push("Fase: "+String(data.stage));
+  if (data.database)parts.push("Database: "+String(data.database));
+  if (Number.isFinite(data.database_pages_percent))parts.push("Denne databasens kopiering: "+data.database_pages_percent+" %");
+  parts.push("Dette er ikke OneDrive-synkroniseringsstatus.");
+  return parts.join("\n");
+ }
+ return "Render rapporterer ukjent backupstatus. Ingen fullført sikkerhetskopi er verifisert.";
 }
 if (typeof module !== "undefined" && module.exports) {
- module.exports={parseToken,summary};return;
+ module.exports={parseToken,summary,evidenceStatus};return;
 }
 const dom=root.document;
 const byId=id=>dom.getElementById(id);
@@ -36,9 +54,21 @@ async function refresh() {
  } catch {
   element.textContent="Serverstatus kunne ikke hentes. Ingen backup kan bekreftes.";
  }
+} 
+async function refreshBackup() {
+ const element=byId("backupJobStatus");
+ if (!element) return;
+ try {
+  const response=await fetch("/api/evidence-backup/status",{credentials:"same-origin",cache:"no-store"});
+  if (!response.ok) throw new Error("Backupstatus utilgjengelig");
+  element.textContent=evidenceStatus(await response.json());
+ } catch {
+  element.textContent="Kan ikke hente backupstatus. Ingen ferdig arkiv er bekreftet.";
+ }
 }
 dom.addEventListener("DOMContentLoaded",()=>{
  byId("refreshStatus").addEventListener("click",refresh);
+ byId("refreshJobStatus")?.addEventListener("click",refreshBackup);
  byId("oneDrivePairForm").addEventListener("submit",async event=>{
   event.preventDefault(); const button=byId("connectButton"),feedback=byId("pairResult"),
   tokenInput=byId("oneDriveToken"),passwordInput=byId("dashboardPass");
@@ -59,5 +89,7 @@ dom.addEventListener("DOMContentLoaded",()=>{
   finally {tokenInput.value="";passwordInput.value="";button.disabled=false;}
  });
  refresh();
+ refreshBackup();
+ root.setInterval?.(()=>{if(dom.visibilityState!=="hidden")refreshBackup();},20000);
 });
 })(typeof window !== "undefined" ? window : globalThis);

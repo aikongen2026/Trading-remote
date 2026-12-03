@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="no"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Tradingbot · automatisk OneDrive-backup</title>
+<title>Tradingbot · OneDrive-backupstatus</title>
 <style>
 :root{color-scheme:dark}body{background:#081929;color:#e3f2f9;font:16px system-ui,Segoe UI,sans-serif;line-height:1.5;margin:0;padding:20px}
 main{max-width:860px;margin:auto}.box{background:#10283b;border:1px solid #31526a;border-radius:12px;padding:22px;margin:16px 0}
@@ -11,8 +11,8 @@ button:disabled{opacity:.5;cursor:wait}p,li{max-width:75ch}code{background:#0615
 .small{color:#a7c3d2;font-size:13px}.status{white-space:pre-wrap;background:#071727;padding:12px;border-radius:8px}strong{color:#e7f6b1}
 </style></head><body><main>
 <p><a href="/">← Tilbake til Trading Bot Remote</a></p>
-<h1>Automatisk OneDrive-backup fra Render</h1>
-<p>Dette lar serveren sikkerhetskopiere selv om nettleseren og PC-en er avslått. Valg av nedlastingsmappe i nettleseren er <strong>ikke</strong> det samme som denne serverkoblingen.</p>
+<h1>Backup til OneDrive – status</h1>
+<p><strong>Du har valgt Windows-løsningen uten ny Microsoft-innlogging.</strong> Du skal ikke fylle inn autorisasjons-JSON nedenfor. Windows henter arkivet fra Render, og ditt allerede innloggede OneDrive-program synkroniserer filen når den er ferdig.</p>
 <section class="box">
 <h2>Anbefalt: OneDrive uten ny Microsoft-innlogging</h2>
 <p>Bruk OneDrive-programmet som allerede er logget inn i Windows. Installer den lokale
@@ -28,8 +28,13 @@ blir utsatt til neste Windows-pålogging. Ingen lagringsfiler slettes fra Render
 kopien som sikkerhetskopiert i skyen. Den sikre, direkte serverkoblingen nedenfor krever separat Microsoft-godkjenning
 og kan ikke aktiveres uten det.</p>
 </section>
-<section class="box"><h2>Gjeldende serverstatus</h2><div id="serverStatus" class="status" role="status" aria-live="polite">Kontrollerer …</div><button id="refreshStatus" type="button">Oppdater status</button></section>
-<section class="box"><h2>Koble serveren én gang</h2>
+<section class="box"><h2>Pågående PAPER-backup på Render</h2>
+<p>Dette viser bygging og nedlasting på Render, ikke om Windows har synkronisert filen til OneDrive. Fullført cloud-sync bekreftes i OneDrive-mappen.</p>
+<div id="backupJobStatus" class="status" role="status" aria-live="polite">Henter backupstatus …</div>
+<button id="refreshJobStatus" type="button">Oppdater backupstatus</button></section>
+<section class="box"><h2>Direkte skytilkobling – valgfritt</h2><p class="small">«IKKE TILKOBLET» her er normalt når Windows-PC-en brukes som mellomledd. Du trenger ikke gjøre noe i denne delen.</p><div id="serverStatus" class="status" role="status" aria-live="polite">Kontrollerer …</div><button id="refreshStatus" type="button">Oppdater status</button></section>
+<details class="box"><summary style="cursor:pointer;font-size:18px;font-weight:700">Bare for direkte Render → OneDrive (krever separat Microsoft-godkjenning)</summary>
+<p class="small">Denne funksjonen er ikke nødvendig for Windows-backupen. La den være lukket dersom du ikke ønsker en ny Microsoft-godkjenning.</p>
 <ol>
 <li>Installer <a href="https://rclone.org/downloads/" target="_blank" rel="noopener noreferrer">rclone (gratis)</a> på Windows-PC-en om det ikke allerede er installert.</li>
 <li>Åpne PowerShell i mappen med rclone.exe og kjør <code>.\rclone.exe authorize "onedrive"</code>. Logg inn med OneDrive-kontoen som har mappen <strong>AI / TR bots / Lagring</strong>.</li>
@@ -44,5 +49,5 @@ og kan ikke aktiveres uten det.</p>
 <button id="connectButton" type="submit">Koble OneDrive til server</button>
 <p id="pairResult" class="status" role="status" aria-live="polite">Ingen token er sendt.</p>
 </form>
-<p class="small">Passord og autorisasjon lagres ikke av denne siden. Serveren oppbevarer fornyelsesnøkkelen privat på sin vedvarende disk når mappen er verifisert. Ingen data slettes automatisk uten kvittert overføring.</p></section>
+<p class="small">Passord og autorisasjon lagres ikke av denne siden. Serveren oppbevarer fornyelsesnøkkelen privat på sin vedvarende disk når mappen er verifisert. Ingen data slettes automatisk uten kvittert overføring.</p></details>
 </main><script src="/static/onedrive-setup.js" defer></script></body></html>
