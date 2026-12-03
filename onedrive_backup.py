@@ -10,6 +10,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -477,6 +478,45 @@ class OneDriveBackup:
             OneDriveBackup._release_read_cache(stream, offset, len(chunk))
         return digest.hexdigest(), total
 
+    def _reserve_transfer(self, size):
+        """Fail closed against surprise Render outbound transfer costs.
+
+        Metering is shared across this workspace, so never infer free
+        bandwidth from an unverified/stale/no API response. A reservation
+        remains until the next verified Render meter sample includes it.
+        """
+        if os.getenv("RENDER", "").lower() not in ("true", "1", "yes", "on"):
+            return
+        try:
+            usage = _read_json(self.state / "render_usage.json")
+            when = datetime.fromisoformat(str(usage["checked_at"]).replace("Z", "+00:00"))
+            age = (datetime.now(timezone.utc) - when.astimezone(timezone.utc)).total_seconds()
+            cap = float(usage["cap_gb"])
+            spent = float(usage["used_gb"])
+            if (usage.get("source") != "render_api" or not
+                    (math.isfinite(cap) and math.isfinite(spent)) or
+                    cap <= 0 or not (0 <= spent <= cap) or not -300 <= age <= 3600):
+                raise ValueError("unverified_meter")
+            since = when.timestamp()
+            old = self.health_data.get("graph_transfer_reservations", [])
+            if not isinstance(old, list):
+                old = []
+            outstanding = [x for x in old if isinstance(x, dict)
+                           and isinstance(x.get("ts"), (int, float))
+                           and x["ts"] > since]
+            pending = sum(max(0, int(x.get("bytes", 0))) for x in outstanding)
+            limit = min(cap * .70, cap - .75) * 1024**3
+            proposed = spent * 1024**3 + pending + size
+            if proposed > limit:
+                raise OneDriveBackupError("ONEDRIVE_BANDWIDTH_RESERVE")
+            outstanding.append({"ts": time.time(), "bytes": int(size)})
+            self.health_data["graph_transfer_reservations"] = outstanding[-40:]
+            self._save_health()
+        except OneDriveBackupError:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            raise OneDriveBackupError("ONEDRIVE_METERING_UNAVAILABLE") from None
+
     def _upload_verified(self, access, folder_id, filename, data, content_type):
         safe_name = quote(filename, safe="")
         endpoint = "/me/drive/items/" + quote(folder_id, safe="") + ":/" + safe_name + ":/content"
@@ -493,6 +533,7 @@ class OneDriveBackup:
                     raise OneDriveBackupError("BACKUP_TOO_LARGE")
             else:
                 raise OneDriveBackupError("BACKUP_BODY_INVALID")
+            self._reserve_transfer(size)
             if size > SIMPLE_UPLOAD_BYTES:
                 if not hasattr(body, "read"):
                     raise OneDriveBackupError("LARGE_UPLOAD_BODY_NOT_STREAM")
