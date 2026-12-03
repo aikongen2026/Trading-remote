@@ -27,6 +27,7 @@ jobs:
       - run: python -m unittest tests.test_analysis_jobs tests.test_memory_runtime tests.test_diagnostic_summary_cache tests.test_report_streaming tests.test_scheduled_backup_memory -v
       - run: python -m unittest tests.test_evidence_backup_jobs -v
       - run: python -m unittest onedrive_backup_test -v
+      - run: python -m unittest tests.test_onedrive_rclone -v
       - run: python -m unittest v414_test -v
       - run: python -m unittest export_memory_test -v
       - run: python v442_test.py

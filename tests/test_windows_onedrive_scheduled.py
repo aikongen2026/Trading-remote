@@ -34,12 +34,14 @@ class NoMicrosoftLoginBackupTests(unittest.TestCase):
         self.assertNotIn("C:\\Users\\", source)
         self.assertIn('%~dp0install-local-onedrive-backup.ps1', source)
 
-    def test_hosted_and_local_options_are_not_confused(self):
+    def test_selected_cloud_mode_does_not_require_windows_or_entra_registration(self):
         html = (ROOT / "templates/onedrive-server-setup.html").read_text(encoding="utf-8")
-        self.assertIn("uten ny Microsoft-innlogging", html)
-        self.assertIn("Windows-pålogging", html)
-        self.assertIn("direkte serverkoblingen", html)
-        self.assertIn("Download raw file", html)
+        self.assertIn("rclone.exe authorize", html)
+        self.assertIn("uten Entra-registrering", html)
+        self.assertIn("uten at Windows-PC-en må være på", html)
+        self.assertNotIn("entra.microsoft.com", html)
+        self.assertNotIn("graphClientSecret", html)
+        self.assertNotIn("Download raw file", html)
 
 
 if __name__ == "__main__":

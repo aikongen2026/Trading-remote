@@ -41,6 +41,19 @@ class RcloneOnedriveTests(unittest.TestCase):
         self.assertEqual(seen[0], ["lsf", "tradingbot:AI/TR bots/Lagring"])
         self.assertEqual(self.worker.status()["destination"], "AI/TR bots/Lagring")
 
+    def test_rclone_is_the_selected_provider_without_entra_registration(self):
+        self.assertEqual(self.worker.folder, "AI/TR bots/Lagring")
+        self.assertFalse(self.worker.connected())
+        self.assertFalse(self.worker.backup_once())
+
+    def test_optional_large_backup_defers_when_us_stocks_active(self):
+        with patch.object(self.worker, "connected", return_value=True), patch(
+                "evidence_backup_jobs._backup_conflicts_with_us_stock_session",
+                return_value=True), patch("memory_runtime.export_memory_status") as memory:
+            self.assertFalse(self.worker._scheduled_attempt())
+            self.assertEqual(self.worker.status()["deferred_reason"], "EQUITY_SESSION")
+            memory.assert_not_called()
+
     def test_wrong_drive_not_silently_saved(self):
         def rejected(path, args, timeout=120):
             raise OneDriveBackupError("ONEDRIVE_COMMAND_FAILED")
@@ -132,6 +145,23 @@ class RcloneOnedriveTests(unittest.TestCase):
         self.assertTrue(all('/Archives/' in x for x in remote))
         self.assertEqual(self.worker.status()['archives_offloaded'],1)
         self.assertEqual((self.root/'control.json').read_text(),'do-not-upload')
+
+    def test_sensitive_archive_is_not_uploaded_or_deleted(self):
+        folder = self.root/'edge_snapshot_archives'
+        folder.mkdir()
+        row = json.dumps({'table':'events','row':[1,'DECISION',
+            'api_key:abcdefghijklmnopqrstuvwx']}).encode() + b'\n'
+        digest = hashlib.sha256(row).hexdigest()
+        archive = folder/('snapshots-'+digest[:24]+'.jsonl.gz')
+        archive.write_bytes(gzip.compress(row))
+        Path(str(archive)+'.json').write_text(json.dumps({
+            'format':'edge-observation-rows-v2', 'sha256_uncompressed':digest,'rows':1}))
+        self.worker.path.write_text('[tradingbot]\ntype=onedrive\ndrive_id=expected-drive-id\n')
+        with patch.object(self.worker, '_verified_upload') as upload:
+            self.assertFalse(self.worker.offload_archives())
+            upload.assert_not_called()
+        self.assertTrue(archive.is_file())
+        self.assertEqual(self.worker.status()['archive_error'], 'ARCHIVE_CREDENTIAL_PATTERN_BLOCKED')
 
     def test_archive_failure_keeps_local_copy(self):
         archive = self.make_archive()

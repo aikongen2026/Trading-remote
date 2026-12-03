@@ -25,7 +25,8 @@ from urllib.parse import quote
 from onedrive_backup import OneDriveBackupError
 
 REMOTE = "tradingbot:"
-EVERY_SEC = 86400
+EVERY_SEC = 7 * 86400
+RETRY_SEC = 6 * 3600
 MAX_DB_BYTES = 1024 * 1024 * 1024
 MAX_UPLOAD_BYTES = 80 * 1024 * 1024
 
@@ -35,7 +36,7 @@ class RcloneBackup:
         self.state = Path(state_dir)
         self.path = self.state / "onedrive-rclone.conf"
         self.health_path = self.state / "onedrive_rclone_health.json"
-        self.folder = os.getenv("ONEDRIVE_FOLDER", "AI/tradingbot").strip("/")
+        self.folder = os.getenv("ONEDRIVE_FOLDER", "AI/TR bots/Lagring").strip("/")
         self.drive_id = os.getenv("ONEDRIVE_RCLONE_DRIVE_ID", "").strip()
         self.binary = shutil.which("rclone")
         self.lock = threading.RLock()
@@ -60,6 +61,7 @@ class RcloneBackup:
     def status(self):
         return {
             "connected": self.connected(),
+            "server_ready": bool(self.binary and self.drive_id),
             "destination": self.folder,
             "last_success_utc": self.health.get("last_success_utc"),
             "last_error": self.health.get("last_error", ""),
@@ -70,6 +72,7 @@ class RcloneBackup:
             "archive_last_success_utc": self.health.get("archive_last_success_utc"),
             "archives_offloaded": int(self.health.get("archives_offloaded", 0) or 0),
             "archive_error": self.health.get("archive_error", ""),
+            "last_attempt_utc": self.health.get("last_attempt_utc"),
         }
 
     def _save_health(self):
@@ -89,7 +92,10 @@ class RcloneBackup:
         command = [self.binary, "--config", str(config), "--retries", "2",
                    "--low-level-retries", "2", "--log-level", "ERROR", *args]
         try:
-            result = subprocess.run(command, capture_output=True, timeout=timeout,
+            # No full rclone output captured in Python memory. Never expose
+            # access tokens or provider error payloads to trading logs.
+            result = subprocess.run(command, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=timeout,
                                     check=False, env=os.environ.copy())
         except subprocess.TimeoutExpired as exc:
             raise OneDriveBackupError("ONEDRIVE_TIMEOUT") from exc
@@ -98,7 +104,7 @@ class RcloneBackup:
         if result.returncode:
             # Never expose HTTP payloads, access tokens or remote server messages.
             raise OneDriveBackupError("ONEDRIVE_COMMAND_FAILED")
-        return result.stdout
+        return b''
 
     def connect(self, token):
         if os.getenv("ALPACA_PAPER", "true").lower() not in ("1", "true", "yes", "on"):
@@ -214,9 +220,16 @@ class RcloneBackup:
             from archive_safety import verify_no_credentials
             verify_no_credentials(copied)
             with copied.open('rb') as raw, gzip.open(destination, 'wb', compresslevel=3) as packed:
+                offset = 0
                 while data := raw.read(256*1024):
                     digest.update(data)
                     packed.write(data)
+                    try:
+                        if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
+                            os.posix_fadvise(raw.fileno(), offset, len(data), os.POSIX_FADV_DONTNEED)
+                    except (OSError, ValueError):
+                        pass
+                    offset += len(data)
             if destination.stat().st_size > MAX_UPLOAD_BYTES:
                 raise OneDriveBackupError('BACKUP_TOO_LARGE')
             return digest.hexdigest()
@@ -230,7 +243,7 @@ class RcloneBackup:
                 folder = self.state/'edge_snapshot_archives'
                 if not folder.is_dir():
                     return True
-                for packed in sorted(folder.glob('snapshots-*.jsonl.gz')):
+                for packed in sorted(folder.glob('snapshots-*.jsonl.gz'))[:8]:
                     if packed.is_symlink() or not re.fullmatch(r'snapshots-[a-f0-9]{24}\.jsonl\.gz', packed.name):
                         continue
                     manifest = Path(str(packed)+'.json')
@@ -242,6 +255,18 @@ class RcloneBackup:
                         raise OneDriveBackupError('ARCHIVE_FORMAT_INVALID')
                     if _archive_digest(packed) != (meta['sha256_uncompressed'], meta['rows']):
                         raise OneDriveBackupError('ARCHIVE_CHECKSUM_MISMATCH')
+                    # Scan the decompressed immutable archive for credentials.
+                    # A checksum alone does not protect against secret leakage.
+                    from archive_safety import PATTERN
+                    previous, scanned = b'', 0
+                    with gzip.open(packed, 'rb') as source:
+                        while chunk := source.read(256*1024):
+                            scanned += len(chunk)
+                            if scanned > MAX_DB_BYTES:
+                                raise OneDriveBackupError('ARCHIVE_UNPACKED_TOO_LARGE')
+                            if PATTERN.search(previous + chunk):
+                                raise OneDriveBackupError('ARCHIVE_CREDENTIAL_PATTERN_BLOCKED')
+                            previous = (previous + chunk)[-1024:]
                     remote = self.folder+'/Archives/'+packed.name
                     self._verified_upload(packed, remote)
                     self._verified_upload(manifest, remote+'.json')
@@ -280,6 +305,8 @@ class RcloneBackup:
             return False
         self.offload_archives()
         with self.lock:
+            self.health["last_attempt_utc"] = datetime.now(timezone.utc).isoformat()
+            self._save_health()
             try:
                 from state_storage import FILES
                 names = list(FILES)
@@ -341,7 +368,12 @@ class RcloneBackup:
             self._save_health()
             return False
         try:
-            memory = export_memory_status(reserve_mb=128)
+            from evidence_backup_jobs import _backup_conflicts_with_us_stock_session
+            if _backup_conflicts_with_us_stock_session():
+                self.health["deferred_reason"] = "EQUITY_SESSION"
+                self._save_health()
+                return False
+            memory = export_memory_status(reserve_mb=192)
             if not memory['allowed']:
                 self.health['deferred_reason'] = memory['error']
                 self._save_health()
@@ -358,15 +390,23 @@ class RcloneBackup:
         if self.thread and self.thread.is_alive():
             return
         def worker():
-            last_attempt = 0
             while not self.stop.is_set():
                 try:
                     last = datetime.fromisoformat(self.health["last_success_utc"]).timestamp()
                 except (ValueError, TypeError, KeyError):
                     last = 0
-                if self.connected() and time.time() - last >= EVERY_SEC and time.time()-last_attempt >= 3600:
+                try:
+                    last_attempt = datetime.fromisoformat(self.health["last_attempt_utc"]).timestamp()
+                except (ValueError, TypeError, KeyError):
+                    last_attempt = 0
+                if (self.connected() and (not last or time.time() - last >= EVERY_SEC) and
+                        (not last_attempt or time.time() - last_attempt >= RETRY_SEC)):
                     if self._scheduled_attempt():
-                        last_attempt = time.time()
+                        # Only an admitted job consumes retry cooldown.
+                        # Deferred jobs can retry at the next quiet-window check.
+                        self.health["last_attempt_utc"] = datetime.fromtimestamp(
+                            time.time(), timezone.utc).isoformat()
+                        self._save_health()
                 self.wake.wait(300)
                 self.wake.clear()
         self.thread = threading.Thread(target=worker, name="rclone-onedrive-backup", daemon=True)
