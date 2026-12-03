@@ -10,7 +10,7 @@ function parseToken(raw) {
 }
 function summary(data) {
  const r=data?.rclone||{},folder=r.destination||data?.destination||"AI/TR bots/Lagring";
- if(!r.connected)return "Direkte OneDrive: IKKE TILKOBLET\nLøsning: rclone på Render\nMappe: "+folder+
+ if(!r.connected)return "Direkte OneDrive: IKKE TILKOBLET\nLøsning: rclone på Render\nServer klar: "+(r.server_ready===false?"NEI – kontroll av Render nødvendig":"JA / ikke bekreftet")+"\nMappe: "+folder+
   "\nIngen sikkerhetskopi verifisert. Engangsgodkjenning mangler.";
  return "Direkte OneDrive: TILKOBLET via rclone\nMappe: "+folder+
   "\nSiste bekreftede databasebackup: "+(r.last_success_utc||"Ingen ennå")+
