@@ -38,7 +38,8 @@ def disk_budget(state_dir, *, refresh=False):
     remaining = max(0, min(cap - used, free - reserve))
     out = {'cap_mb': round(cap / MIB, 1), 'used_mb': round(used / MIB, 1),
            'remaining_mb': round(remaining / MIB, 1), 'reserve_mb': 96,
-           'telemetry_allowed': remaining > 32 * MIB,
+           'telemetry_allowed': remaining > 96 * MIB,
+           'telemetry_resume_threshold_mb': 96,
            'new_entries_blocked': remaining < 16 * MIB,
            'scope': 'state_directory_including_sqlite_wal_and_snapshots'}
     _CACHE[key] = (time.monotonic(), out)
