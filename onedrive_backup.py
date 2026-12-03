@@ -597,7 +597,8 @@ class OneDriveBackup:
                 self._save_health()
                 return False
             self.health_data['deferred_reason'] = ''
-            return self.backup_once()
+            self.backup_once()
+            return True  # Work admitted, not proof of a verified cloud backup.
         finally:
             HEAVY_WORK_LOCK.release()
 
