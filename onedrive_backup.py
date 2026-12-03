@@ -33,6 +33,7 @@ REDIRECT_URI = "https://trading-remote.onrender.com/onedrive/oauth/callback"
 MAX_DB_BYTES = 1024 * 1024 * 1024
 MAX_UPLOAD_BYTES = 1024 * 1024 * 1024
 INTERVAL_SEC = 7 * 86400
+FAILED_ATTEMPT_RETRY_SEC = 6 * 3600
 IO_CHUNK_BYTES = 256 * 1024
 SIMPLE_UPLOAD_BYTES = 4 * 1024 * 1024
 GRAPH_CHUNK_BYTES = 16 * 327680
@@ -532,6 +533,8 @@ class OneDriveBackup:
         if not self.backup_lock.acquire(blocking=False):
             return False
         try:
+            self.health_data["last_attempt_utc"] = datetime.now(timezone.utc).isoformat()
+            self._save_health()
             token = self._access_token()
             folder_id = self._verify_user_and_folder(token)
             from state_storage import FILES  # includes optional V4.9 recorder
@@ -592,8 +595,7 @@ class OneDriveBackup:
                 self._save_health()
                 return False
             self.health_data['deferred_reason'] = ''
-            self.backup_once()
-            return True
+            return self.backup_once()
         finally:
             HEAVY_WORK_LOCK.release()
 
@@ -606,7 +608,12 @@ class OneDriveBackup:
                     last = datetime.fromisoformat(self.health_data["last_success_utc"]).timestamp()
                 except (KeyError, TypeError, ValueError):
                     last = 0.0
-                if self.connected() and time.time() - last >= INTERVAL_SEC:
+                try:
+                    last_attempt = datetime.fromisoformat(self.health_data["last_attempt_utc"]).timestamp()
+                except (KeyError, TypeError, ValueError):
+                    last_attempt = 0.0
+                if (self.connected() and time.time() - last >= INTERVAL_SEC
+                        and time.time() - last_attempt >= FAILED_ATTEMPT_RETRY_SEC):
                     self._scheduled_attempt()
                 self.wake.wait(300)
                 self.wake.clear()
