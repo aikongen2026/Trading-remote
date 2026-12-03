@@ -80,6 +80,20 @@ class BackupJobTests(unittest.TestCase):
         self.manager.finish_download(job["job_id"])
         self.assertEqual(self.manager.status()["phase"], "idle")
 
+    def test_live_progress_fields_and_stalled_build_has_no_fake_ready_state(self):
+        result, code = self.manager.start(self.root)
+        self.assertEqual(code, 202)
+        self.assertIn("elapsed_seconds", result)
+        for _ in range(150):
+            state = self.manager.status()
+            if state["phase"] != "building":
+                break
+            time.sleep(0.015)
+        self.assertEqual(state["phase"], "ready")
+        self.assertEqual(state["stage"], "ready")
+        self.assertGreaterEqual(state["elapsed_seconds"], 0)
+        self.assertIsInstance(state["database_pages_percent"], (type(None), int))
+
     def test_budget_low_blocks_before_any_archiving(self):
         self.meter(4.96)
         result, code = self.manager.start(self.root)

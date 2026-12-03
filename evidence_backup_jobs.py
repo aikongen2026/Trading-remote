@@ -22,6 +22,7 @@ from local_backup_export import EVIDENCE_FILES, make_archive
 RESERVE_BYTES = 750_000_000
 MAX_METER_AGE_SEC = 3600
 READY_LIFETIME_SEC = 1800
+MAX_BUILD_SECONDS = 13 * 60
 
 
 class BackupJobManager:
@@ -82,6 +83,10 @@ class BackupJobManager:
             "size_bytes": job.get("size_bytes"),
             "zip_sha256": job.get("zip_sha256"),
             "download_url": "/api/evidence-backup" if job["phase"] == "ready" else None,
+            "stage": job.get("stage", ""),
+            "database": job.get("database", ""),
+            "database_pages_percent": job.get("database_pages_percent"),
+            "elapsed_seconds": max(0, int(time.monotonic() - job.get("started_monotonic", time.monotonic()))),
         }
         return result
 
@@ -106,7 +111,30 @@ class BackupJobManager:
             memory = export_memory_status()
             if not memory['allowed']:
                 raise EvidenceArchiveError(memory['error'])
-            handle, digest, _manifest = make_archive(state_dir)
+            last_log = [0.0, "", ""]
+            # Report progress without filenames outside the fixed evidence
+            # allowlist, credentials, account details or archive contents.
+            def report(stage, filename, done, total):
+                stage = stage if stage in {
+                    "snapshot", "integrity", "credential_check", "hashing",
+                    "compressing", "completed", "archive_hash"
+                } else "building"
+                filename = filename if filename in EVIDENCE_FILES or filename == "market_discovery.sqlite" else ""
+                percent = min(100, max(0, int(done * 100 / total))) if total > 0 else None
+                with self.lock:
+                    if self.job and self.job["id"] == job_id:
+                        self.job.update(stage=stage, database=filename, database_pages_percent=percent)
+                now = time.monotonic()
+                if (now - last_log[0] >= 30 or (stage, filename) != (last_log[1], last_log[2])):
+                    print("EVIDENCE_BACKUP_PROGRESS " + json.dumps({
+                        "stage": stage, "database": filename,
+                        "database_pages_percent": percent,
+                        "elapsed_seconds": max(0, int(now - began))
+                    }, sort_keys=True), flush=True)
+                    last_log[:] = [now, stage, filename]
+            began = time.monotonic()
+            handle, digest, _manifest = make_archive(
+                state_dir, on_progress=report, max_seconds=MAX_BUILD_SECONDS)
             handle.seek(0, os.SEEK_END)
             length = handle.tell()
             handle.seek(0)
@@ -122,8 +150,11 @@ class BackupJobManager:
                     self.job.update(phase="error", error=budget_error,
                                     completed_monotonic=time.monotonic())
                     return
+                print("EVIDENCE_BACKUP_READY " + json.dumps({
+                    "bytes": length, "build_seconds": int(time.monotonic() - began)
+                }), flush=True)
                 self.job.update(
-                    phase="ready", handle=handle, zip_sha256=digest,
+                    phase="ready", stage="ready", handle=handle, zip_sha256=digest,
                     size_bytes=length, completed_monotonic=time.monotonic(),
                     error="",
                 )
@@ -132,6 +163,7 @@ class BackupJobManager:
                 handle.close()
             # Only allow published error codes, no exception strings or paths.
             error = str(exc) if type(exc).__name__ == "EvidenceArchiveError" else "archive_build_failed"
+            print("EVIDENCE_BACKUP_FAILURE " + json.dumps({"code": error}), flush=True)
             with self.lock:
                 if self.job and self.job["id"] == job_id:
                     self.job.update(
@@ -162,6 +194,8 @@ class BackupJobManager:
                 "id": job_id,
                 "phase": "building",
                 "started_utc": datetime.now(timezone.utc).isoformat(),
+                "started_monotonic": time.monotonic(),
+                "stage": "starting", "database": "", "database_pages_percent": None,
             }
             threading.Thread(target=self._build, args=(job_id, state_dir),
                              name="one-time-evidence-export", daemon=True).start()

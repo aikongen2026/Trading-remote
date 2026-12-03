@@ -108,6 +108,21 @@ class EvidenceBackupTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'ARCHIVE_CREDENTIAL_PATTERN_BLOCKED'):
             make_archive(self.root)
 
+    def test_progress_is_reported_and_snapshot_can_abort_without_source_changes(self):
+        self.create_data()
+        from local_backup_export import EvidenceArchiveError
+        callbacks = []
+        before = [(name, (self.root / name).stat().st_size) for name in EVIDENCE_FILES]
+        stream, _digest, _manifest = make_archive(
+            self.root, on_progress=lambda *args: callbacks.append(args))
+        stream.close()
+        self.assertIn("snapshot", [entry[0] for entry in callbacks])
+        self.assertIn("archive_hash", [entry[0] for entry in callbacks])
+        self.assertTrue(any(entry[0] == "completed" for entry in callbacks))
+        with self.assertRaisesRegex(EvidenceArchiveError, "EVIDENCE_BUILD_TIMEOUT"):
+            make_archive(self.root, max_seconds=0)
+        self.assertEqual(before, [(name, (self.root / name).stat().st_size) for name in EVIDENCE_FILES])
+
 
 class PowerShellInstallerArchiveTests(unittest.TestCase):
     """Execute the real validator, without setup/login/OneDrive side effects.

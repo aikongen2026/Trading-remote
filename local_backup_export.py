@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
 import tempfile
 import zipfile
 from contextlib import closing
@@ -41,8 +42,19 @@ def _file_hash(path):
     return digest.hexdigest(), size
 
 
-def make_archive(state_dir):
-    """Return (open temporary zip, sha256, manifest). Caller owns zip.close()."""
+def make_archive(state_dir, *, on_progress=None, max_seconds=None):
+    """Return open temporary ZIP, sha256, manifest. Caller owns zip.close().
+
+    Progress contains only allowlisted database names/stages and page counts;
+    a hard time budget prevents an active SQLite writer from indefinitely
+    restarting a large online backup. Original evidence remains untouched.
+    """
+    began = time.monotonic()
+    def pulse(stage, name="", done=0, total=0):
+        if max_seconds is not None and time.monotonic() - began >= max_seconds:
+            raise EvidenceArchiveError("EVIDENCE_BUILD_TIMEOUT")
+        if on_progress:
+            on_progress(stage, name, int(done), int(total))
     if os.getenv("ALPACA_PAPER", "true").lower() not in ("true", "1", "yes", "on"):
         raise EvidenceArchiveError("PAPER_ONLY_REQUIRED")
     root = Path(state_dir)
@@ -54,6 +66,7 @@ def make_archive(state_dir):
                 items = []
                 names = EVIDENCE_FILES + tuple(name for name in OPTIONAL_EVIDENCE_FILES if (root / name).is_file())
                 for name in names:
+                    pulse("snapshot", name, 0, 0)
                     source = root / name
                     if not source.is_file():
                         raise EvidenceArchiveError("EVIDENCE_DATABASE_MISSING")
@@ -64,7 +77,10 @@ def make_archive(state_dir):
                         uri = "file:" + quote(source.resolve().as_posix(), safe="/") + "?mode=ro"
                         with closing(sqlite3.connect(uri, uri=True, timeout=15)) as src:
                             with closing(sqlite3.connect(str(temp_db), timeout=15)) as dst:
-                                src.backup(dst, pages=512, sleep=0.01)
+                                def on_pages(status, remaining, total):
+                                    pulse("snapshot", name, max(0, total - remaining), total)
+                                src.backup(dst, pages=256, sleep=0.02, progress=on_pages)
+                        pulse("integrity", name)
                         if temp_db.stat().st_size > MAX_EVIDENCE_DB_BYTES:
                             raise EvidenceArchiveError("EVIDENCE_DATABASE_TOO_LARGE")
                         with closing(sqlite3.connect(str(temp_db), timeout=15)) as check:
@@ -73,11 +89,15 @@ def make_archive(state_dir):
                                 raise EvidenceArchiveError("EVIDENCE_DATABASE_INVALID")
                     except sqlite3.Error as exc:
                         raise EvidenceArchiveError("EVIDENCE_SNAPSHOT_FAILED") from exc
+                    pulse("credential_check", name)
                     from archive_safety import verify_no_credentials
                     verify_no_credentials(temp_db)
+                    pulse("hashing", name)
                     digest, size = _file_hash(temp_db)
+                    pulse("compressing", name)
                     output.write(temp_db, arcname=name)
                     temp_db.unlink()
+                    pulse("completed", name)
                     items.append({"name": name, "sha256": digest, "bytes": size})
                 manifest = {
                     "format": "tradingbot-paper-evidence-v1",
@@ -92,6 +112,7 @@ def make_archive(state_dir):
         if archive.tell() > MAX_ARCHIVE_BYTES:
             raise EvidenceArchiveError("EVIDENCE_ARCHIVE_TOO_LARGE")
         archive.seek(0)
+        pulse("archive_hash")
         digest = hashlib.sha256()
         for chunk in iter(lambda: archive.read(1024 * 1024), b""):
             digest.update(chunk)
