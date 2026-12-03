@@ -6,6 +6,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -191,6 +192,25 @@ class OneDriveBackupTests(unittest.TestCase):
             self.backup._offload_legacy_archives("fake", "folder-id")
         self.assertTrue(packed.is_file())
         self.assertFalse(self.session.files)
+
+    def test_direct_graph_upload_respects_shared_render_bandwidth_cap(self):
+        with patch.dict(os.environ, {"RENDER": "true"}):
+            with self.assertRaisesRegex(OneDriveBackupError, "ONEDRIVE_METERING_UNAVAILABLE"):
+                self.backup._upload_verified("fake", "folder-id", "sample.json",
+                                              b"public", "application/json")
+            self.assertEqual(self.session.files, {})
+            usage = {"source": "render_api",
+                     "checked_at": datetime.now(timezone.utc).isoformat(),
+                     "cap_gb": 5.0, "used_gb": 1.0}
+            (self.root / "render_usage.json").write_text(json.dumps(usage))
+            self.backup._upload_verified("fake", "folder-id", "sample.json",
+                                         b"public", "application/json")
+            self.assertEqual(len(self.session.files), 1)
+            usage["used_gb"] = 3.6
+            (self.root / "render_usage.json").write_text(json.dumps(usage))
+            with self.assertRaisesRegex(OneDriveBackupError, "ONEDRIVE_BANDWIDTH_RESERVE"):
+                self.backup._upload_verified("fake", "folder-id", "again.json",
+                                              b"public", "application/json")
 
     def test_large_graph_upload_uses_bounded_parts(self):
         payload = bytes(range(256)) * (32 * 1024)  # 8 MiB
