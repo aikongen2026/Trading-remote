@@ -126,7 +126,8 @@ class RcloneBackup:
                               "type = onedrive\n"
                               "drive_id = " + self.drive_id + "\n"
                               "drive_type = business\n"
-                              "access_scopes = Files.ReadWrite offline_access User.Read\n"
+                              "access_scopes = Files.ReadWrite offline_access\n"
+                              "disable_site_permission = true\n"
                               "token = " + json.dumps(token, separators=(",", ":")) + "\n")
             # Prove that the authorized account can read the exact OneDrive
             # folder before committing a refresh token to persistent storage.

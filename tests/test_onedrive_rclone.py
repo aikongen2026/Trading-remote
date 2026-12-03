@@ -37,6 +37,12 @@ class RcloneOnedriveTests(unittest.TestCase):
         self.worker.connect({"access_token":"a"*25, "refresh_token":"b"*25,
                              "expiry":"2026-11-16T00:00:00Z"})
         self.assertTrue(self.worker.connected())
+        config = self.worker.path.read_text(encoding="utf-8")
+        self.assertIn("access_scopes = Files.ReadWrite offline_access\n", config)
+        self.assertIn("disable_site_permission = true\n", config)
+        self.assertNotIn("Files.ReadWrite.All", config)
+        self.assertNotIn("Sites.Read.All", config)
+        self.assertNotIn("User.Read", config)
         self.assertEqual(self.worker.path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(seen[0], ["lsf", "tradingbot:AI/TR bots/Lagring"])
         self.assertEqual(self.worker.status()["destination"], "AI/TR bots/Lagring")
