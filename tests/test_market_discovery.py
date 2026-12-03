@@ -268,6 +268,53 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(len(next_roster), 10)
         self.assertTrue(set(first).issubset(next_roster))
 
+    def test_full_roster_rotates_five_fresh_names_without_new_requests(self):
+        names = [symbol(index) for index in range(96)]
+        self.seed(names)
+        self.service.scan(self.now)
+        previous = self.service.selected_symbols()
+        self.assertEqual(len(previous), 5)
+        for index in range(5):
+            self.advance(900)
+            self.service.scan(self.now)
+            current = self.service.selected_symbols()
+            self.assertLessEqual(len(set(current) - set(previous)), discovery.MAX_NEW_SELECTED)
+            self.assertLessEqual(len(current), discovery.MAX_SELECTED)
+            if index == 3:
+                self.assertEqual(len(current), discovery.MAX_SELECTED)
+            previous = current
+        # After filling all slots, keep a stable core but force new variety.
+        self.assertEqual(len(previous), discovery.MAX_SELECTED)
+        self.assertEqual(len(set(previous)), discovery.MAX_SELECTED)
+        self.assertEqual(self.service.status()["last_new_candidates"], discovery.MAX_NEW_SELECTED)
+        self.assertEqual(self.service.status()["last_retained_candidates"], 20)
+        self.assertEqual(self.service.status()["candidate_rotation"],
+                         "quality_upward_pullback_liquidity_spread_broad")
+        self.assertEqual(self.api._req.call_count, 6)
+
+    def test_diverse_lanes_include_pullback_research_without_entry_permission(self):
+        names = [symbol(index) for index in range(80)]
+        self.seed(names)
+        def diversified(*args, **kwargs):
+            result = {}
+            for index, name in enumerate(kwargs["params"]["symbols"].split(",")):
+                value = snapshot(self.now, price=100, volume=30000 + 1000 * index)
+                if index % 4 == 0:
+                    value["prevDailyBar"]["c"] = 104
+                elif index % 4 == 1:
+                    value["prevDailyBar"]["c"] = 97
+                result[name] = value
+            return result
+        self.api._req.side_effect = diversified
+        self.service.scan(self.now)
+        current = self.service.selected_symbols()
+        self.assertEqual(len(current), 5)
+        self.assertTrue(any(names.index(name) % 4 == 0 for name in current))
+        self.assertIn("pullback", self.service.status()["last_candidate_lanes"])
+        self.assertEqual(self.status["paper"], True)
+        # No entry/order operation is reachable from discovery.
+        self.assertEqual(self.api._req.call_count, 1)
+
     def test_selected_symbols_expire_or_disable_but_proven_caller_pins_are_retained(self):
         self.seed([symbol(index) for index in range(10)])
         self.service.scan(NOW)

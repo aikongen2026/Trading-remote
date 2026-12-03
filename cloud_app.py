@@ -351,6 +351,9 @@ def main() -> None:
     from storage_maintenance import archive_legacy_edge_snapshots
     archive_legacy_edge_snapshots(trading_bot.STATE_DIR)
     from resource_policy import disk_budget
+    from storage_inventory import state_file_inventory
+    print('STATE_FILE_INVENTORY ' + __import__('json').dumps(
+        state_file_inventory(trading_bot.STATE_DIR), sort_keys=True), flush=True)
     print('STATE_STORAGE_BUDGET ' + __import__('json').dumps(
         disk_budget(trading_bot.STATE_DIR, refresh=True), sort_keys=True), flush=True)
     print('ONEDRIVE_STORAGE_STATUS ' + __import__('json').dumps({

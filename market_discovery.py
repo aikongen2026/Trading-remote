@@ -421,24 +421,103 @@ class MarketDiscovery:
         return {str(symbol).upper() for symbol in list(self.core_symbols_provider() or [])[:500] if SYMBOL.fullmatch(str(symbol).upper())}
 
     def _rebalance(self, db, now):
+        """Keep a bounded stable PAPER research roster while rotating fresh names.
+
+        The discovery score is *not* permission to trade. It merely decides
+        which instruments receive the existing engine's full entry checks.
+        No additional API calls or concurrent streams are required here.
+        """
         last = numeric(self._meta(db, "rebalance_at")) or 0
         if now - last < REBALANCE_INTERVAL:
             return
         generation, core = self._meta(db, "generation"), self._core()
-        ranked = [(row[0], row[1]) for row in db.execute("SELECT s.symbol,s.analysis_score FROM snapshots s JOIN assets a ON a.symbol=s.symbol WHERE a.generation=? AND s.eligible=1 AND s.quote_at>=? AND s.observed>=? ORDER BY s.analysis_score DESC,s.symbol LIMIT 525", (generation, now - RESEARCH_MAX_AGE, now - RESEARCH_MAX_AGE)) if row[0] not in core][:MAX_SELECTED]
-        old = [row[0] for row in db.execute("SELECT symbol FROM selection ORDER BY selected_at,symbol LIMIT 25")]
-        valid_old = [(row[0], row[1]) for row in db.execute("SELECT r.symbol,s.analysis_score FROM selection r JOIN snapshots s ON s.symbol=r.symbol JOIN assets a ON a.symbol=r.symbol WHERE a.generation=? AND s.eligible=1 AND s.quote_at>=? AND s.observed>=?", (generation, now - RESEARCH_MAX_AGE, now - RESEARCH_MAX_AGE)) if row[0] not in core]
-        # Retain qualified incumbents; introduce at most five new names even if
-        # the ranking changes completely. This bounds expensive cold backfills.
-        additions = [(symbol, score) for symbol, score in ranked if symbol not in old][:MAX_NEW_SELECTED]
-        chosen = {symbol for symbol, _ in sorted(valid_old + additions, key=lambda item: (-(item[1] or 0), item[0]))[:MAX_SELECTED]}
-        keep = [symbol for symbol in old if symbol in chosen]
-        new = [symbol for symbol, _ in additions if symbol in chosen]
+        cutoff = now - RESEARCH_MAX_AGE
+        eligible_sql = (
+            "SELECT s.symbol,s.analysis_score FROM snapshots s "
+            "JOIN assets a ON a.symbol=s.symbol "
+            "WHERE a.generation=? AND s.eligible=1 "
+            "AND s.quote_at>=? AND s.observed>=?"
+        )
+        params = (generation, cutoff, cutoff)
+        old = [r[0] for r in db.execute(
+            "SELECT symbol FROM selection ORDER BY selected_at,symbol LIMIT ?", (MAX_SELECTED,))]
+        valid_old = [(r[0], r[1]) for r in db.execute(
+            "SELECT r.symbol,s.analysis_score FROM selection r "
+            "JOIN snapshots s ON s.symbol=r.symbol "
+            "JOIN assets a ON a.symbol=r.symbol "
+            "WHERE a.generation=? AND s.eligible=1 "
+            "AND s.quote_at>=? AND s.observed>=?", params) if r[0] not in core]
+        # At most 20 incumbent slots are protected; five slots turn over when
+        # other fresh, eligible companies exist. This prevents endless lock-in.
+        retained = [symbol for symbol, _ in sorted(
+            valid_old, key=lambda r: (-(r[1] or 0), r[0]))[:MAX_SELECTED - MAX_NEW_SELECTED]]
+        reserved = set(old) | core
+        rotation = int(numeric(self._meta(db, "diversity_cycle", "0")) or 0)
+        cursor = self._meta(db, "diversity_cursor")
+        # All ORDER BY clauses are static. These lanes deliberately sample
+        # different *observed price/liquidity patterns*, not invented sectors
+        # or news-based probabilities; the unchanged risk gates still decide.
+        lanes = [
+            ("broad", "", "CASE WHEN s.symbol>? THEN 0 ELSE 1 END,s.symbol", (cursor,)),
+            ("quality", "", "s.analysis_score DESC,s.symbol", ()),
+            ("upward", " AND s.change_pct>=0", "s.change_pct DESC,s.analysis_score DESC,s.symbol", ()),
+            ("pullback", " AND s.change_pct<0", "s.change_pct ASC,s.analysis_score DESC,s.symbol", ()),
+            ("liquidity", "", "s.dollar_volume DESC,s.analysis_score DESC,s.symbol", ()),
+            ("spread", "", "s.spread_bps ASC,s.analysis_score DESC,s.symbol", ()),
+        ]
+        ordering = [0] + [1 + (rotation + index) % (len(lanes) - 1) for index in range(len(lanes) - 1)]
+        streams = []
+        for idx in ordering:
+            _name, extra, sort, extras = lanes[idx]
+            streams.append(iter(db.execute(
+                eligible_sql + extra + " ORDER BY " + sort + " LIMIT 192",
+                (*params, *extras)).fetchall()))
+        newcomers, lanes_used = [], []
+        # Round-robin lanes rather than taking all five from the same
+        # highest-score list. Reads at most six bounded query results.
+        for _ in range(192):
+            if len(newcomers) >= MAX_NEW_SELECTED:
+                break
+            progressed = False
+            for idx, iterator in zip(ordering, streams):
+                try:
+                    row = next(iterator)
+                except StopIteration:
+                    continue
+                progressed = True
+                symbol = row[0]
+                if symbol in reserved or symbol in newcomers:
+                    continue
+                newcomers.append(symbol)
+                lanes_used.append(lanes[idx][0])
+                if len(newcomers) >= MAX_NEW_SELECTED:
+                    break
+            if not progressed:
+                break
+        chosen = list(dict.fromkeys(retained + newcomers))
+        # When the qualified market is too small to supply five genuinely new
+        # names, leave proven existing candidates in place instead of shrinking
+        # the roster unnecessarily.
+        if len(chosen) < MAX_SELECTED:
+            for symbol, _score in sorted(valid_old, key=lambda r: (-(r[1] or 0), r[0])):
+                if symbol not in chosen:
+                    chosen.append(symbol)
+                if len(chosen) >= MAX_SELECTED:
+                    break
+        chosen_set = set(chosen)
         for symbol in old:
-            if symbol not in keep:
+            if symbol not in chosen_set:
                 db.execute("DELETE FROM selection WHERE symbol=?", (symbol,))
-        db.executemany("INSERT OR IGNORE INTO selection VALUES(?,?)", [(symbol, now) for symbol in new])
+        additions = [s for s in chosen if s not in old]
+        db.executemany("INSERT OR IGNORE INTO selection VALUES(?,?)", [(s, now) for s in additions])
         self._set_meta(db, "rebalance_at", now)
+        self._set_meta(db, "diversity_cycle", rotation + 1)
+        self._set_meta(db, "diversity_last_new", len(additions))
+        self._set_meta(db, "diversity_last_retained", len(chosen_set & set(old)))
+        self._set_meta(db, "diversity_lanes", ",".join(lanes_used))
+        if newcomers:
+            # Move the coverage cursor only after a successful transaction.
+            self._set_meta(db, "diversity_cursor", newcomers[0])
 
     def scan(self, now):
         symbols, cursor = self._batch(now)
@@ -567,6 +646,11 @@ class MarketDiscovery:
                 "refresh_cycle_estimate_sec": math.ceil(total / max(1, BATCH_SIZE - selected - 20)) * SCAN_INTERVAL,
                 "catalog_limit": MAX_ASSETS, "catalog_truncated": self._meta(db, "catalog_truncated", "0") == "1",
                 "catalog_qualified": int(self._meta(db, "catalog_qualified", "0")),
+                "candidate_rotation": "quality_upward_pullback_liquidity_spread_broad",
+                "rotation_cycles": int(self._meta(db, "diversity_cycle", "0")),
+                "last_new_candidates": int(self._meta(db, "diversity_last_new", "0")),
+                "last_retained_candidates": int(self._meta(db, "diversity_last_retained", "0")),
+                "last_candidate_lanes": self._meta(db, "diversity_lanes"),
                 "selected_limit": MAX_SELECTED, "new_symbols_per_rebalance": MAX_NEW_SELECTED,
                 "rebalance_interval_sec": REBALANCE_INTERVAL, "research_max_age_sec": RESEARCH_MAX_AGE,
                 "entry_requires_fresh_engine_data": True, "database_bytes": self._files_bytes(),
