@@ -132,6 +132,8 @@ class OneDriveBackup:
             "connected": self.connected(),
             "destination": self.folder,
             "last_success_utc": self.health_data.get("last_success_utc"),
+            "last_attempt_utc": self.health_data.get("last_attempt_utc"),
+            "retry_after_failure_sec": FAILED_ATTEMPT_RETRY_SEC,
             "last_error": self.health_data.get("last_error", ""),
             "deferred_reason": self.health_data.get("deferred_reason", ""),
             "files_verified": self.health_data.get("files_verified", 0),
