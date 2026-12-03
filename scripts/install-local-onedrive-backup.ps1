@@ -1,15 +1,25 @@
 # Trading Bot evidence backup -> existing Windows OneDrive sync folder.
-# One-time on-demand downloader; no hourly network costs. No OAuth/cloud app setup.
+# Automatic bounded downloader using Windows' ALREADY authenticated OneDrive sync. No new Microsoft login.
 # Password stored encrypted with Windows DPAPI for the current user only.
-param([switch]$RunBackup, [switch]$SelfTest,
-      [string]$TargetDirectory = (Join-Path $env:USERPROFILE 'OneDrive - Straye AS\AI\tradingbot'))
+param([switch]$RunBackup, [switch]$SelfTest, [switch]$SkipScheduling,
+      [ValidateRange(24, 720)][int]$MinHoursBetweenBackups = 72,
+      [string]$TargetDirectory = '')
 $ErrorActionPreference = 'Stop'
 $baseUrl = 'https://trading-remote.onrender.com'
 $appDir = Join-Path $env:LOCALAPPDATA 'TradingBotBackup'
+# OneDrive for Business is already signed in on this Windows user profile.
+# Never read, export or reuse Microsoft's OneDrive client credentials.
+$oneDriveRoot = if ([string]::IsNullOrWhiteSpace($env:OneDriveCommercial)) {
+    Join-Path $env:USERPROFILE 'OneDrive - Straye AS'
+} else { $env:OneDriveCommercial }
+if ([string]::IsNullOrWhiteSpace($TargetDirectory)) {
+    $TargetDirectory = Join-Path $oneDriveRoot 'AI\TR bots\Lagring'
+}
 $target = Join-Path $TargetDirectory 'Backups'
-$oneDriveRoot = Split-Path (Split-Path $TargetDirectory -Parent) -Parent
 $credFile = Join-Path $appDir 'dashboard-password.dpapi'
+$receiptFile = Join-Path $appDir 'last-verified-local-backup.json'
 $scriptPath = Join-Path $appDir 'install-local-onedrive-backup.ps1'
+$taskName = 'TradingBot-OneDrive-PAPER-Backup'
 
 function Assert-Archive([string]$File, [string]$ExpectedSha) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -97,12 +107,31 @@ function Assert-Archive([string]$File, [string]$ExpectedSha) {
 
 function Invoke-Backup {
     if (-not (Test-Path -LiteralPath $oneDriveRoot -PathType Container)) {
-        throw 'OneDrive - Straye AS-mappen finnes ikke paa denne PC-en.'
+        throw 'OneDrive for Business-mappen finnes ikke paa denne PC-en.'
     }
     if (-not (Test-Path -LiteralPath $credFile -PathType Leaf)) {
         throw 'Ingen lokalt lagret Trading Bot-innlogging. Kjoer installasjonskommandoen.'
     }
     New-Item -Path $target -ItemType Directory -Force | Out-Null
+    # A sealed, SHA256-verified local archive may be reused during the next
+    # three days. Avoid downloading 800+ MB raw SQLite daily from Render.
+    if (Test-Path -LiteralPath $receiptFile -PathType Leaf) {
+        try {
+            $last = Get-Content -LiteralPath $receiptFile -Raw | ConvertFrom-Json
+            $localPath = [IO.Path]::GetFullPath([string]$last.path)
+            $safeRoot = [IO.Path]::GetFullPath($target).TrimEnd([char]'\') + [IO.Path]::DirectorySeparatorChar
+            if ($localPath.StartsWith($safeRoot, [StringComparison]::OrdinalIgnoreCase) -and
+                (Test-Path -LiteralPath $localPath -PathType Leaf) -and
+                ([string]$last.sha256 -cmatch '^[a-f0-9]{64}$') -and
+                ((Get-Date).ToUniversalTime() - (Get-Item -LiteralPath $localPath).LastWriteTimeUtc).TotalHours -lt $MinHoursBetweenBackups) {
+                Assert-Archive -File $localPath -ExpectedSha ([string]$last.sha256)
+                Write-Host ('Eksisterende verifisert backup er fersk: ' + $localPath) -ForegroundColor Green
+                return $localPath
+            }
+        } catch {
+            Write-Warning 'Tidligere lokal backup kunne ikke verifiseres. Proever en ny, uten aa slette den gamle.'
+        }
+    }
     $secure = (Get-Content -LiteralPath $credFile -Raw).Trim() | ConvertTo-SecureString
     $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
     try { $password = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) }
@@ -142,7 +171,18 @@ function Invoke-Backup {
         $dest = Join-Path $target ('TradingBot_EVIDENCE_' + $stamp + 'UTC.zip')
         if (Test-Path -LiteralPath $dest) { throw 'Backup med samme filnavn finnes allerede.' }
         Move-Item -LiteralPath $temp -Destination $dest
+        # Remember only the local path and SHA (never OAuth, passwords or broker keys).
+        $receipt = @{ path = $dest; sha256 = $hashHeader.ToLowerInvariant();
+                      verified_at_utc = (Get-Date).ToUniversalTime().ToString('o') } | ConvertTo-Json -Compress
+        $receiptTemp = $receiptFile + '.partial'
+        try {
+            [IO.File]::WriteAllText($receiptTemp, $receipt)
+            Move-Item -LiteralPath $receiptTemp -Destination $receiptFile -Force
+        } finally {
+            if (Test-Path -LiteralPath $receiptTemp) { Remove-Item -LiteralPath $receiptTemp -Force }
+        }
         Write-Host ('BACKUP OK: ' + $dest) -ForegroundColor Green
+        Write-Host 'Windows OneDrive synkroniserer filen naar PC-en er paalogget og online.'
         return $dest
     } finally {
         if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
@@ -150,17 +190,29 @@ function Invoke-Backup {
 }
 
 if ($SelfTest) {
-    # Test installation script without changing PC, logging in or scheduling jobs.
+    # No disk writes, network requests, credential prompts or scheduling.
     if ($baseUrl -ne 'https://trading-remote.onrender.com') { throw 'Ugyldig endpoint.' }
-    if ($target -notlike '*OneDrive - Straye AS\AI\tradingbot\Backups') { throw 'Feil maalmappe.' }
-    Write-Host 'Backup script self-test OK' -ForegroundColor Green
+    if (-not $target.EndsWith('AI\TR bots\Lagring\Backups', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Feil maalmappe.'
+    }
+    if ($MinHoursBetweenBackups -lt 24) { throw 'For hyppig backup.' }
+    Write-Host 'OneDrive automatic local backup self-test OK' -ForegroundColor Green
     return
 }
 
 New-Item -Path $appDir -ItemType Directory -Force | Out-Null
 if ($RunBackup) {
-    try { $null = Invoke-Backup }
-    catch { Write-Error ('Backup mislyktes: ' + $_.Exception.Message); exit 1 }
+    $lock = New-Object Threading.Mutex($false, 'Local\TradingBot-OneDrive-PAPER-Backup')
+    $locked = $false
+    try {
+        $locked = $lock.WaitOne(0)
+        if (-not $locked) { Write-Host 'Backup er allerede i gang.'; return }
+        $null = Invoke-Backup
+    } catch { Write-Error ('Backup mislyktes: ' + $_.Exception.Message); exit 1 }
+    finally {
+        if ($locked) { $lock.ReleaseMutex() }
+        $lock.Dispose()
+    }
     return
 }
 
@@ -190,8 +242,30 @@ if (-not (Test-Path -LiteralPath $credFile -PathType Leaf)) {
 } else {
     Write-Host 'Bruker eksisterende sikkert lagret Trading Bot-innlogging.' -ForegroundColor Green
 }
-Write-Host 'Tester full sikkerhetskopiering mot Render ...'
-$null = Invoke-Backup
-Write-Host 'FERDIG: Verifisert sikkerhetskopi lagret i OneDrive-mappen paa PC-en.' -ForegroundColor Green
-Write-Host 'OneDrive-programmet synkroniserer filen til skyen naar det er aktivt.'
-Write-Host ('Kjoer Hent_TradingBot_til_OneDrive.bat i ' + $setupDir + ' naar du vil hente en ny kopi.')
+if (-not $SkipScheduling) {
+    # Current Windows user's task: no Microsoft OAuth, elevated privileges or
+    # reusable cloud refresh token. Trigger at logon and daily; skip unchanged
+    # verified archives for 72 hours to protect Render's bandwidth allowance.
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $args = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+            $scriptPath.Replace('"','') + '" -RunBackup -TargetDirectory "' +
+            $TargetDirectory.Replace('"','') + '" -MinHoursBetweenBackups ' + $MinHoursBetweenBackups
+    $taskAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $args
+    $taskDaily = New-ScheduledTaskTrigger -Daily -At '08:15'
+    $taskLogon = New-ScheduledTaskTrigger -AtLogOn -User $identity
+    $taskSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 3)
+    $taskPrincipal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $taskName -Action $taskAction -Trigger @($taskDaily,$taskLogon) -Settings $taskSettings -Principal $taskPrincipal -Force | Out-Null
+    Write-Host ('AUTOMATISK BACKUP PLANLAGT: ' + $taskName + ' / daglig og ved Windows-paalogging.') -ForegroundColor Green
+    Write-Host ('Nytt uttrekk hoyst hver ' + $MinHoursBetweenBackups + '. time, med nett-/kapasitetsvern fra Render.')
+}
+Write-Host 'Tester komplett sikkerhetskopi fra Render (ingen Microsoft-innlogging) ...'
+try {
+    $null = Invoke-Backup
+    Write-Host 'FERDIG: Verifisert kopi lagret lokalt i OneDrive-mappen.' -ForegroundColor Green
+} catch {
+    Write-Warning ('Foerste backup ble ikke verifisert: ' + $_.Exception.Message)
+    Write-Warning 'Ingen serverdata er slettet. Den planlagte jobben prover igjen ved neste kjoering.'
+}
+Write-Host 'OneDrive synkroniserer videre naar Windows er paalogget og PC-en har nett.'
+Write-Host ('Manuell backup: Hent_TradingBot_til_OneDrive.bat i ' + $setupDir)

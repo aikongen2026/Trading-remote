@@ -2601,7 +2601,7 @@ HTML = r"""\n<!doctype html>
         <button id="analysisFolder" class="miniBtn" type="button" onclick="chooseReportFolder()">Velg OneDrive-mappe</button>
         <div id="analysisStatus" class="profitFoot" role="status" aria-live="polite">Rapporten bygges stykkevis. Du kan fortsette å bruke oversikten mens den klargjøres.</div>
         <div id="analysisStorage" class="profitFoot">Kontrollerer rapportlagring…</div>
-        <div class="profitFoot"><a href="/onedrive/server-setup" target="_blank" rel="noopener noreferrer">Koble automatisk OneDrive-backup på serveren (uavhengig av PC)</a></div>
+        <div class="profitFoot"><a href="/onedrive/server-setup" target="_blank" rel="noopener noreferrer">OneDrive-backup uten ny Microsoft-innlogging (Windows) / serverkobling</a></div>
         <div class="profitFoot">Komplett sanitert audit for analyse: trades, exits, score/EV, P/L, ordre, fills, datahelse og rådata. Ingen API-nøkler.</div>
       </section>
     </aside>
