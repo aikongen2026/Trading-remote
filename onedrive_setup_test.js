@@ -8,4 +8,6 @@ assert.match(summary({rclone:{connected:true}}),/Ingen ennå/);
 assert.match(require('./static/onedrive-setup.js').evidenceStatus({phase:'building',elapsed_seconds:88,stage:'snapshot',database:'learning_v3.sqlite',database_pages_percent:21}),/21 %/);
 assert.match(require('./static/onedrive-setup.js').evidenceStatus({phase:'error',error:'EVIDENCE_BUILD_TIMEOUT'}),/EVIDENCE_BUILD_TIMEOUT/);
 assert.match(require('./static/onedrive-setup.js').evidenceStatus({phase:'idle'}),/Ingen backupjobb/);
+assert.match(require('./static/onedrive-setup.js').evidenceStatus({phase:'blocked',error:'backup_deferred_equity_session'}),/utsatt/);
+assert.match(require('./static/onedrive-setup.js').evidenceStatus({phase:'error',error:'EVIDENCE_CREDENTIAL_PATTERN_BLOCKED'}),/sikkerhetskontrollen/);
 console.log('server OneDrive setup tests passed');
