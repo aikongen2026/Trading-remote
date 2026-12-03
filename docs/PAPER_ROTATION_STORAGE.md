@@ -47,3 +47,21 @@ batches, read-only disk inventory and unchanged execution/risk thresholds.
 After deploy: verify running commit, new inventory, discovery scan counts, 
 research roster churn, reserved disk capacity and PAPER/SIM state. A green
 deployment is not evidence of positive trading performance.
+
+## Finish server-side OneDrive once (separate from local browser downloads)
+1. Sign in to the TradingBot dashboard and open /onedrive/server-setup.
+2. On Windows, run the official rclone program's `rclone authorize "onedrive"`,
+   authenticate with the intended Microsoft account, then copy only the
+   **JSON token** into the authenticated HTTPS setup form. Do not paste
+   credentials or token into ChatGPT.
+3. Enter the existing dashboard password in the second field. The browser
+   sends both once directly to /api/onedrive/pair; nothing is persisted on
+   the device. The server confirms access to the configured folder before
+   committing a rotated refresh token to its persistent private volume.
+4. The existing worker retries and uploads in the background even when the
+   user's PC is off; read /api/report-storage in-app for connection,
+   archive and backup timestamps. Only a nonempty verified backup timestamp
+   establishes a successful backup. The folder configured in Render must
+   match AI/TR bots/Lagring; the direct Graph client is currently unconfigured.
+5. If no refreshed token has ever been paired, no automatic offload occurs:
+   previously downloaded report ZIPs don't authorize the server.

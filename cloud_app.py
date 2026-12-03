@@ -109,6 +109,26 @@ except (OSError, ValueError) as _backup_diag_err:
 _PAIR_FAILURES = []
 _PAIR_LOCK = threading.Lock()
 
+@app.get("/onedrive/server-setup")
+def onedrive_server_setup():
+    """Authenticated, no-store self-service pairing for the existing backup worker.
+
+    The user's OAuth token and dashboard password are submitted only by the
+    browser over HTTPS to the existing /api/onedrive/pair endpoint. Never
+    expose them in a URL, cookie, log, rendered template or public repository.
+    """
+    from flask import make_response, render_template
+    response = make_response(render_template("onedrive-server-setup.html"))
+    response.headers["Cache-Control"] = "no-store, max-age=0"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; "
+        "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    )
+    return response
+
+
 @app.post("/api/onedrive/pair")
 def onedrive_pair():
     # Strictly isolated setup endpoint; no browser session, no trading actions.

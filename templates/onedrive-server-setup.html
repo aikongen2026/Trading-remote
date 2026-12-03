@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="no"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tradingbot · automatisk OneDrive-backup</title>
+<style>
+:root{color-scheme:dark}body{background:#081929;color:#e3f2f9;font:16px system-ui,Segoe UI,sans-serif;line-height:1.5;margin:0;padding:20px}
+main{max-width:860px;margin:auto}.box{background:#10283b;border:1px solid #31526a;border-radius:12px;padding:22px;margin:16px 0}
+a{color:#7cdbf7}h1{font-size:25px}h2{font-size:19px}label{display:block;margin:12px 0 5px;font-weight:700}
+textarea,input{display:block;box-sizing:border-box;width:100%;padding:12px;background:#081d2d;color:#f4fbfd;border:1px solid #49728b;border-radius:8px;font-size:14px}
+textarea{min-height:118px;resize:vertical}button{background:#1d7cae;color:white;border:0;border-radius:8px;padding:12px 18px;margin:15px 0;cursor:pointer;font-size:15px}
+button:disabled{opacity:.5;cursor:wait}p,li{max-width:75ch}code{background:#061521;padding:4px;border-radius:4px;white-space:normal;overflow-wrap:anywhere}
+.small{color:#a7c3d2;font-size:13px}.status{white-space:pre-wrap;background:#071727;padding:12px;border-radius:8px}strong{color:#e7f6b1}
+</style></head><body><main>
+<p><a href="/">← Tilbake til Trading Bot Remote</a></p>
+<h1>Automatisk OneDrive-backup fra Render</h1>
+<p>Dette lar serveren sikkerhetskopiere selv om nettleseren og PC-en er avslått. Valg av nedlastingsmappe i nettleseren er <strong>ikke</strong> det samme som denne serverkoblingen.</p>
+<section class="box"><h2>Gjeldende serverstatus</h2><div id="serverStatus" class="status" role="status" aria-live="polite">Kontrollerer …</div><button id="refreshStatus" type="button">Oppdater status</button></section>
+<section class="box"><h2>Koble serveren én gang</h2>
+<ol>
+<li>Installer <a href="https://rclone.org/downloads/" target="_blank" rel="noopener noreferrer">rclone (gratis)</a> på Windows-PC-en om det ikke allerede er installert.</li>
+<li>Åpne PowerShell i mappen med rclone.exe og kjør <code>.\rclone.exe authorize "onedrive"</code>. Logg inn med OneDrive-kontoen som har mappen <strong>AI / TR bots / Lagring</strong>.</li>
+<li>Kopier kun JSON-objektet som rclone skriver ut, ikke annen terminaltekst. Lim det inn under. <strong>Dette er en hemmelig nøkkel – aldri lim den inn i chat eller GitHub.</strong></li>
+<li>Fyll inn det vanlige Tradingbot-passordet, og klikk <strong>Koble OneDrive til server</strong>. Serveren kontrollerer tilgang til riktig OneDrive-mappe før koblingen lagres.</li>
+</ol>
+<form id="oneDrivePairForm" autocomplete="off">
+<label for="oneDriveToken">OneDrive-autorisasjon (JSON)</label>
+<textarea id="oneDriveToken" spellcheck="false" autocapitalize="off" autocomplete="off" required placeholder='{"access_token":"…","refresh_token":"…","expiry":"…"}'></textarea>
+<label for="dashboardPass">Passord for Trading Bot Remote</label>
+<input id="dashboardPass" type="password" autocomplete="off" required>
+<button id="connectButton" type="submit">Koble OneDrive til server</button>
+<p id="pairResult" class="status" role="status" aria-live="polite">Ingen token er sendt.</p>
+</form>
+<p class="small">Passord og autorisasjon lagres ikke av denne siden. Serveren oppbevarer fornyelsesnøkkelen privat på sin vedvarende disk når mappen er verifisert. Ingen data slettes automatisk uten kvittert overføring.</p></section>
+</main><script src="/static/onedrive-setup.js" defer></script></body></html>

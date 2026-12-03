@@ -15,6 +15,7 @@ jobs:
       - run: node sw_test.js
       - run: node symbol_pnl_test.js
       - run: node simple_results_test.js
+      - run: node onedrive_setup_test.js
       - run: node report_download_test.js
       - run: node dashboard_polling_test.js
       - run: node market_terminal_test.js
