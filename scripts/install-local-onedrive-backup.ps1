@@ -254,7 +254,7 @@ try {
     $null = Invoke-Backup
     Write-Host 'FERDIG: Verifisert kopi lagret lokalt i OneDrive-mappen.' -ForegroundColor Green
 } catch {
-    Write-Warning ('Første backup ble ikke verifisert: ' + $_.Exception.Message)
+    Write-Warning ('Foerste backup ble ikke verifisert: ' + $_.Exception.Message)
     Write-Warning 'Ingen serverdata er slettet. Den planlagte jobben prover igjen ved neste kjoering.'
 }
 Write-Host 'OneDrive synkroniserer videre naar Windows er paalogget og PC-en har nett.'
