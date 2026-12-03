@@ -38,7 +38,7 @@ class NoMicrosoftLoginBackupTests(unittest.TestCase):
         html = (ROOT / "templates/onedrive-server-setup.html").read_text(encoding="utf-8")
         self.assertIn("rclone.exe authorize", html)
         self.assertIn("uten Entra-registrering", html)
-        self.assertIn("uten at Windows-PC-en må være på", html)
+        self.assertRegex(html, r"trengs ikke Windows-PC-en til backup|uten at Windows-PC-en må være på")
         self.assertNotIn("entra.microsoft.com", html)
         self.assertNotIn("graphClientSecret", html)
         self.assertNotIn("Download raw file", html)
