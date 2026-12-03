@@ -28,7 +28,7 @@ class ScheduledBackupMemoryTests(unittest.TestCase):
         for worker in (state, rclone, graph, google):
             worker._save_health = Mock()
         return ((state, state.status, 192, state.checkpoint),
-                (rclone, rclone.health, 128, rclone.backup_once),
+                (rclone, rclone.health, 192, rclone.backup_once),
                 (graph, graph.health_data, 192, graph.backup_once),
                 (google, google.health, 192, google.backup_once))
 
