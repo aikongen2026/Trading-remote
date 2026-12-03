@@ -25,7 +25,9 @@ function summary(data) {
 function evidenceStatus(data) {
  const phase=String(data?.phase||"idle");
  if (phase==="idle") return "Ingen backupjobb kjører nå på Render. Dette beviser ikke om filen finnes på PC-en.";
- if (phase==="error"||phase==="blocked") return "Backup mislyktes på Render: "+String(data.error||"ukjent feil")+
+ if (phase==="blocked" && data.error==="backup_deferred_equity_session") return "Backup er utsatt for at PAPER-tradingen ikke skal bli treg. Automatisk Windows-backup kan hente en kopi utenfor amerikansk aksjehandel. Ingen data er slettet.";
+ if (phase==="error" && data.error==="EVIDENCE_CREDENTIAL_PATTERN_BLOCKED") return "Backup blokkert av sikkerhetskontrollen: databasen inneholder mulig sensitiv informasjon. Ingen passord eller nøkler blir eksportert. Ingen data er slettet.";
+ if (phase==="error"||phase==="blocked") return "Backup kunne ikke fullføres: "+String(data.error||"ukjent feil")+
    "\nIngen tradingdata er slettet. Ikke start flere forsøk før feilen er undersøkt.";
  if (phase==="ready") return "Backuparkivet er ferdig bygget på Render og klart for sikker nedlasting til PC-en.\nStørrelse: "+(Number.isFinite(data.size_bytes)?Math.round(data.size_bytes/1048576)+" MiB":"ukjent");
  if (phase==="downloading") return "Backupen lastes ned fra Render. Kontroller at ZIP-filen kommer frem til OneDrive-mappen og synkroniseres ferdig.";
