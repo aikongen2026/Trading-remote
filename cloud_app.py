@@ -87,9 +87,11 @@ GOOGLE_BACKUP = GoogleDriveBackup(trading_bot.STATE_DIR)
 def report_storage_status():
     rclone = RCLONE_BACKUP.status()
     graph = ONEDRIVE_BACKUP.status()
+    use_graph = bool(graph['configured'] and graph['connected'])
     return {
-        'connected': bool(rclone['connected'] or (graph['configured'] and graph['connected'])),
-        'destination': rclone['destination'],
+        'connected': bool(rclone['connected'] or use_graph),
+        'destination': graph['destination'] if use_graph else rclone['destination'],
+        'backend': 'microsoft_graph' if use_graph else ('rclone' if rclone['connected'] else 'none'),
         'rclone': rclone, 'graph': graph,
     }
 
@@ -238,7 +240,9 @@ def google_drive_status():
 
 @app.get("/api/onedrive/status")
 def onedrive_status():
-    return jsonify(RCLONE_BACKUP.status())
+    response = jsonify(report_storage_status())
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 ENGINE_THREAD: threading.Thread | None = None

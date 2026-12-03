@@ -17,8 +17,10 @@ function summary(data) {
    + "\nSiste verifiserte backup: " + (r.last_success_utc || "Ingen ennå")
    + "\nSist verifisert arkiv: " + (r.archive_last_success_utc || "Ingen ennå")
    + "\nBackupfeil: " + (r.last_error || "Ingen registrert");
- if (g.configured && g.connected) return "Microsoft Graph-kobling aktiv.\nMappe: " + destination
-   + "\nSiste verifiserte backup: " + (g.last_success_utc || "Ingen ennå");
+ if (g.configured && g.connected) return "Microsoft Graph-kobling: TILKOBLET\nMappe: " + (g.destination || destination)
+   + "\nSiste verifiserte backup: " + (g.last_success_utc || "Ingen ennå")
+   + "\nSiste backupforsøk: " + (g.last_attempt_utc || "Ingen")
+   + "\nFeil: " + (g.last_error || "Ingen registrert");
  return "Direkte skyforbindelse: IKKE TILKOBLET (helt normalt med Windows-backup)\nMappe: " + destination
    + "\nDenne statusen er uavhengig av PC-ens OneDrive-synkronisering.";
 }
