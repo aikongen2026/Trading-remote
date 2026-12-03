@@ -151,6 +151,47 @@ class OneDriveBackupTests(unittest.TestCase):
                 self.assertEqual(conn.execute("SELECT x FROM learn").fetchone()[0], "history")
                 self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
+    def make_legacy_archive(self, payload="observation"):
+        folder = self.root / "edge_snapshot_archives"
+        folder.mkdir(exist_ok=True)
+        line = json.dumps({"table": "events", "row": [1, "DECISION", payload]}).encode() + b"\n"
+        digest = hashlib.sha256(line).hexdigest()
+        packed = folder / ("snapshots-" + digest[:24] + ".jsonl.gz")
+        packed.write_bytes(gzip.compress(line))
+        Path(str(packed) + ".json").write_text(json.dumps({
+            "format": "edge-observation-rows-v2",
+            "sha256_uncompressed": digest, "rows": 1
+        }), encoding="utf-8")
+        return packed
+
+    def test_legacy_archives_are_offloaded_and_deleted_only_after_cloud_verification(self):
+        packed = self.make_legacy_archive()
+        source_bytes = packed.read_bytes()
+        count = self.backup._offload_legacy_archives("fake", "folder-id")
+        self.assertEqual(count, 1)
+        self.assertFalse(packed.exists())
+        self.assertTrue(Path(str(packed) + ".json").exists())
+        self.assertTrue(Path(str(packed) + ".offloaded.json").is_file())
+        self.assertIn(source_bytes, self.session.files.values())
+        self.assertEqual(self.backup.status()["archives_offloaded"], 1)
+
+    def test_failed_cloud_verification_never_removes_legacy_archive(self):
+        packed = self.make_legacy_archive()
+        original = packed.read_bytes()
+        with patch.object(self.backup, "_upload_verified",
+                          side_effect=[None, OneDriveBackupError("REMOTE_CHECKSUM_MISMATCH")]):
+            with self.assertRaisesRegex(OneDriveBackupError, "REMOTE_CHECKSUM_MISMATCH"):
+                self.backup._offload_legacy_archives("fake", "folder-id")
+        self.assertEqual(packed.read_bytes(), original)
+        self.assertFalse(Path(str(packed) + ".offloaded.json").exists())
+
+    def test_legacy_archive_with_credential_never_uploaded_or_deleted(self):
+        packed = self.make_legacy_archive(payload="api_key:abcdefghijklmnopqrstuvwx")
+        with self.assertRaisesRegex(OneDriveBackupError, "ARCHIVE_CREDENTIAL_PATTERN_BLOCKED"):
+            self.backup._offload_legacy_archives("fake", "folder-id")
+        self.assertTrue(packed.is_file())
+        self.assertFalse(self.session.files)
+
     def test_large_graph_upload_uses_bounded_parts(self):
         payload = bytes(range(256)) * (32 * 1024)  # 8 MiB
         source = self.root / "archive.gz"
