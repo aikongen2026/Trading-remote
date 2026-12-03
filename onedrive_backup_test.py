@@ -39,12 +39,17 @@ class FakeGraphSession:
         self.files = {}
         self.email = email
         self.file_body_count = 0
+        self.chunk_sizes = []
+        self.upload_data = bytearray()
+        self.upload_total = 0
 
     def request(self, method, url, headers=None, **kwargs):
         if url.endswith("/me?$select=mail,userPrincipalName"):
             return FakeResponse(payload={"mail": self.email, "userPrincipalName": self.email})
         if "/me/drive/root:/" in url:
             return FakeResponse(payload={"id": "folder-id", "folder": {"childCount": 0}})
+        if method == "POST" and ":/createUploadSession" in url:
+            return FakeResponse(payload={"uploadUrl": "https://sn3302.up.1drv.com/synthetic-session"})
         if method == "PUT" and "/content" in url:
             name = url.split(":/")[-1].removesuffix(":/content")
             data = kwargs.get("data")
@@ -63,6 +68,18 @@ class FakeGraphSession:
                 return FakeResponse(status_code=404)
             return FakeResponse(body=self.files[file_id])
         raise AssertionError((method, url))
+
+    def put(self, url, data=None, headers=None, **kwargs):
+        assert url == "https://sn3302.up.1drv.com/synthetic-session"
+        self.chunk_sizes.append(len(data))
+        self.upload_data.extend(data)
+        self.upload_total = int(headers["Content-Range"].split("/")[-1])
+        if len(self.upload_data) >= self.upload_total:
+            file_id = f"file-{len(self.files)+1}"
+            self.files[file_id] = bytes(self.upload_data)
+            return FakeResponse(status_code=201, payload={"id":file_id, "size":self.upload_total})
+        return FakeResponse(status_code=202, payload={
+            "nextExpectedRanges": [f"{len(self.upload_data)}-"]})
 
     def post(self, url, data=None, **kwargs):
         return FakeResponse(payload={"access_token": "fake", "refresh_token": "R"*25})
@@ -125,6 +142,18 @@ class OneDriveBackupTests(unittest.TestCase):
             with sqlite3.connect(out) as conn:
                 self.assertEqual(conn.execute("SELECT x FROM learn").fetchone()[0], "history")
                 self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+    def test_large_graph_upload_uses_bounded_parts(self):
+        payload = bytes(range(256)) * (32 * 1024)  # 8 MiB
+        source = self.root / "archive.gz"
+        source.write_bytes(payload)
+        result = self.backup._upload_verified("fake", "folder-id",
+                                              "archive.gz", source, "application/gzip")
+        self.assertIn(result, self.session.files)
+        self.assertEqual(self.session.files[result], payload)
+        self.assertGreater(len(self.session.chunk_sizes), 1)
+        self.assertTrue(all(0 < n <= onedrive_backup.GRAPH_CHUNK_BYTES
+                            for n in self.session.chunk_sizes))
 
     def test_backup_uploads_only_allowlisted_evidence(self):
         import state_storage
