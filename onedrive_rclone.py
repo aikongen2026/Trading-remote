@@ -399,9 +399,14 @@ class RcloneBackup:
                     last_attempt = datetime.fromisoformat(self.health["last_attempt_utc"]).timestamp()
                 except (ValueError, TypeError, KeyError):
                     last_attempt = 0
-                if (self.connected() and time.time() - last >= EVERY_SEC and
-                        time.time() - last_attempt >= RETRY_SEC):
-                    self._scheduled_attempt()
+                if (self.connected() and (not last or time.time() - last >= EVERY_SEC) and
+                        (not last_attempt or time.time() - last_attempt >= RETRY_SEC)):
+                    if self._scheduled_attempt():
+                        # Only an admitted job consumes retry cooldown.
+                        # Deferred jobs can retry at the next quiet-window check.
+                        self.health["last_attempt_utc"] = datetime.fromtimestamp(
+                            time.time(), timezone.utc).isoformat()
+                        self._save_health()
                 self.wake.wait(300)
                 self.wake.clear()
         self.thread = threading.Thread(target=worker, name="rclone-onedrive-backup", daemon=True)
