@@ -61,6 +61,7 @@ class RcloneBackup:
     def status(self):
         return {
             "connected": self.connected(),
+            "server_ready": bool(self.binary and self.drive_id),
             "destination": self.folder,
             "last_success_utc": self.health.get("last_success_utc"),
             "last_error": self.health.get("last_error", ""),
