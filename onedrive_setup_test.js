@@ -12,5 +12,5 @@ assert.match(h,/Files.ReadWrite offline_access/);
 assert.match(h,/--onedrive-disable-site-permission/);
 assert.doesNotMatch(h,/Files.ReadWrite.All|Sites.Read.All/);
 assert.doesNotMatch(h,/entra.microsoft.com|graphAppForm|graphClientId|graphClientSecret/);
-assert.match(h,/uten Entra-registrering/);
+assert.match(h,/uten egen Entra-app/);
 console.log('rclone direct OneDrive setup tests passed');
