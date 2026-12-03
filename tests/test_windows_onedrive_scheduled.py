@@ -22,7 +22,7 @@ class NoMicrosoftLoginBackupTests(unittest.TestCase):
         self.assertNotIn("Remove-Item -Path $oneDriveRoot", source)
         self.assertNotIn("ALPACA_LIVE", source)
         self.assertIn("-RunBackup", source)
-        self.assertRegex(source, r"(?i)passord.+trading bot")
+        self.assertIn('Trading Bot-passordet', source)
 
     def test_bat_has_no_other_windows_user_path(self):
         source = (ROOT / "scripts/Hent_TradingBot_til_OneDrive.bat").read_text(encoding="utf-8")
