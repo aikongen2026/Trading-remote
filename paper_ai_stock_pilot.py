@@ -1,0 +1,129 @@
+"""Owner-authorized, restrictive Alpaca PAPER stock pilot.
+No broker client, no order submission, no change to risk or ownership gates.
+Use predeclared technical-only entry model, never the flat-entry model for exits.
+"""
+import math
+import re
+from pathlib import Path
+from trading_intelligence_v6 import VERSION,MODEL_FILE,TECHNICAL_FEATURES,num,epoch,read_json,predict
+from ai_payoff_research import outside_support
+
+PAPER_BASE='https://paper-api.alpaca.markets'
+FIELDS=('technical_score','mtf_score','relative_strength','spread_bps','estimated_rt_cost_bps')
+MAX_AGE=24*3600
+MIN_SELECTED=30
+MIN_DAYS=5
+
+def enabled(requested,paper,base):
+    if requested and (paper is not True or str(base).rstrip('/')!=PAPER_BASE):
+        raise RuntimeError('AI_PILOT_PAPER_ONLY')
+    return bool(requested)
+
+def wait(reason,p=None):
+    return {'allowed':False,'state':'WAIT_AI_'+reason,'p':p}
+
+def ready(data,kind,now):
+    if not isinstance(data,dict) or data.get('mode')!='PAPER_SHADOW_ONLY' or data.get('order_authority') is not False:
+        return None,'MODEL_UNAVAILABLE'
+    if data.get('version')!=VERSION: return None,'MODEL_VERSION'
+    t=epoch(data.get('asof'))
+    if t is None or not 0<=now-t<=MAX_AGE: return None,'MODEL_STALE'
+    if not re.fullmatch('[a-f0-9]{16}',str(data.get('model_id') or '')): return None,'MODEL_ID'
+    models=data.get('models') or {}
+    if not isinstance(models,dict): return None,'MODEL_SCHEMA'
+    if kind=='ENTRY':
+        base=models.get('decision_stock') or {}
+        entry=base.get('technical_challenger') if isinstance(base,dict) else None
+        target='net_mark'
+    else:
+        entry=models.get('exit_stock')
+        target='exit_mark'
+    if not isinstance(entry,dict) or entry.get('state')!='TRAINED_SHADOW' or entry.get('target')!=target:
+        return None,'INSUFFICIENT_EVIDENCE'
+    if entry.get('features')!=list(TECHNICAL_FEATURES): return None,'MODEL_SCHEMA'
+    model=entry.get('model')
+    if not isinstance(model,dict): return None,'MODEL_SCHEMA'
+    for k in ('means','scales','weights'):
+        a=model.get(k)
+        if not isinstance(a,list) or len(a)!=len(FIELDS) or any(num(v) is None for v in a):
+            return None,'MODEL_SCHEMA'
+    if any(v<=0 for v in model['scales']) or num(model.get('bias')) is None:
+        return None,'MODEL_SCHEMA'
+    # Later chronological observations and conservative stress, never a
+    # high probability alone. This is limited experimental admission, not
+    # proof of superior execution or authorization for live trading.
+    v=entry.get('payoff_validation') or {}
+    policy=v.get('development_policy') or {}
+    supported=(v.get('policies') or {}).get('payoff_supported') or {}
+    threshold=num(policy.get('probability_threshold'))
+    brier=num(entry.get('brier')); baseline=num(entry.get('baseline_brier'))
+    n=num(supported.get('selected')); days=num(supported.get('days'))
+    net=num(supported.get('mean_net_mark_bps')); stress=num(supported.get('mean_per_opportunity_extra_25bp'))
+    if (threshold is None or not .6<=threshold<=1 or n is None or n<MIN_SELECTED or
+            days is None or days<MIN_DAYS or net is None or net<=25 or stress is None or stress<=0 or
+            brier is None or baseline is None or not 0<=brier<baseline<=1):
+        return None,'INSUFFICIENT_VALIDATION'
+    return (model,threshold),'READY'
+
+class PaperStockPilot:
+    def __init__(self,root,active):
+        self.root=Path(root);self.active=active;self.data={};self.last_read=-math.inf
+
+    def refresh(self,now):
+        if self.active and (now<self.last_read or now-self.last_read>=15):
+            self.data=read_json(self.root/MODEL_FILE,64*1024)
+            self.last_read=now
+
+    def status(self,now):
+        if not self.active: return {'mode':'LEGACY','requested':False}
+        self.refresh(now)
+        return {'mode':'AI_PAPER_GUARDED','requested':True,'entry_readiness':ready(self.data,'ENTRY',now)[1],
+                'exit_readiness':ready(self.data,'EXIT',now)[1],
+                'fitted_version':self.data.get('version'),'model_id':self.data.get('model_id'),
+                'max_shares_per_new_entry':1,'legacy_protection':True,'no_legacy_entry_fallback':True}
+
+    def decide(self,kind,row,now):
+        if not self.active: return {'allowed':True,'state':'LEGACY','p':None}
+        self.refresh(now)
+        prepared,reason=ready(self.data,kind,now)
+        if prepared is None: return wait(reason)
+        qty=num(row.get('pos_qty')); sig=num(row.get('signal')); qt=epoch(row.get('quote_time'))
+        dbg=row.get('debug') or {};age=num(dbg.get('quote_age_sec'))
+        if (qty is None or sig is None or qt is None or not -2<=now-qt<=20 or age is None or not 0<=age<=20
+                or (kind=='ENTRY' and (abs(qty)>1e-9 or sig<=0)) or (kind=='EXIT' and qty<=0)):
+            return wait('INPUT')
+        x=[num(dbg.get(k)) for k in FIELDS]
+        if any(v is None or abs(v)>1e5 for v in x) or not 0<=x[-1]<=2000 or x[-2]<0:
+            return wait('INPUT')
+        model,threshold=prepared
+        if outside_support(model,x): return wait('OUTSIDE_SUPPORT')
+        prob=predict(model,x)
+        if prob<threshold: return wait('PAYOFF',round(prob,6))
+        return {'allowed':True,'state':'AI_'+kind+'_CANDIDATE','p':round(prob,6),'model_id':self.data['model_id']}
+
+def owned_pilot_position(symbol,pos,plan,orders,open_orders):
+    """Only a currently reconciled full lot from this pilot, not inferred ownership."""
+    from runtime_audit import recover_stock_entry
+    from execution_guard import flatten_orders,OPEN_STATUSES
+    try:
+        marker=plan.get('ai_stock_pilot') or {}
+        if marker.get('mode')!='AI_PAPER_GUARDED': return False
+        started,entry=recover_stock_entry(symbol,pos,orders,plan)
+        if started is None or not entry: return False
+        cid=str(entry.get('client_order_id') or '')
+        oid=str(entry.get('id') or '')
+        if not cid.startswith('tbe-') or cid!=plan.get('entry_client_order_id') or not oid or oid!=str(plan.get('order_id') or ''):
+            return False
+        qty=num(pos.get('qty'));fill=num(entry.get('filled_qty'))
+        if qty is None or fill is None or qty<=0 or abs(qty-fill)>1e-8: return False
+        # Refuse an AI exit if any independent open order is present. Bracket
+        # leg IDs from the reconciled entry are the only allowed sell orders.
+        legs={str(o.get('id') or '') for o in flatten_orders(entry.get('legs') or [])}
+        legs.discard('')
+        for o in flatten_orders(list(orders or [])+list(open_orders or [])):
+            if str(o.get('symbol') or '').upper()!=symbol or str(o.get('status') or '').lower() not in OPEN_STATUSES: continue
+            if str(o.get('id') or '') not in legs or str(o.get('side') or '').lower()!='sell':
+                return False
+        return True
+    except (TypeError,ValueError,KeyError,AttributeError,OverflowError):
+        return False

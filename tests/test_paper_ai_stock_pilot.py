@@ -1,0 +1,55 @@
+import json,tempfile,unittest
+from pathlib import Path
+from datetime import datetime,timezone
+from paper_ai_stock_pilot import PaperStockPilot,enabled,ready,owned_pilot_position,FIELDS
+from trading_intelligence_v6 import VERSION,MODEL_FILE,TECHNICAL_FEATURES
+NOW=1780000000
+def valid(target):
+    return {'state':'TRAINED_SHADOW','target':target,'features':list(TECHNICAL_FEATURES),
+            'model':{'means':[1.]*5,'scales':[1.]*5,'weights':[0.]*5,'bias':4.},
+            'brier':.1,'baseline_brier':.25,
+            'payoff_validation':{'development_policy':{'probability_threshold':.8},
+            'policies':{'payoff_supported':{'selected':30,'days':5,'mean_net_mark_bps':50,'mean_per_opportunity_extra_25bp':5}}}}
+def report():
+    return {'mode':'PAPER_SHADOW_ONLY','order_authority':False,'model_id':'0123456789abcdef','version':VERSION,'asof':datetime.fromtimestamp(NOW,timezone.utc).isoformat(),
+            'models':{'decision_stock':{'technical_challenger':valid('net_mark')},'exit_stock':valid('exit_mark')}}
+def row(qty=0,sig=1):
+    return {'pos_qty':qty,'signal':sig,'quote_time':NOW,'debug':{'quote_age_sec':0,**{k:1. for k in FIELDS}}}
+class PilotTests(unittest.TestCase):
+    def test_paper_only(self):
+        self.assertTrue(enabled(True,True,'https://paper-api.alpaca.markets'))
+        self.assertFalse(enabled(False,False,'https://api.alpaca.markets'))
+        with self.assertRaises(RuntimeError): enabled(True,True,'https://api.alpaca.markets')
+        with self.assertRaises(RuntimeError): enabled(True,False,'https://paper-api.alpaca.markets')
+    def test_no_fallback_and_separate_exit(self):
+        with tempfile.TemporaryDirectory() as d:
+            pilot=PaperStockPilot(d,True);self.assertFalse(pilot.decide('ENTRY',row(),NOW)['allowed'])
+            a=report();a['models'].pop('exit_stock');(Path(d)/MODEL_FILE).write_text(json.dumps(a))
+            self.assertTrue(pilot.decide('ENTRY',row(),NOW+15)['allowed'])
+            self.assertFalse(pilot.decide('EXIT',row(1,-1),NOW+15)['allowed'])
+            a['models']['exit_stock']=valid('exit_mark');(Path(d)/MODEL_FILE).write_text(json.dumps(a))
+            self.assertTrue(pilot.decide('EXIT',{**row(1,-1),'quote_time':NOW+30},NOW+30)['allowed'])
+            self.assertFalse(pilot.decide('ENTRY',{**row(1,1),'quote_time':NOW+30},NOW+30)['allowed'])
+    def test_stale_unsupported_and_insufficient_stress(self):
+        a=report()
+        self.assertIsNone(ready(a,'ENTRY',NOW+86401)[0])
+        a['models']['decision_stock']['technical_challenger']['payoff_validation']['policies']['payoff_supported']['selected']=29
+        self.assertIsNone(ready(a,'ENTRY',NOW)[0])
+        a=report()
+        a['models']['exit_stock']['payoff_validation']['policies']['payoff_supported']['mean_net_mark_bps']=20
+        self.assertIsNone(ready(a,'EXIT',NOW)[0])
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d)/MODEL_FILE).write_text(json.dumps(report()))
+            pilot=PaperStockPilot(d,True);r=row();r['debug'][FIELDS[0]]=20.
+            self.assertEqual(pilot.decide('ENTRY',r,NOW)['state'],'WAIT_AI_OUTSIDE_SUPPORT')
+    def test_owner_and_independent_order_protection(self):
+        t=datetime.fromtimestamp(NOW,timezone.utc).isoformat()
+        order={'id':'own','symbol':'AAPL','side':'buy','status':'filled','client_order_id':'tbe-s-test','filled_qty':'1','filled_at':t,
+               'legs':[{'id':'leg','symbol':'AAPL','side':'sell','status':'new','filled_qty':'0'}]}
+        plan={'entry_client_order_id':'tbe-s-test','order_id':'own','ai_stock_pilot':{'mode':'AI_PAPER_GUARDED'}}
+        pos={'qty':'1','symbol':'AAPL'}
+        self.assertTrue(owned_pilot_position('AAPL',pos,plan,[order],[]))
+        self.assertFalse(owned_pilot_position('AAPL',pos,{},[order],[]))
+        self.assertFalse(owned_pilot_position('AAPL',{'qty':'2'},plan,[order],[]))
+        self.assertFalse(owned_pilot_position('AAPL',pos,plan,[order],[{'id':'manual','symbol':'AAPL','side':'sell','status':'new'}]))
+        self.assertFalse(owned_pilot_position('AAPL',pos,plan,[],[]))

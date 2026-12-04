@@ -41,6 +41,7 @@ from execution_guard import ExecutionGuard
 from adaptive_edge import AdaptiveRouter, ShadowLab, dynamic_universe, sector_confirmation
 from runtime_audit import RuntimeAudit, EntryConfirmation, supervise_stocks, epoch
 from broker_history import BrokerHistory
+from paper_ai_stock_pilot import PaperStockPilot, enabled as ai_pilot_enabled, owned_pilot_position
 from symbol_pnl_view import dashboard_symbol_pnl
 from market_discovery_integration import expand_stock_universe, reconcile_discovery_exposure
 from state_storage import resolve_state_dir, health as backup_health
@@ -1685,6 +1686,9 @@ def main() -> None:
             },
         )
         raise RuntimeError("PAPER_ONLY_BLOCK: set ALPACA_PAPER=true; V4.12 refuses live trading")
+    ai_stock_enabled = ai_pilot_enabled(to_bool_env(_env_value("TRADINGBOT_PAPER_AI_STOCK_PILOT", default="false"), False),cfg.paper,cfg.trading_base)
+    ai_stock = PaperStockPilot(STATE_DIR,ai_stock_enabled)
+    print("PAPER_AI_STOCK_PILOT " + json.dumps(ai_stock.status(time.time())),flush=True)
     api = AlpacaRest(cfg)
     try:
         cfg.stock_feed = api.resolve_stock_feed()
@@ -2513,14 +2517,19 @@ def main() -> None:
                 entry_confirmation.retain(analysis_rows)
                 mark_phase('stock_ranking')
                 # Existing positions first, then qualified candidates within the cap.
+                ai_entries = {s:ai_stock.decide('ENTRY',row[0],time.time()) for s,row in analysis_rows.items()} if ai_stock_enabled else {}
                 decision_order = sorted(analysis_rows, key=lambda s: (
-                    bool(analysis_rows[s][1]), s in active_universe_set, rank_tiers.get(s, 0)), reverse=True)
+                    bool(analysis_rows[s][1]), s in active_universe_set,
+                    bool(ai_entries.get(s,{}).get('allowed')),
+                    ai_entries.get(s,{}).get('p') or 0., rank_tiers.get(s, 0)), reverse=True)
                 for sym in decision_order:
                     st, pos, closes, effective_strategy, sig, intel, profit_plan, quote_is_stale_early = analysis_rows[sym]
                     now_ts = time.time()
                     st["debug"]["universe_score"] = universe_scores.get(sym)
                     st["debug"]["universe_active"] = sym in active_universe_set
                     st["debug"]["rank_tier"] = rank_tiers.get(sym, 0)
+                    ai_entry = ai_entries.get(sym,{'allowed':not ai_stock_enabled,'state':'WAIT_AI_INPUT'})
+                    if ai_stock_enabled: st['debug']['ai_stock_entry']=ai_entry
                     try:
                         if not armed or paused or kill:
                             entry_confirmation.reset(sym, "CONTROL_BLOCKED")
@@ -2660,6 +2669,11 @@ def main() -> None:
                                 exit_reason = "TRAILING_STOP"
                             elif not exit_reason and max_hold_sec > 0 and held_sec >= max_hold_sec:
                                 exit_reason = "MAX_HOLD"
+                            elif (not exit_reason and ai_stock_enabled and broker_fresh and regular_market_open and not quote_is_stale
+                                  and owned_pilot_position(sym,pos or {},saved_plan,orders,cached_open_orders.get('value') or [])
+                                  and (ai_exit:=ai_stock.decide('EXIT',st,now_ts))['allowed']):
+                                st['debug']['ai_stock_exit']=ai_exit
+                                soft_reason = 'AI_EXIT'
                             elif not exit_reason and intelligence_enabled and bool(intel.get("exit_bias")):
                                 soft_reason = "INTELLIGENCE_EXIT"
                             elif not exit_reason and sig < 0:
@@ -2800,6 +2814,8 @@ def main() -> None:
                             or not corporate_actions_enabled
                             or sym in cached_corporate_actions['covered_symbols'])
                         candidate_ok = candidate_ok and discovery_covered
+                        if ai_stock_enabled:
+                            candidate_ok = candidate_ok and ai_entry['allowed'] and regular_market_open and profit_plan is not None and profit_plan.strict_allowed
                         _sector_ctx = intel.get("sector_confirmation") or {}
                         confirmed = entry_confirmation.ready(
                             sym, effective_strategy, candidate_ok, now_ts,
@@ -2891,6 +2907,10 @@ def main() -> None:
                                 st["action"] = "WAIT_NEW_SIGNAL"
                             elif quote_is_stale:
                                 st["action"] = "QUOTE_STALE"
+                            elif ai_stock_enabled and not ai_entry['allowed']:
+                                st['action']=ai_entry['state']
+                            elif ai_stock_enabled and (not regular_market_open or profit_plan is None or not profit_plan.strict_allowed):
+                                st['action']='WAIT_AI_STRICT_PAPER_ENTRY'
                             elif not confirmed:
                                 st["action"] = "WAIT_ENTRY_CONFIRMATION"
                             elif state_disk["new_entries_blocked"]:
@@ -2926,11 +2946,22 @@ def main() -> None:
                                     st["action"] = "QUOTE_STALE"
                                     symbols_state[sym] = st
                                     continue
+                                if ai_stock_enabled:
+                                    # Final AI check after the existing control/quote/risk checks.
+                                    # No new API path or legacy fallback; limit each new entry to one share.
+                                    ai_entry=ai_stock.decide('ENTRY',st,time.time())
+                                    if not ai_entry['allowed'] or not regular_market_open or profit_plan is None or not profit_plan.strict_allowed:
+                                        st['action']=ai_entry['state'] if not ai_entry['allowed'] else 'WAIT_AI_STRICT_PAPER_ENTRY'
+                                        symbols_state[sym]=st
+                                        continue
+                                    qty=min(qty,1.0)
                                 plan_to_save = profit_plan.to_dict() if profit_plan is not None else {
                                     "take_profit_pct": take_profit_pct, "stop_loss_pct": stop_loss_pct,
                                     "trailing_activate_pct": trailing_activate_pct, "trailing_stop_pct": trailing_stop_pct,
                                     "qty": qty, "expected_value_bps": None, "probability_up_pct": None,
                                 }
+                                if ai_stock_enabled:
+                                    plan_to_save.update(qty=qty,ai_stock_pilot={'mode':'AI_PAPER_GUARDED','model_id':ai_entry['model_id'],'p':ai_entry['p']})
                                 broker_bracket = False
                                 # Use a unique client id for audit/reconciliation, while the persistent latch
                                 # prevents a filled/quickly-closed trade from re-entering on the same stale signal.
@@ -3632,6 +3663,7 @@ def main() -> None:
                 "symbol_pnl": symbol_pnl_meta,
                 "risk_blocked": risk_blocked,
                 "intelligence": intelligence.summary() if intelligence_enabled else {"enabled": False},
+                "paper_ai_stock_pilot":ai_stock.status(time.time()),
                 "profit_engine": {
                     "enabled": bool(profit_engine_enabled),
                     "version": runtime_bot_version(),
@@ -3731,6 +3763,7 @@ def main() -> None:
                     f"rank_audit={rank_audit} config={out['entry_diagnostics']['effective_config']} "
                     f"order_audit={out['order_audit']} notes={out['notes']}"
                 )
+                print("PAPER_AI_STOCK_PILOT " + json.dumps(out["paper_ai_stock_pilot"]),flush=True)
                 print("SYMBOL_PNL_STATUS " + json.dumps(symbol_pnl_meta), flush=True)
 
         except Exception as e:

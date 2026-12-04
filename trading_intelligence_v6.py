@@ -18,7 +18,7 @@ from ai_knowledge import metadata as knowledge_metadata, recommendations, librar
 from ai_strategy_comparison import historic
 from ai_payoff_research import evaluate as payoff_evaluate, support_indices, feature_audit
 
-VERSION='trading-intelligence-v6.5'
+VERSION='trading-intelligence-v6.6'
 MODEL_FILE='trading_ai_models_v6.json'
 HORIZON=60
 EMBARGO=62*60
@@ -113,7 +113,7 @@ def readonly(path,deadline):
 def journal_samples(root,now,time_budget=8):
     """Sample ID windows across the journal, independently of outcome."""
     path=Path(root)/'learning_v3.sqlite'
-    groups={'STOCK':[],'CRYPTO':[]}
+    groups={'STOCK':[],'CRYPTO':[],'STOCK_EXIT':[]}
     meta={'state':'UNAVAILABLE','source':'learning_v3.sqlite','rows':0,'windows_read':0,'windows_planned':0,'partial':False}
     if not path.is_file(): return groups,meta
     rows=[]
@@ -133,7 +133,7 @@ def journal_samples(root,now,time_budget=8):
                     substr(market,1,10) AS market,signal,price,position_qty,
                     substr(event_type,1,20) AS event_type,quote_age_sec,
                     technical,mtf,relative,news,regime,global_risk,composite,
-                    spread_bps,estimated_cost_bps,outcome_60m,
+                    spread_bps,estimated_cost_bps,outcome_60m,outcome_15m,
                     substr(action,1,100) AS action,expected_value_bps
                     FROM decisions WHERE id BETWEEN ? AND ? ORDER BY id''',
                     (max(lo,anchor-width+1),anchor)).fetchall()
@@ -147,16 +147,17 @@ def journal_samples(root,now,time_budget=8):
     counts={m:Counter() for m in groups};ordered=[]
     for r in unique.values():
         m=r['market']
-        if m not in groups: continue
-        c=counts[m];c['raw']+=1
+        if m not in ('STOCK','CRYPTO'): continue
         t=epoch(r['ts']);age=num(r['quote_age_sec']);q=num(r['position_qty'])
+        if m=='STOCK' and q is not None and q>1e-9: m='STOCK_EXIT'
+        c=counts[m];c['raw']+=1
         cost=num(r['estimated_cost_bps']);price=num(r['price'])
         symbol=str(r['symbol'] or '').upper().replace('/','')
         if (t is None or not now-90*86400<=t<=now-EMBARGO or
-                age is None or not 0<=age<=20 or q is None or abs(q)>1e-9 or
+                age is None or not 0<=age<=20 or q is None or (m!='STOCK_EXIT' and abs(q)>1e-9) or
                 price is None or price<=0 or cost is None or not 0<=cost<=2000 or
                 not re.fullmatch(r'[A-Z0-9._-]{1,30}',symbol) or
-                r['event_type']!='SNAPSHOT' or (num(r['signal']) or 0)<=0):
+                r['event_type']!='SNAPSHOT' or num(r['signal']) is None or (m!='STOCK_EXIT' and num(r['signal'])<=0)):
             c['excluded']+=1;continue
         x=[num(r[k]) for k in JFEATURES]
         if any(v is None or abs(v)>1e5 for v in x):
@@ -169,12 +170,18 @@ def journal_samples(root,now,time_budget=8):
             counts[m]['overlap']+=1;continue
         last[key]=t
         counts[m]['selected']+=1
-        outcome=num(r['outcome_60m'])
+        outcome=num(r['outcome_15m'] if m=='STOCK_EXIT' else r['outcome_60m'])
         if outcome is None or not -1<outcome<=10:
             counts[m]['missing_label']+=1;continue
-        groups[m].append((t,x,outcome*10000-cost,{'action':r['action'],'ev':num(r['expected_value_bps'])}))
+        # The exit target is the reference-price advantage of selling now vs
+        # waiting 15 minutes; neither is an executed sale. Do not deduct a
+        # second full round-trip cost. Apply the same extra 25bp stress later.
+        if m=='STOCK_EXIT':
+            groups[m].append((t,[x[JFEATURES.index(k)] for k in TECHNICAL_FEATURES],-outcome*10000,None))
+        else:
+            groups[m].append((t,x,outcome*10000-cost,{'action':r['action'],'ev':num(r['expected_value_bps'])}))
     meta['markets']={m:dict(c) for m,c in counts.items()}
-    meta['note']='Sampled historical flat positive snapshots, including rejected signals; legacy provenance incomplete.'
+    meta['note']='Sampled flat positive snapshots and separate held-stock 15m exit reference labels. Legacy ownership/feed provenance incomplete; no realized fill claim.'
     return groups,meta
 
 
@@ -281,7 +288,7 @@ def fit(rows,features,target='net_mark'):
                embargoed=len(rows)-len(dev)-len(hold))
     if (len(dev)<policy['minimum_development'] or len(hold)<policy['minimum_holdout'] or
             days(dev)<policy['minimum_development_days'] or days(hold)<policy['minimum_holdout_days']): return out
-    label=lambda r:int(r[2]>0) if target=='net_mark' else int(r[3]=='TARGET')
+    label=lambda r:int(r[2]>0) if target in ('net_mark','exit_mark') else int(r[3]=='TARGET')
     y=[label(r) for r in dev];h=[label(r) for r in hold]
     if min(sum(y),len(y)-sum(y))<10 or min(sum(h),len(h)-sum(h))<5: return out
     d=len(features);means=[stats.mean(r[1][j] for r in dev) for j in range(d)]
@@ -308,7 +315,7 @@ def fit(rows,features,target='net_mark'):
                high_score_cost_stress_bps={str(extra):round(stats.mean(selected)-extra,3) if selected else None
                                            for extra in policy['cost_stress_bps']},
                note='Exploratory rolling holdout; no prospective validation or execution-profit claim.')
-    if target=='net_mark':
+    if target in ('net_mark','exit_mark'):
         out['payoff_validation']=payoff_evaluate(dev,hold,p,model)
         out['feature_support']=feature_audit(dev,hold,model,features)
     if tuple(features)==JFEATURES and target=='net_mark':
@@ -318,9 +325,9 @@ def fit(rows,features,target='net_mark'):
         indices=[JFEATURES.index(k) for k in TECHNICAL_FEATURES]
         reduced=[(t,[x[j] for j in indices],net,meta) for t,x,net,meta in rows]
         c=fit(reduced,TECHNICAL_FEATURES,target)
-        out['technical_challenger']={k:c[k] for k in ('state','features','samples','development','holdout','split_utc','brier','baseline_brier','high_score_count','high_score_mean_net_mark_bps','high_score_cost_stress_bps','feature_support','payoff_validation') if k in c}
+        out['technical_challenger']={k:c[k] for k in ('state','target','model','features','samples','development','holdout','split_utc','brier','baseline_brier','high_score_count','high_score_mean_net_mark_bps','high_score_cost_stress_bps','feature_support','payoff_validation') if k in c}
         out['technical_challenger'].update(order_authority=False,auto_promotion=False,
-            note='Research-only fixed feature ablation; same later holdout. Not a new live model; do not select a winner using this holdout.')
+            note='Predeclared technical-only challenger; same later holdout. PAPER pilot requires separate readiness checks, not holdout-based model selection.')
     return out
 
 
@@ -330,8 +337,9 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True):
     models={};sources={}
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
     journal,sources['decisions']=journal_samples(root,now)
-    for market,rows in journal.items():
-        models['decision_'+market.lower()]=fit(rows,JFEATURES)
+    for market in ('STOCK','CRYPTO'):
+        models['decision_'+market.lower()]=fit(journal[market],JFEATURES)
+    models['exit_stock']=fit(journal['STOCK_EXIT'],TECHNICAL_FEATURES,'exit_mark')
     del journal
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
     stock,sources['stock']=stock_samples(root,now)

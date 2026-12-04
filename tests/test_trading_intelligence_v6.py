@@ -58,7 +58,7 @@ class V6Tests(unittest.TestCase):
         self.assertEqual(c['features'],list(TECHNICAL_FEATURES))
         self.assertEqual(c['feature_support']['outside_any'],0)
         self.assertFalse(c['order_authority'])
-        self.assertNotIn('model',c)
+        self.assertIsNotNone(c['model'])
     def test_candle_prefix_is_invariant_after_label_horizon(self):
         bars=[{'t':BASE+i*60,'o':100.,'h':100.1,'l':99.9,'c':100.,'v':10.} for i in range(121)]
         later=[{'t':BASE+i*60,'o':110.,'h':112.,'l':108.,'c':111.,'v':999.} for i in range(121,245)]
@@ -114,17 +114,32 @@ class V6Tests(unittest.TestCase):
     def test_journal_is_read_only_and_keeps_missing_labels(self):
         with tempfile.TemporaryDirectory() as folder:
             p=Path(folder)/'learning_v3.sqlite'
-            keys=['id','ts','symbol','market','signal','price','position_qty','event_type','quote_age_sec',*JFEATURES,'outcome_60m','action','expected_value_bps']
+            keys=['id','ts','symbol','market','signal','price','position_qty','event_type','quote_age_sec',*JFEATURES,'outcome_60m','outcome_15m','action','expected_value_bps']
             with sqlite3.connect(p) as db:
                 db.execute('CREATE TABLE decisions('+','.join(keys)+')')
                 t=datetime.fromtimestamp(BASE).astimezone().isoformat()
-                row=[1,t,'AAPL','STOCK',1,100,0,'SNAPSHOT',1, *([1]*len(JFEATURES)),None,'WAIT_EDGE',-4]
+                row=[1,t,'AAPL','STOCK',1,100,0,'SNAPSHOT',1, *([1]*len(JFEATURES)),None,None,'WAIT_EDGE',-4]
                 db.execute('INSERT INTO decisions VALUES('+','.join('?' for _ in keys)+')',row)
             before=p.read_bytes()
             groups,meta=journal_samples(folder,BASE+86400)
             self.assertEqual(groups['STOCK'],[])
             self.assertEqual(meta['markets']['STOCK']['missing_label'],1)
             self.assertEqual(before,p.read_bytes())
+
+    def test_held_exit_labels_are_separate_and_use_15m_not_entry_60m(self):
+        with tempfile.TemporaryDirectory() as folder:
+            p=Path(folder)/'learning_v3.sqlite'
+            keys=['id','ts','symbol','market','signal','price','position_qty','event_type','quote_age_sec',*JFEATURES,'outcome_60m','outcome_15m','action','expected_value_bps']
+            with sqlite3.connect(p) as db:
+                db.execute('CREATE TABLE decisions('+','.join(keys)+')')
+                t=datetime.fromtimestamp(BASE).astimezone().isoformat()
+                row=[1,t,'AAPL','STOCK',-1,100,1,'SNAPSHOT',1,*([1]*len(JFEATURES)),.05,-.01,'HOLD',-4]
+                db.execute('INSERT INTO decisions VALUES('+','.join('?' for _ in keys)+')',row)
+            groups,meta=journal_samples(folder,BASE+86400)
+            self.assertEqual(groups['STOCK'],[])
+            self.assertEqual(len(groups['STOCK_EXIT']),1)
+            self.assertEqual(groups['STOCK_EXIT'][0][2],100.)
+            self.assertEqual(len(groups['STOCK_EXIT'][0][1]),5)
 
     def test_report_and_training_empty_sources(self):
         a=knowledge({'BTC/USD':{'selection':{'state':'NO_VALIDATED_CANDIDATE'}}},{})
@@ -133,7 +148,7 @@ class V6Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             result=train(folder,{}, {}, {},now=BASE)
             self.assertEqual(result['trained_models'],0)
-            self.assertEqual(len(result['models']),6)
+            self.assertEqual(len(result['models']),7)
             self.assertFalse(result['order_authority'])
             self.assertFalse(result['auto_promotion'])
 
