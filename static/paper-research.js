@@ -127,6 +127,7 @@ function renderResearch(data) {
     if (sup.prospective) output.textContent += ' Forhåndsregistrert AI-test: '+(sup.prospective.rows || 0)+' vurderinger; '+(sup.prospective.outcomes?.MEASURED || 0)+' målte. '+sup.prospective.state+'.';
     if (sup.fitted_model_version) output.textContent += ' Trent modell '+sup.fitted_model_version+'; alder '+(sup.model_age_hours ?? 'ukjent')+' timer.';
     for (const [market,p] of Object.entries(sup.predictions || {})) {
+      if (p.eligible_for_features) output.textContent += ' '+market+' komplette modellvariabler '+p.complete_features+'/'+p.eligible_for_features+'; modellvurdert '+p.scored+'.';
       if (p.payoff_policy_scored) output.textContent += ' '+market+': '+p.payoff_buffer_candidates+'/'+p.payoff_policy_scored+' kandidater etter ekstra kostnadsbuffer og modellområde.';
       const top=Object.entries(p.outside_by_feature || {}).filter(([,n])=>n>0).sort((a,b)=>b[1]-a[1]).slice(0,3);
       if (top.length) output.textContent += ' '+market+' avvik per variabel: '+top.map(([k,n])=>k+' '+n+'/'+p.scored).join(', ')+'.';

@@ -385,7 +385,7 @@ def supervise(root,now=None):
     age_hours=(now-fitted_at)/3600 if fitted_at is not None and fitted_at<=now else None
     if ai.get('trained_models') and ai.get('version')!=VERSION: alerts.append('MODEL_VERSION_BEHIND')
     if ai.get('trained_models') and (age_hours is None or age_hours>=24): alerts.append('MODEL_TRAINING_STALE')
-    predictions={m:{'eligible_for_features':0,'scored':0,'above_60pct':0,'outside_support':0,'payoff_buffer_candidates':0,'payoff_policy_scored':0,
+    predictions={m:{'eligible_for_features':0,'complete_features':0,'scored':0,'above_60pct':0,'outside_support':0,'payoff_buffer_candidates':0,'payoff_policy_scored':0,
                     'missing_by_feature':{k:0 for k in JFEATURES},'outside_by_feature':{k:0 for k in JFEATURES}} for m in ('STOCK','CRYPTO')}
     debug_fields=('technical_score','mtf_score','relative_strength','news_score','regime_score','global_risk','intel_score','spread_bps','estimated_rt_cost_bps')
     for row in list((status.get('symbols') or {}).values())[:128]:
@@ -395,7 +395,7 @@ def supervise(root,now=None):
         entry=ai.get('models',{}).get('decision_'+m.lower()) or {}
         model=entry.get('model')
         dbg=row.get('debug') or {};qt=epoch(row.get('quote_time'));age=num(dbg.get('quote_age_sec'));qty=num(row.get('pos_qty'))
-        if (not model or qty is None or abs(qty)>1e-9 or (num(row.get('signal')) or 0)<=0 or
+        if (qty is None or abs(qty)>1e-9 or (num(row.get('signal')) or 0)<=0 or
                 qt is None or not -2<=now-qt<=20 or age is None or not 0<=age<=20): continue
         predictions[m]['eligible_for_features']+=1
         x=[num(dbg.get(k)) for k in debug_fields]
@@ -403,6 +403,8 @@ def supervise(root,now=None):
         if missing:
             for j in missing: predictions[m]['missing_by_feature'][JFEATURES[j]]+=1
             continue
+        predictions[m]['complete_features']+=1
+        if not model: continue
         p=predict(model,x);predictions[m]['scored']+=1
         predictions[m]['above_60pct']+=int(p>=.6)
         hits=support_indices(model,x)
