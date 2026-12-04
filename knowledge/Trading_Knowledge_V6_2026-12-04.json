@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "2026-12-04.1",
+  "version": "2026-12-04.2",
   "scope": "PUBLIC_RESEARCH_ONLY",
   "order_authority": false,
   "auto_promotion": false,
@@ -37,14 +37,14 @@
       "id": "fees",
       "url": "https://docs.alpaca.markets/us/docs/crypto-fees",
       "evidence": "Provider contract",
-      "principle": "Include both sides' actual fees, spread and slippage; do not assume maker pricing merely from order type.",
+      "principle": "Tier-one crypto maker/taker rates are 15/25 bp per leg as documented; fee is in credited asset, and marketable limits may take liquidity. Verify account activities and units.",
       "topic": "costs"
     },
     {
       "id": "intraday",
       "url": "https://doi.org/10.1016/j.jfineco.2018.05.009",
       "evidence": "Peer reviewed; 1993-2013 ETF sample",
-      "principle": "Opening half-hour return had predictive association with the final half-hour return in the study. Not proof of an arbitrary 60-minute trade.",
+      "principle": "First-half-hour return measured from previous session close predicts final half-hour return in the studied ETF sample. Not proof of arbitrary 60-minute trades.",
       "topic": "intraday_momentum"
     },
     {
@@ -88,6 +88,41 @@
       "evidence": "Educational, not empirical validation",
       "principle": "Breakout, range and trend strategies are separate hypotheses. Test failures and costs, not just successful examples.",
       "topic": "strategy"
+    },
+    {
+      "id": "faq",
+      "url": "https://docs.alpaca.markets/us/docs/market-data-faq",
+      "principle": "IEX is not consolidated SIP. Recent SIP requires entitlement; older SIP can be researched separately without treating it as the live decision feed.",
+      "topic": "data_quality",
+      "evidence": "Provider contract, reviewed 2026-12-04"
+    },
+    {
+      "id": "stockstream",
+      "url": "https://docs.alpaca.markets/us/docs/real-time-stock-pricing-data",
+      "principle": "Late-trade revisions of bars must not retroactively replace features recorded at decision time.",
+      "topic": "data_quality",
+      "evidence": "Provider contract, reviewed 2026-12-04"
+    },
+    {
+      "id": "stockbars",
+      "url": "https://docs.alpaca.markets/us/reference/stockbars",
+      "principle": "Bars sorted first by symbol; follow next_page_token and record per-symbol coverage before training.",
+      "topic": "historical_data",
+      "evidence": "Provider contract, reviewed 2026-12-04"
+    },
+    {
+      "id": "cryptostream",
+      "url": "https://docs.alpaca.markets/us/docs/real-time-crypto-pricing-data",
+      "principle": "Crypto venue is selected by location; preserve venue. Zero-volume quote-derived bars are not traded liquidity.",
+      "topic": "data_quality",
+      "evidence": "Provider contract, reviewed 2026-12-04"
+    },
+    {
+      "id": "brokerorders",
+      "url": "https://docs.alpaca.markets/us/docs/orders-at-alpaca",
+      "principle": "Unique client order ID and trade updates support reconciliation; outstanding buys consume buying power.",
+      "topic": "execution",
+      "evidence": "Provider contract, reviewed 2026-12-04"
     }
   ],
   "rules": [
@@ -175,6 +210,52 @@
       ],
       "trigger": "NO_TRAINED_MODEL",
       "action": "Report eligible sample counts, missing outcomes, time windows and baseline before claiming trained intelligence."
+    },
+    {
+      "id": "HISTORY_COVERAGE",
+      "sources": [
+        "stockbars",
+        "faq"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Measure per-symbol and per-feed historical coverage; page by token. Keep delayed research data separate from the decision feed."
+    },
+    {
+      "id": "BAR_REVISIONS",
+      "sources": [
+        "stockstream"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Record original as-observed features; keep revisions separately, and never leak a later correction into a previous decision."
+    },
+    {
+      "id": "CRYPTO_FEE_RECONCILIATION",
+      "sources": [
+        "fees",
+        "cryptostream",
+        "brokerorders"
+      ],
+      "trigger": "PNL_NOT_VERIFIED",
+      "action": "Reconcile CFEE/FEE in the asset credited by the fill, with explicit asset units and ownership. Never assume all crypto fees are USD."
+    },
+    {
+      "id": "MATCHED_HORIZONS",
+      "sources": [
+        "intraday",
+        "overfit",
+        "paper"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Compare equal holding horizons and matched opportunities, report net payoff magnitude, missing outcomes and sample counts. Lower Brier error does not imply higher trading returns."
+    },
+    {
+      "id": "CRYPTO_FEATURE_COVERAGE",
+      "sources": [
+        "cryptostream",
+        "data"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Report missing feature counts by market; retain actually observed zero values where defined. Do not manufacture features for earlier snapshots."
     }
   ],
   "validation": {
