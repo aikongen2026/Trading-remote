@@ -7,6 +7,7 @@ temporary storage; no original database, broker state or credentials change.
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import threading
@@ -42,6 +43,53 @@ def _backup_conflicts_with_us_stock_session(now_utc=None):
     except (ZoneInfoNotFoundError, ValueError):
         return True  # fail closed on Render when timezone data is missing
     return eastern.weekday() < 5 and 4 <= (eastern.hour + eastern.minute / 60.0) < 20
+
+
+def owner_afterhours_window(now_utc=None):
+    """One-time owner-authorized exception, not a recurring trading rule.
+    Only Dec 4, 2026, 16:00-20:00 New York (after regular trading).
+    The authenticated relay additionally restricts the initiating workflow.
+    """
+    if os.getenv("RENDER", "").lower() not in {"true", "1", "yes", "on"}:
+        return False
+    try:
+        local = (now_utc or datetime.now(timezone.utc)).astimezone(ZoneInfo("America/New_York"))
+        return (local.year, local.month, local.day) == (2026, 12, 4) and 16 <= local.hour < 20
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
+        return False
+
+
+def manual_archive_health(state_dir):
+    """Fail closed on stale broker/engine or low memory during optional work.
+    No broker calls or changes to control/positions. Only read bounded status.
+    """
+    from memory_runtime import export_memory_status
+    try:
+        if os.getenv("ALPACA_PAPER", "").strip().lower() not in ("true", "1", "yes", "on"):
+            return "paper_only_required"
+        memory = export_memory_status(reserve_mb=128)
+        if not memory.get("allowed"):
+            return "manual_archive_memory_low"
+        with (Path(state_dir) / "status.json").open("rb") as stream:
+            raw = stream.read(2 * 1024 * 1024 + 1)
+        if len(raw) > 2 * 1024 * 1024:
+            return "manual_archive_status_unavailable"
+        st = json.loads(raw)
+        t = datetime.fromisoformat(str(st["last_update"]).replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            return "manual_archive_status_unavailable"
+        age = (datetime.now(timezone.utc) - t).total_seconds()
+        audit = st.get("order_audit") or {}
+        cycle = float(st["cycle_duration_sec"])
+        if (st.get("paper") is not True or st.get("auth_ok") is not True
+                or st.get("engine_state") != "RUNNING" or st.get("stock_session") not in ("AFTERHOURS", "CLOSED")
+                or st.get("kill") is not False or not 0 <= age <= 15
+                or not math.isfinite(cycle) or not 0 <= cycle <= 3
+                or audit.get("verified") is not True or audit.get("partially_filled_open") != 0):
+            return "manual_archive_engine_busy"
+        return ""
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return "manual_archive_status_unavailable"
 
 
 class BackupJobManager:
@@ -105,6 +153,7 @@ class BackupJobManager:
             "size_bytes": job.get("size_bytes"),
             "zip_sha256": job.get("zip_sha256"),
             "download_url": "/api/evidence-backup" if job["phase"] == "ready" else None,
+            "owner_afterhours_override": job.get("owner_afterhours_override", False),
             "stage": job.get("stage", ""),
             "database": job.get("database", ""),
             "database_pages_percent": job.get("database_pages_percent"),
@@ -133,10 +182,22 @@ class BackupJobManager:
             memory = export_memory_status()
             if not memory['allowed']:
                 raise EvidenceArchiveError(memory['error'])
+            with self.lock:
+                owner_override = bool(self.job and self.job["id"] == job_id and self.job.get("owner_afterhours_override"))
+            last_health = [0.0]
+            if owner_override:
+                error = manual_archive_health(state_dir)
+                if error: raise EvidenceArchiveError(error)
             last_log = [0.0, "", ""]
             # Report progress without filenames outside the fixed evidence
             # allowlist, credentials, account details or archive contents.
             def report(stage, filename, done, total):
+                if owner_override and time.monotonic() - last_health[0] >= 3:
+                    last_health[0] = time.monotonic()
+                    error = manual_archive_health(state_dir)
+                    if error: raise EvidenceArchiveError(error)
+                    # Give the normal PAPER engine scheduling opportunities.
+                    time.sleep(0.005)
                 stage = stage if stage in {
                     "snapshot", "integrity", "credential_check", "compact", "hashing",
                     "compressing", "completed", "archive_hash"
@@ -207,7 +268,7 @@ class BackupJobManager:
             if acquired:
                 HEAVY_WORK_LOCK.release()
 
-    def start(self, state_dir, profile='legacy'):
+    def start(self, state_dir, profile='legacy', owner_afterhours=False):
         with self.lock:
             if self.job:
                 duration = time.monotonic() - self.job.get("completed_monotonic", time.monotonic())
@@ -222,19 +283,27 @@ class BackupJobManager:
                 if self.job and self.job["phase"] == "error" and duration < 30:
                     return self._snapshot(), 503
                 self._discard()
+            owner_override = False
             if _backup_conflicts_with_us_stock_session():
-                return {
-                    "phase": "blocked", "error": "backup_deferred_equity_session",
-                    "detail": "An existing PAPER trading session takes priority over optional large exports."
-                }, 429
+                if not (profile == 'encrypted' and owner_afterhours is True and owner_afterhours_window()):
+                    return {
+                        "phase": "blocked", "error": "backup_deferred_equity_session",
+                        "detail": "An existing PAPER trading session takes priority over optional large exports."
+                    }, 429
+                owner_override = True
             _raw_size, error = self._size_and_budget(state_dir,profile)
             if error:
                 code = 403 if error == "paper_only_required" else 429 if "budget" in error else 503
                 return {"phase": "blocked", "error": error}, code
+            if owner_override:
+                error = manual_archive_health(state_dir)
+                if error: return {"phase": "blocked", "error": error}, 429
+                print("EVIDENCE_BACKUP_OWNER_AFTERHOURS_EXCEPTION", flush=True)
             job_id = secrets.token_urlsafe(18)
             self.job = {
                 "id": job_id,
                 "profile":profile,
+                "owner_afterhours_override":owner_override,
                 "phase": "building",
                 "started_utc": datetime.now(timezone.utc).isoformat(),
                 "started_monotonic": time.monotonic(),
@@ -260,7 +329,11 @@ class BackupJobManager:
             if not job or job.get('profile','legacy')!=profile or job["phase"] != "ready":
                 return None, "backup_not_ready"
             if _backup_conflicts_with_us_stock_session():
-                return None, "backup_deferred_equity_session"
+                if not (profile == 'encrypted' and job.get("owner_afterhours_override") is True and owner_afterhours_window()):
+                    return None, "backup_deferred_equity_session"
+            if job.get("owner_afterhours_override"):
+                error = manual_archive_health(state_dir)
+                if error: return None, error
             _raw_size, error = self._size_and_budget(state_dir,profile)
             if error:
                 return None, error
@@ -271,6 +344,7 @@ class BackupJobManager:
             return {
                 "handle": handle, "job_id": job["id"],
                 "zip_sha256": job["zip_sha256"], "size_bytes": job["size_bytes"],
+                "owner_afterhours_override":job.get("owner_afterhours_override",False),
             }, ""
 
     def finish_download(self, job_id):

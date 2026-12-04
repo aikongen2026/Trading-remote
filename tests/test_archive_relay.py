@@ -86,6 +86,9 @@ class RelayTests(unittest.TestCase):
         def token(claims): return 'Bearer '+jwt.encode(claims,key,algorithm='RS256',headers={'kid':'test'})
         with patch('archive_relay.signing_key',return_value=SimpleNamespace(key=key.public_key())):
             self.assertTrue(authorized(token(c)))
+            self.assertFalse(authorized(token(c),events=('workflow_dispatch','push')))
+            self.assertTrue(authorized(token({**c,'event_name':'workflow_dispatch'}),events=('workflow_dispatch','push')))
+            self.assertFalse(authorized(token({**c,'event_name':'pull_request'}),events=('workflow_dispatch','push')))
             self.assertFalse(authorized(token({**c,'aud':'wrong'})))
             self.assertFalse(authorized(token({**c,'exp':now-60})))
             self.assertFalse(authorized(token({**c,'event_name':'pull_request'})))

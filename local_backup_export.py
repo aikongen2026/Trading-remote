@@ -86,6 +86,24 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
             raise EvidenceArchiveError("EVIDENCE_BUILD_TIMEOUT")
         if on_progress:
             on_progress(stage, name, int(done), int(total))
+    def checked_integrity(connection, sql, name):
+        # Keep the progress/health watchdog alive during long SQLite checks.
+        failure = []
+        def watchdog():
+            try:
+                pulse("integrity", name)
+                return 0
+            except EvidenceArchiveError as exc:
+                failure.append(exc)
+                return 1
+        connection.set_progress_handler(watchdog, 50000)
+        try:
+            return connection.execute(sql).fetchone()
+        except sqlite3.Error:
+            if failure: raise failure[0]
+            raise
+        finally:
+            connection.set_progress_handler(None, 0)
     if os.getenv("ALPACA_PAPER", "true").lower() not in ("true", "1", "yes", "on"):
         raise EvidenceArchiveError("PAPER_ONLY_REQUIRED")
     root = Path(state_dir)
@@ -119,7 +137,7 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                             raise EvidenceArchiveError("EVIDENCE_DATABASE_TOO_LARGE")
                         with closing(sqlite3.connect(str(temp_db), timeout=15)) as check:
                             _bound_sqlite_cache(check)
-                            integrity = check.execute("PRAGMA integrity_check").fetchone()
+                            integrity = checked_integrity(check, "PRAGMA integrity_check", name)
                             if not integrity or integrity[0] != "ok":
                                 raise EvidenceArchiveError("EVIDENCE_DATABASE_INVALID")
                     except sqlite3.Error as exc:
@@ -153,29 +171,29 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                         required = max(64 * 1024 * 1024, temp_db.stat().st_size + 64 * 1024 * 1024)
                         if shutil.disk_usage(work).free < required:
                             raise EvidenceArchiveError("EVIDENCE_COMPACTION_DISK_LOW")
-                        timed_out = [False]
+                        interrupted = []
                         with closing(sqlite3.connect(str(temp_db), timeout=15)) as compactor:
                             _bound_sqlite_cache(compactor)
                             def vacuum_watchdog():
                                 try:
                                     pulse("compact", name)
-                                except EvidenceArchiveError:
-                                    timed_out[0] = True
+                                except EvidenceArchiveError as exc:
+                                    interrupted.append(exc)
                                     return 1
                                 return 0
                             compactor.set_progress_handler(vacuum_watchdog, 50000)
                             try:
                                 compactor.execute("VACUUM INTO ?", (str(compact),))
                             except sqlite3.OperationalError as sql_error:
-                                if timed_out[0]:
-                                    raise EvidenceArchiveError("EVIDENCE_BUILD_TIMEOUT") from sql_error
+                                if interrupted:
+                                    raise interrupted[0] from sql_error
                                 raise EvidenceArchiveError("EVIDENCE_COMPACTION_FAILED") from sql_error
                             finally:
                                 compactor.set_progress_handler(None, 0)
                         pulse("integrity", name)
                         with closing(sqlite3.connect(str(compact), timeout=15)) as check:
                             _bound_sqlite_cache(check)
-                            if check.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                            if checked_integrity(check, "PRAGMA quick_check", name) != ("ok",):
                                 raise EvidenceArchiveError("EVIDENCE_COMPACTION_INVALID")
                         _release_file_cache(compact)
                         try:
