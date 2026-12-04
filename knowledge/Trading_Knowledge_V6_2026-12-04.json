@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "2026-12-04.3",
+  "version": "2026-12-04.4",
   "scope": "PUBLIC_RESEARCH_ONLY",
   "order_authority": false,
   "auto_promotion": false,
@@ -228,6 +228,48 @@
       "evidence": "Institutional empirical research; large trade dataset",
       "principle": "Execution costs vary by instruments, size, market and time. Use own verified costs and stress tests rather than transplant institutional estimates.",
       "topic": "costs"
+    },
+    {
+      "id": "calibration",
+      "url": "https://scikit-learn.org/stable/modules/calibration",
+      "evidence": "Technical documentation",
+      "principle": "Brier loss combines reliability and discrimination; lower Brier loss alone is not proof of improved calibration. Inspect probability bins and sample counts.",
+      "topic": "validation"
+    },
+    {
+      "id": "time_split",
+      "url": "https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.TimeSeriesSplit.html",
+      "evidence": "Technical documentation",
+      "principle": "Chronological evaluation is required. For irregularly sampled observations use elapsed-time boundaries rather than interpreting row counts as minutes.",
+      "topic": "validation"
+    },
+    {
+      "id": "robust_scale",
+      "url": "https://scikit-learn.org/stable/modules/generated/sklearn.preprocessing.RobustScaler.html",
+      "evidence": "Technical documentation",
+      "principle": "Means and variances can be distorted by extremes. A median/IQR challenger may be researched using training-only statistics; constant features need explicit diagnostics.",
+      "topic": "model_support"
+    },
+    {
+      "id": "feature_importance",
+      "url": "https://scikit-learn.org/stable/modules/permutation_importance.html",
+      "evidence": "Technical documentation",
+      "principle": "Correlated predictors can obscure importance. Predeclare grouped ablations; compare on identical later observations and do not infer causality.",
+      "topic": "architecture"
+    },
+    {
+      "id": "lean_slippage",
+      "url": "https://www.quantconnect.com/docs/v2/writing-algorithms/reality-modeling/slippage/key-concepts",
+      "evidence": "Open framework documentation",
+      "principle": "Separate expected price from fill price, latency and market volatility; estimate costs from our own matched evidence rather than assume a limit order fills.",
+      "topic": "execution"
+    },
+    {
+      "id": "lean_fill_models",
+      "url": "https://www.quantconnect.com/docs/v2/writing-algorithms/reality-modeling/trade-fills/key-concepts",
+      "evidence": "Open framework documentation",
+      "principle": "Simulated fills are model assumptions with price and quantity effects. Compare reference marks and simulated fills separately.",
+      "topic": "execution"
     }
   ],
   "rules": [
@@ -446,6 +488,63 @@
       ],
       "trigger": "ALWAYS",
       "action": "Compare compact linear and nonlinear candidates with common data. No heavy deep-learning package on the 512 MiB service without resource evidence."
+    },
+    {
+      "id": "FEATURE_DRIFT_BREAKDOWN",
+      "sources": [
+        "freqai_support",
+        "robust_scale"
+      ],
+      "trigger": "FEATURE_SUPPORT_DRIFT",
+      "action": "Count out-of-support observations separately for each feature; diagnose constant training features, source changes and missing inputs before modifying thresholds."
+    },
+    {
+      "id": "TECHNICAL_ABLATION",
+      "sources": [
+        "feature_importance",
+        "time_split",
+        "qlib_workflow"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Compare a predeclared technical/spread/cost-only challenger with the full feature model on the identical chronological holdout. Exclude the composite because it contains external factors. No holdout-based promotion."
+    },
+    {
+      "id": "MODEL_AGE_WARNING",
+      "sources": [
+        "freqai_age",
+        "time_split"
+      ],
+      "trigger": "MODEL_TRAINING_STALE",
+      "action": "Report fitted-model version and actual training age separately from advisor code. If a fresh fit is blocked, do not claim that a new model has been trained."
+    },
+    {
+      "id": "PROBABILITY_RELIABILITY",
+      "sources": [
+        "calibration",
+        "overfit"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Treat Brier and probability bins as separate diagnostics; report bin counts, do not claim calibrated probabilities or profitability from one small holdout."
+    },
+    {
+      "id": "EXECUTION_REALISM",
+      "sources": [
+        "lean_slippage",
+        "lean_fill_models",
+        "paper"
+      ],
+      "trigger": "PNL_NOT_VERIFIED",
+      "action": "Measure arrival quote, submission time and fill price/quantity with explicit feed and fees; compare cost-adjusted reference marks separately. No new order permission."
+    },
+    {
+      "id": "PREFIX_REGRESSION",
+      "sources": [
+        "freqai_lookahead",
+        "freqai_warmup",
+        "time_split"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Verify that appending later candles cannot change an earlier completed feature vector or fixed-horizon label. Broader indicator and warm-up auditing remains separate."
     }
   ],
   "validation": {
