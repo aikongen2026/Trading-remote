@@ -116,7 +116,7 @@ function renderResearch(data) {
   if (sup?.asof) {
     output.textContent += ' AI-kontroll '+sup.asof+'. '+(sup.alerts || []).join(', ')+'.';
     if (sup.prospective) output.textContent += ' Forhåndsregistrert AI-test: '+(sup.prospective.rows || 0)+' vurderinger; '+(sup.prospective.outcomes?.MEASURED || 0)+' målte. '+sup.prospective.state+'.';
-    for (const rec of (sup.recommendations || []).slice(0,10)) output.textContent += ' '+rec.id+': '+rec.action;
+    for (const rec of (sup.recommendations || []).slice(0,15)) output.textContent += ' '+rec.id+': '+rec.action;
   }
   const storage=data.storage_measurement;
   if (storage) output.textContent += ' Render-disk: '+(storage.state_used_bytes/1048576).toFixed(1)+' MiB brukt, '+storage.remaining_mb+' MiB innenfor sikkerhetsbudsjett; fysisk ledig '+storage.physical_free_mb+' MiB. Målt '+storage.measured_at_utc+'.';

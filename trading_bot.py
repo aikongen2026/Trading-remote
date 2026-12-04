@@ -3203,6 +3203,7 @@ def main() -> None:
                                     st["debug"]["news_score"] = intel.get("news")
                                     st["debug"]["regime_score"] = intel.get("regime")
                                     st["debug"]["global_risk"] = intel.get("global_risk")
+                                    st["debug"]["relative_strength"] = intel.get("relative")  # preserve existing observed feature
                                     st["debug"]["micro_score"] = intel.get("micro")
                                     st["debug"]["event_blackout"] = intel.get("event_blackout")
                                     st["debug"]["risk_veto"] = intel.get("risk_veto")

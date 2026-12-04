@@ -4,8 +4,8 @@ from ai_knowledge import metadata,recommendations,library
 class KnowledgeTests(unittest.TestCase):
     def test_reviewed_library(self):
         meta=metadata()
-        self.assertEqual(meta['source_count'],12)
-        self.assertEqual(meta['rule_count'],10)
+        self.assertEqual(meta['source_count'],17)
+        self.assertEqual(meta['rule_count'],15)
         self.assertEqual(len(meta['sha256']),64)
         self.assertFalse(library()[0]['order_authority'])
         self.assertFalse(library()[0]['auto_promotion'])
