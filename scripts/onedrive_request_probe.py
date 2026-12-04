@@ -58,6 +58,19 @@ def main():
             name="Tradingbot_OneDrive_Test_"+uuid.uuid4().hex[:12]+".txt"
             path=Path(tmp)/name
             path.write_text("OneDrive connectivity test. No trading or personal data.\n",encoding="utf-8")
+            if not fixture and "--knowledge" in sys.argv:
+                import json
+                import hashlib
+                src=Path(__file__).resolve().parent.parent/"knowledge/Trading_Knowledge_V6_2026-12-04.json"
+                raw=src.read_bytes()
+                data=json.loads(raw)
+                if len(raw)>32768 or data.get("scope")!="PUBLIC_RESEARCH_ONLY" or data.get("order_authority") is not False or data.get("auto_promotion") is not False:
+                    raise ValueError("knowledge_validation")
+                digest=hashlib.sha256(raw).hexdigest()
+                name="Trading_Knowledge_V6_2026-12-04_"+digest[:12]+".json"
+                path=Path(tmp)/name
+                path.write_bytes(raw)
+                print("ONEDRIVE_KNOWLEDGE_ATTEMPT "+name+" sha256="+digest,flush=True)
             with sync_playwright() as p:
                 browser=p.chromium.launch(headless=True)
                 try:

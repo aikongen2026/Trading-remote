@@ -1,0 +1,197 @@
+{
+  "schema": 1,
+  "version": "2026-12-04.1",
+  "scope": "PUBLIC_RESEARCH_ONLY",
+  "order_authority": false,
+  "auto_promotion": false,
+  "sources": [
+    {
+      "id": "data",
+      "url": "https://docs.alpaca.markets/us/docs/about-market-data-api",
+      "evidence": "Provider contract",
+      "principle": "Separate feeds and event timestamps; consolidated and IEX observations are not interchangeable.",
+      "topic": "data_quality"
+    },
+    {
+      "id": "paper",
+      "url": "https://docs.alpaca.markets/us/docs/paper-trading",
+      "evidence": "Provider contract",
+      "principle": "Simulated fills are not evidence of live execution quality; record simulation limitations.",
+      "topic": "execution"
+    },
+    {
+      "id": "orders",
+      "url": "https://www.investor.gov/introduction-investing/investing-basics/how-stock-markets-work/types-orders",
+      "evidence": "Regulator guidance",
+      "principle": "Market orders do not guarantee price; limit orders constrain price but may not execute.",
+      "topic": "execution"
+    },
+    {
+      "id": "stops",
+      "url": "https://www.investor.gov/introduction-investing/general-resources/news-alerts/alerts-bulletins/investor-bulletins-15",
+      "evidence": "Regulator guidance",
+      "principle": "Stop triggers do not guarantee fill price; stop-limit orders may remain unfilled.",
+      "topic": "exits"
+    },
+    {
+      "id": "fees",
+      "url": "https://docs.alpaca.markets/us/docs/crypto-fees",
+      "evidence": "Provider contract",
+      "principle": "Include both sides' actual fees, spread and slippage; do not assume maker pricing merely from order type.",
+      "topic": "costs"
+    },
+    {
+      "id": "intraday",
+      "url": "https://doi.org/10.1016/j.jfineco.2018.05.009",
+      "evidence": "Peer reviewed; 1993-2013 ETF sample",
+      "principle": "Opening half-hour return had predictive association with the final half-hour return in the study. Not proof of an arbitrary 60-minute trade.",
+      "topic": "intraday_momentum"
+    },
+    {
+      "id": "overfit",
+      "url": "https://ssrn.com/abstract=2739335",
+      "evidence": "Research; selection bias",
+      "principle": "An attractive optimized backtest can fail on later data. Freeze candidate selection before evaluation.",
+      "topic": "validation"
+    },
+    {
+      "id": "multiple_testing",
+      "url": "https://doi.org/10.2139/ssrn.2460551",
+      "evidence": "Research; performance inflation",
+      "principle": "Account for the number of attempted models and non-normal returns. Do not treat the best of many backtests as independent evidence.",
+      "topic": "validation"
+    },
+    {
+      "id": "fomc",
+      "url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+      "evidence": "Official schedule",
+      "principle": "Distinguish scheduled announcements from their content and actual market reaction; store release timestamps.",
+      "topic": "macro"
+    },
+    {
+      "id": "momentum",
+      "url": "https://doi.org/10.1016/j.jfineco.2011.11.003",
+      "evidence": "Peer reviewed; longer horizon",
+      "principle": "Long-horizon trend evidence is a hypothesis for this bot, not proof of short-horizon net returns.",
+      "topic": "trend"
+    },
+    {
+      "id": "crash",
+      "url": "https://www.nber.org/papers/w20439",
+      "evidence": "Research; regime risk",
+      "principle": "Momentum may suffer in sharp reversals; evaluate recovery and high-volatility periods separately.",
+      "topic": "regime"
+    },
+    {
+      "id": "crypto",
+      "url": "https://www.kraken.com/no/learn/crypto-trading-strategies",
+      "evidence": "Educational, not empirical validation",
+      "principle": "Breakout, range and trend strategies are separate hypotheses. Test failures and costs, not just successful examples.",
+      "topic": "strategy"
+    }
+  ],
+  "rules": [
+    {
+      "id": "DATA_QUALITY",
+      "sources": [
+        "data",
+        "paper"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Check feed, completed bars, freshness, missing labels and provenance; never reconstruct a fill from a quote."
+    },
+    {
+      "id": "EXECUTION_RECONCILIATION",
+      "sources": [
+        "orders",
+        "paper"
+      ],
+      "trigger": "PNL_NOT_VERIFIED",
+      "action": "Reconcile broker fills, partial quantities, fees, cancellations and ownership before interpreting P/L."
+    },
+    {
+      "id": "COST_STRESS",
+      "sources": [
+        "fees"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Report net reference marks at assumed friction and extra 10 and 25 bp; do not confuse with actual fills."
+    },
+    {
+      "id": "EXIT_RESEARCH",
+      "sources": [
+        "stops"
+      ],
+      "trigger": "NO_MODEL_BEATS_BASELINE",
+      "action": "Compare fixed target, trailing, stop and timeout separately; record ambiguous price paths conservatively."
+    },
+    {
+      "id": "ETF_INTRADAY",
+      "sources": [
+        "intraday"
+      ],
+      "trigger": "NO_MODEL_BEATS_BASELINE",
+      "action": "Test opening-to-closing half-hour momentum on ETF sessions only, with calendar and as-of data; hypothesis only."
+    },
+    {
+      "id": "TREND_AND_REGIME",
+      "sources": [
+        "momentum",
+        "crash",
+        "crypto"
+      ],
+      "trigger": "NO_MODEL_BEATS_BASELINE",
+      "action": "Compare trend, pullback, breakout and range methods by volatility and reversal regime; no automatic strategy switch."
+    },
+    {
+      "id": "VALIDATION",
+      "sources": [
+        "overfit",
+        "multiple_testing"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Chronological development and later holdout, embargo, nonoverlap and baseline; repeated rolling evaluation is exploratory."
+    },
+    {
+      "id": "MACRO_TIMING",
+      "sources": [
+        "fomc"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Align economic events by release time; measure subsequent reaction, not a guessed direction."
+    },
+    {
+      "id": "STORAGE_RECOVERY",
+      "sources": [
+        "paper"
+      ],
+      "trigger": "BULK_TELEMETRY_DEFERRED",
+      "action": "Keep existing evidence, prefer bounded research and verified immutable archives; no deletion on upload alone."
+    },
+    {
+      "id": "TRAINING_COVERAGE",
+      "sources": [
+        "overfit"
+      ],
+      "trigger": "NO_TRAINED_MODEL",
+      "action": "Report eligible sample counts, missing outcomes, time windows and baseline before claiming trained intelligence."
+    }
+  ],
+  "validation": {
+    "development_fraction": 0.7,
+    "minimum_development": 60,
+    "minimum_holdout": 30,
+    "minimum_development_days": 3,
+    "minimum_holdout_days": 2,
+    "cost_stress_bps": [
+      10,
+      25
+    ]
+  },
+  "limitations": [
+    "Curated paraphrases and research hypotheses, not full source texts or executable trading instructions.",
+    "No credentials, personal data, private broker data or proprietary reports.",
+    "Not a language model; coefficients are fit on observed data, not prose.",
+    "No claim of investment returns; existing PAPER guards unchanged."
+  ]
+}

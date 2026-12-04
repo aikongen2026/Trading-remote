@@ -19,7 +19,7 @@ jobs:
       - run: pip install 'playwright==1.56.0'
       - run: python -m playwright install --with-deps chromium
       - run: python scripts/onedrive_request_probe.py --fixture
-      - name: Upload one harmless test file
+      - name: Mirror reviewed public knowledge once
         env:
           ONEDRIVE_REQUEST_URL: ${{ secrets.ONEDRIVE_REQUEST_URL }}
-        run: python scripts/onedrive_request_probe.py
+        run: python scripts/onedrive_request_probe.py --knowledge
