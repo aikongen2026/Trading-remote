@@ -263,10 +263,10 @@ class ShadowLab:
         observed_at: Optional[str] = None,
     ) -> None:
         if price <= 0 or signal <= 0:
-            return
+            return 'skipped_no_signal'
         from resource_policy import telemetry_allowed
         if not telemetry_allowed(Path(self.path).parent):
-            return
+            return 'skipped_budget'
         p = plan or {}
         score = sf(intel.get("score"), 0.0)
         prob = sf(p.get("probability_up"), sf(intel.get("probability_up"), 0.0))
@@ -281,7 +281,7 @@ class ShadowLab:
             "router_focus": bool(sec_ok and router_mode in {"trend", "event", "meanrev"} and score >= 62.0 and ev >= 5.0),
         }
         if not any(flags.values()):
-            return
+            return 'skipped_no_signal'
         now = time.time()
         ts = observed_at or datetime.now(UTC).isoformat()
         try:

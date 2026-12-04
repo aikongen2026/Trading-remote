@@ -278,9 +278,18 @@ def watchdog() -> None:
 
 def memory_monitor() -> None:
     from memory_runtime import memory_snapshot
+    from memory_maintenance import MemoryMaintenance
     import json
+    maintenance = MemoryMaintenance(trading_bot.STATE_DIR)
+    print('MEMORY_MAINTENANCE_SCHEDULE ' + json.dumps(maintenance.schedule(), sort_keys=True), flush=True)
     while not STOP_EVENT.wait(60):
         print('MEMORY_RUNTIME ' + json.dumps(memory_snapshot(), sort_keys=True), flush=True)
+        try:
+            event = maintenance.tick()
+            if event:
+                print('MEMORY_MAINTENANCE ' + json.dumps(event, sort_keys=True), flush=True)
+        except Exception as exc:
+            print('MEMORY_MAINTENANCE_ERROR ' + type(exc).__name__, flush=True)
         if MARKET_DISCOVERY is not None:
             try:
                 summary = MARKET_DISCOVERY.status()

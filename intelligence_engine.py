@@ -389,13 +389,13 @@ class SignalJournal:
             self._enabled = False
             self.last_error = type(exc).__name__ + ': ' + str(exc)
 
-    def log(self, row: Dict[str, Any]) -> None:
+    def log(self, row: Dict[str, Any]):
         if not self._enabled:
-            return
+            return 'skipped_disabled'
         if row.get("event_type") == "SNAPSHOT":
             from resource_policy import telemetry_allowed
             if not telemetry_allowed(Path(self.path).parent):
-                return
+                return 'skipped_budget'
         try:
             with self._lock, closing(sqlite3.connect(self.path, timeout=3)) as db, db:
                 db.execute(
@@ -2163,7 +2163,7 @@ class IntelligenceEngine:
             if stamp and stamp <= (observed_at or utc_now().isoformat()):
                 context.update(world_asof=stamp, event_ids=[e["id"] for e in world.get("events", [])[:12]])
         context["outcome_horizons_min"] = [5, 15, 60, 240, 1440]
-        self.journal.log({
+        return self.journal.log({
             "ts": observed_at or utc_now().isoformat(), "symbol": symbol, "market": market,
             "price": safe_float(price, 0.0), "technical": intelligence.get("technical"),
             "mtf": intelligence.get("mtf"), "relative": intelligence.get("relative"),

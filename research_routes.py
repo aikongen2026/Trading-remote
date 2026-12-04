@@ -13,7 +13,7 @@ from pathlib import Path
 
 from paper_research import SYMBOLS, RESEARCH_BARS, comparison, load_candles, load_long_history, save_long_history, clean_bars
 from research_calibration import calibration_review
-from resource_policy import disk_budget
+from resource_policy import disk_budget, small_research_allowed
 
 
 def realized_review(state_dir, now=None):
@@ -136,6 +136,12 @@ def register_research(app, state_dir, read_json, same_origin):
                 return
             if not is_paper():
                 raise ValueError('paper_only_required')
+            storage = disk_budget(root, refresh=True)
+            if not small_research_allowed(storage):
+                with lock:
+                    state.update(last_started=0, error='storage_budget')
+                return
+            full_history = storage.get('telemetry_allowed') is True
             candles = load_candles(root)
             history = load_long_history(root)
             control = read_json(root / 'control.json', {})
@@ -148,7 +154,7 @@ def register_research(app, state_dir, read_json, same_origin):
             marker = root / 'paper_research_backfill_attempt.json'
             previous = read_json(marker, {})
             needs_history = any(len(history.get(s, [])) < RESEARCH_BARS - 720 for s in SYMBOLS)
-            if (backfill and needs_history and status.get('paper') is True and status.get('auth_ok') is True
+            if (full_history and backfill and needs_history and status.get('paper') is True and status.get('auth_ok') is True
                     and policy in {'NORMAL', 'WARN', 'UNMETERED'} and disk_budget(root)['remaining_mb'] > 64
                     and time.time() - float(previous.get('at', 0)) >= 86400):
                 marker.write_text(json.dumps({'at': time.time()}), encoding='utf-8')
@@ -160,11 +166,16 @@ def register_research(app, state_dir, read_json, same_origin):
                     print('PAPER_RESEARCH_BACKFILL degraded=' + type(exc).__name__, flush=True)
             for symbol in SYMBOLS:
                 history[symbol] = clean_bars(history.get(symbol, []) + candles.get(symbol, []), limit=RESEARCH_BARS)
-            save_long_history(root, history)
+            history_persisted = False
+            if full_history and disk_budget(root, refresh=True).get('telemetry_allowed') is True:
+                save_long_history(root, history)
+                history_persisted = True
             candles = history
             symbols = status.get('symbols') or {}
             reports = {}
             for symbol in SYMBOLS:
+                if not export_memory_status(reserve_mb=128)['allowed']:
+                    raise RuntimeError('research_memory_pressure')
                 spread = (symbols.get(symbol) or {}).get('debug', {}).get('spread_bps')
                 # A missing spread is an explicit assumption, not zero cost.
                 spread = max(10, float(spread)) if spread is not None else 10
@@ -175,15 +186,25 @@ def register_research(app, state_dir, read_json, same_origin):
                 reports[symbol]['spread_assumption_bps'] = spread
             data = {'paper': True, 'mode': 'RESEARCH_ONLY', 'auto_promotion': False,
                     'updated_at': datetime.now(timezone.utc).isoformat(), 'symbols': reports,
+                    'storage_mode': 'full_history' if history_persisted else 'bounded_existing_history',
+                    'history_persisted': history_persisted,
                     'edge_diagnostics': edge_diagnostics(root), 'calibration_review': calibration_review(root),
                     'storage_budget': disk_budget(root, refresh=True)}
             raw = json.dumps(data, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
             if len(raw.encode()) > 256 * 1024:
                 raise ValueError('research_result_budget')
+            if not small_research_allowed(disk_budget(root, refresh=True)):
+                with lock:
+                    state.update(last_started=0, error='storage_budget')
+                return
             tmp = cache_path.with_suffix('.tmp')
-            tmp.write_text(raw, encoding='utf-8')
-            os.replace(tmp, cache_path)
+            try:
+                tmp.write_text(raw, encoding='utf-8')
+                os.replace(tmp, cache_path)
+            finally:
+                tmp.unlink(missing_ok=True)
             state['error'] = ''
+            print('PAPER_RESEARCH_STORAGE_MODE ' + data['storage_mode'], flush=True)
             print('PAPER_RESEARCH_COMPLETE ' + json.dumps({s: {'bars': reports[s]['bars'], 'selection': reports[s]['selection']['state']} for s in SYMBOLS}), flush=True)
         except Exception as exc:
             state['error'] = type(exc).__name__
@@ -215,7 +236,7 @@ def register_research(app, state_dir, read_json, same_origin):
                 return jsonify({'paper': True, 'busy': True}), 202
             if state['last_started'] and time.monotonic() - state['last_started'] < 900:
                 return jsonify({'error': 'research_cooldown', 'retry_after_sec': 900}), 429
-            if not disk_budget(root)['telemetry_allowed']:
+            if not small_research_allowed(disk_budget(root)):
                 return jsonify({'error': 'storage_budget'}), 429
             state.update(busy=True, last_started=time.monotonic())
         threading.Thread(target=run, name='paper-research', daemon=True).start()
@@ -224,7 +245,7 @@ def register_research(app, state_dir, read_json, same_origin):
 
     def automatic_tick():
         # Runs only in cloud worker; never starts automatically from a request/import.
-        if not is_paper() or not disk_budget(root)['telemetry_allowed']:
+        if not is_paper() or not small_research_allowed(disk_budget(root)):
             return False
         status = read_json(root / 'status.json', {})
         usage = read_json(root / 'render_usage.json', {})

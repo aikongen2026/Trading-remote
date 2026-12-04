@@ -25,7 +25,7 @@ BASIS_EVENTS = frozenset({
 })
 CASH_EVENTS = frozenset({
     "DIV", "DIVCGL", "DIVCGS", "DIVNRA", "DIVROC", "DIVTXEX", "DIVFT",
-    "DIVTW", "DIVWH", "INT", "INTNRA", "INTWH", "CSD", "CSW", "JNLC",
+    "DIVTW", "DIVWH", "INT", "INTNRA", "INTWH", "CSD", "CSR", "CSW", "JNLC",
     "FEE", "PTR", "PTC", "PASS_THRU_CHARGE", "PASS_THRU_REBATE",
     "TRANS", "ACATC", "DIVFEE", "INTTW", "CGD",
 })
@@ -158,9 +158,11 @@ def build_realized_report(activities, positions, *, asof, history_since,
     seen = {}
     duplicates = 0
     unscoped_error = False
+    unscoped_counts = defaultdict(int)
     for row in activities:
         if not isinstance(row, dict):
             unscoped_error = True
+            unscoped_counts['malformed_row'] += 1
             continue
         symbol = canonical_symbol(row.get("symbol"))
         kind = str(row.get("activity_type") or row.get("type") or "").upper()
@@ -188,6 +190,10 @@ def build_realized_report(activities, positions, *, asof, history_since,
                 # basis adjustment. New harmless cash codes can be added only
                 # after their semantics have been verified.
                 unscoped_error = True
+                # Only documented, fixed activity codes; unknown provider
+                # strings are never logged (they can contain private data).
+                code = kind if kind in (CASH_EVENTS | BASIS_EVENTS | {'JNL','CIL','MEM','DTCS','DVF','ECEXP','EXTRD','FIMAT','FXCNV','FXTRD','INVPNL','OPCSH','SEG','SUB','VOF','WH'}) else 'unknown_activity_code'
+                unscoped_counts[code] += 1
             continue
         identity = str(row.get("id") or "")
         side = str(row.get("side") or "").lower()
@@ -205,6 +211,7 @@ def build_realized_report(activities, positions, *, asof, history_since,
                 reasons[symbol].add("INVALID_FILL")
             else:
                 unscoped_error = True
+                unscoped_counts['unscoped_fill'] += 1
             continue
         signature = (symbol, stamp, side, qty, price)
         if identity in seen:
@@ -217,7 +224,9 @@ def build_realized_report(activities, positions, *, asof, history_since,
         valid[symbol].append((stamp, identity, side, qty, price))
         net[symbol] += qty if side == "buy" else -qty
     if unscoped_error or len(symbols) > MAX_SYMBOLS:
-        return _empty(asof, history_since, "UNSCOPED_OR_EXCESS_ACTIVITY")
+        return {**_empty(asof, history_since, "UNSCOPED_OR_EXCESS_ACTIVITY"),
+                'unscoped_activity_counts': dict(unscoped_counts),
+                'excess_symbols': len(symbols) > MAX_SYMBOLS}
 
     result = _empty(asof, history_since, "")
     result.update(state="OK", reason=None, duplicate_fill_ids=duplicates)
