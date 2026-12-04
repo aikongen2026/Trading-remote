@@ -22,9 +22,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-OPEN_STATUSES = {"new", "accepted", "pending_new", "partially_filled", "held", "replaced", "pending_replace"}
+# Nonterminal or unresolved states must never authorize a competing sale.
+# Stopped is not filled; calculated may still be awaiting settlement.
+OPEN_STATUSES = {"new", "accepted", "pending_new", "partially_filled", "held", "replaced", "pending_replace",
+                 "pending_cancel", "done_for_day", "accepted_for_bidding", "pending_review",
+                 "stopped", "suspended", "calculated"}
 SUCCESS_STATUSES = {"filled"}
-FAIL_STATUSES = {"canceled", "expired", "rejected", "suspended", "stopped", "calculated"}
+FAIL_STATUSES = {"canceled", "expired", "rejected"}
+ABSENCE_INTERVAL = 10.0
+ABSENCE_GRACE = 60.0
+ABSENCE_REQUIRED = 3
 
 
 def utc_now_iso() -> str:
@@ -36,9 +43,11 @@ def symbol_key(sym: str) -> str:
 
 
 def _known_rejection(exc: Exception) -> bool:
+    # An error string or duplicate-client-ID rejection is not proof that
+    # the intended order does not already exist at the broker.
     code = getattr(exc, "status_code", None)
-    text = str(exc)
-    return code == 422 or " 422" in text or "-> 422" in text or "Alpaca API 422" in text
+    text = str(exc).lower()
+    return code == 422 and not ("client_order_id" in text or "client order id" in text or "duplicate" in text)
 
 
 def _subpenny_error(text: str) -> bool:
@@ -280,23 +289,35 @@ class ExecutionGuard:
         market = row["market"]
         symbol = row["symbol"]
         order = find_order(orders, order_id=str(row.get("order_id") or ""), client_order_id=str(row.get("client_order_id") or ""))
-        if order is None and row.get("client_order_id"):
+        confirmed_absent = False
+        now = time.time()
+        cid = str(row.get("client_order_id") or "")
+        if order is None and cid:
             last_lookup = float(row.get("last_lookup_epoch", 0.0) or 0.0)
-            if time.time() - last_lookup >= 2.0:
-                row["last_lookup_epoch"] = time.time()
+            if now - last_lookup < ABSENCE_INTERVAL:
+                return "EXIT_RECONCILING"
+            row["last_lookup_epoch"] = now
+            self._set_exit(market, symbol, row)
+            try:
+                # The real client returns None ONLY for HTTP 404. Timeout,
+                # 429, malformed success responses and other errors raise.
+                order = api.get_order_by_client_order_id(cid)
+                confirmed_absent = order is None
+                if not confirmed_absent and (not isinstance(order, dict) or not order.get("id")
+                                             or str(order.get("client_order_id") or "") != cid):
+                    raise ValueError("invalid_order_lookup_response")
+            except Exception as exc:
+                row["verified_absence_count"] = 0
+                row["last_error"] = "reconcile lookup: " + type(exc).__name__
                 self._set_exit(market, symbol, row)
-                try:
-                    order = api.get_order_by_client_order_id(str(row.get("client_order_id")))
-                except Exception as exc:
-                    row["last_error"] = f"reconcile lookup: {exc}"
-                    self._set_exit(market, symbol, row)
-                    return "EXIT_RECONCILING"
+                return "EXIT_RECONCILING"
 
         if isinstance(order, dict):
             row["order_id"] = str(order.get("id") or row.get("order_id") or "")
             row["last_status"] = str(order.get("status") or "").lower()
             row["filled_qty"] = str(order.get("filled_qty") or "0")
             row["not_found_checks"] = 0
+            row["verified_absence_count"] = 0
             self._set_exit(market, symbol, row)
             st = row["last_status"]
             if st in OPEN_STATUSES:
@@ -313,19 +334,18 @@ class ExecutionGuard:
                 return "EXIT_RECONCILE_REQUIRED"
             return "EXIT_RECONCILING"
 
-        # A timeout after submit is *unknown*, not failed. Wait, lookup twice, then retry at most once.
-        age = time.time() - float(row.get("submit_epoch", row.get("created_epoch", time.time())) or time.time())
-        if age >= 5.0:
-            row["not_found_checks"] = int(row.get("not_found_checks", 0) or 0) + 1
-            self._set_exit(market, symbol, row)
-            if row["not_found_checks"] >= 2:
-                if int(row.get("attempts", 0) or 0) < 2:
-                    row["phase"] = "retry_ready"
-                    self._set_exit(market, symbol, row)
-                    return "EXIT_RETRY_READY"
-                row["phase"] = "reconcile_required"
+        # Old versions counted engine loops, not successful broker lookups.
+        # Ignore their untrustworthy counter. Never count cached absence,
+        # a failed lookup, missing client ID or an unverified response.
+        if confirmed_absent:
+            count = min(ABSENCE_REQUIRED, int(row.get("verified_absence_count", 0) or 0) + 1)
+            row["verified_absence_count"] = count
+            age = now - float(row.get("submit_epoch", row.get("created_epoch", now)) or now)
+            if age >= ABSENCE_GRACE and count >= ABSENCE_REQUIRED:
+                row["phase"] = "retry_ready" if int(row.get("attempts", 0) or 0) < 2 else "reconcile_required"
                 self._set_exit(market, symbol, row)
-                return "EXIT_RECONCILE_REQUIRED"
+                return "EXIT_RETRY_READY" if row["phase"] == "retry_ready" else "EXIT_RECONCILE_REQUIRED"
+            self._set_exit(market, symbol, row)
         return "EXIT_RECONCILING"
 
     def advance_exit(
@@ -389,6 +409,10 @@ class ExecutionGuard:
             # Repeated loops do not keep cancelling/resubmitting.
             protection = [o for o in sells if not str(o.get("client_order_id") or "").startswith("tbx-")]
             if protection:
+                # Await pending cancellation/settlement rather than treating
+                # disappearance from an open-order filter as a fill/cancel.
+                if any(str(o.get("status") or "").lower() in {"pending_cancel","pending_replace","stopped","calculated"} for o in protection):
+                    return "EXIT_CANCEL_PROTECTION"
                 last_cancel = float(row.get("cancel_requested_epoch", 0.0) or 0.0)
                 if time.time() - last_cancel >= 3.0:
                     cancelled: List[str] = []
@@ -410,6 +434,8 @@ class ExecutionGuard:
             phase = "retry_ready"
 
         if phase in {"retry_ready", "waiting_market"}:
+            if sells:
+                return "EXIT_WAIT_OPEN_SELL"
             if market == "STOCK" and not regular_market_open:
                 if not extended_session_open or not bid or float(bid) <= 0:
                     row["phase"] = "waiting_market"
@@ -424,6 +450,8 @@ class ExecutionGuard:
             row["attempts"] = int(row.get("attempts", 0) or 0) + 1
             row["submit_epoch"] = time.time()
             row["not_found_checks"] = 0
+            row["verified_absence_count"] = 0
+            row["last_lookup_epoch"] = 0.0
             self._set_exit(market, symbol, row)  # persist BEFORE network submit
 
             try:

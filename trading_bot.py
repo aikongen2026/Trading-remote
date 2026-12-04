@@ -803,11 +803,22 @@ class AlpacaRest:
         return self._req("POST", f"{self.cfg.trading_base}/v2/orders", json_body=body)
 
     def get_order_by_client_order_id(self, client_order_id: str) -> Optional[Dict[str, Any]]:
-        data = self._req(
-            "GET", f"{self.cfg.trading_base}/v2/orders:by_client_order_id",
-            params={"client_order_id": str(client_order_id)}, allow_404=True,
-        )
-        return data if isinstance(data, dict) else None
+        cid = str(client_order_id)
+        if not cid:
+            raise ValueError("missing_client_order_id")
+        try:
+            data = self._req(
+                "GET", f"{self.cfg.trading_base}/v2/orders:by_client_order_id",
+                params={"client_order_id": cid},
+            )
+        except AlpacaApiError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        # None is a strict not-found contract, not an empty/malformed 2xx.
+        if not isinstance(data, dict) or not data.get("id") or str(data.get("client_order_id") or "") != cid:
+            raise ValueError("invalid_order_lookup_response")
+        return data
 
     def cancel_order(self, order_id: str) -> Any:
         return self._req("DELETE", f"{self.cfg.trading_base}/v2/orders/{order_id}")
