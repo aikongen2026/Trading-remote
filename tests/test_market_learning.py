@@ -42,8 +42,8 @@ class MarketLearningTests(unittest.TestCase):
         event=a.tick(BASE,s,lambda _:b,paper=True,enabled=True)
         self.assertEqual(event[0]['event'],'FROZEN')
         frozen=copy.deepcopy(event[0]['window'])
-        s2=states(BASE);s2[UNIVERSE[0]]['signal']=-1
-        s2[UNIVERSE[0]]['debug']['ev_bps']=-999
+        s2=states(BASE);selected=frozen['picks']['bot_positive'];s2[selected]['signal']=-1
+        s2[selected]['debug']['ev_bps']=-999
         c=MarketLearning(BASE)
         ev=c.tick(BASE,s2,lambda _:b,paper=True,enabled=True)
         self.assertEqual(frozen['picks']['multihorizon'],ev[0]['window']['picks']['multihorizon'])
@@ -117,3 +117,15 @@ class MarketLearningTests(unittest.TestCase):
         self.assertEqual(a.windows.maxlen,CAPACITY)
         self.assertEqual(history_report({},BASE,memory_ok=lambda:False)['state'],'MEMORY_DEFERRED')
         self.assertEqual(history_report({},BASE)['state'],'INSUFFICIENT_HISTORY')
+
+
+    def test_quote_received_after_grace_is_not_an_exit(self):
+        a=MarketLearning(BASE)
+        a.tick(BASE,states(BASE),lambda _:bars(BASE),paper=True,enabled=True)
+        a.tick(BASE+PERIOD+91,states(BASE+PERIOD+89),lambda _:[],paper=True,enabled=True)
+        self.assertEqual(a.report()['results']['always_long']['missing'],1)
+
+    def test_no_arbitrary_action_payload_and_bounded_cohorts(self):
+        from market_learning import action_class
+        self.assertEqual(action_class({'action':'WAIT_EDGE_tp_before_sl+negative_ev:42'}),'WAIT_EDGE')
+        self.assertEqual(action_class({'action':'untrusted-arbitrary-value'}),'OTHER')

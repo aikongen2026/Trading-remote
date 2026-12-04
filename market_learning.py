@@ -7,7 +7,6 @@ except in explicitly named comparison/learning cohorts.
 """
 from collections import defaultdict, deque
 import math
-import re
 import statistics
 from trade_health import stamp
 
@@ -221,7 +220,10 @@ def history_report(history, now, memory_ok=lambda:True):
     result['incomplete_input_slots']=len(all_times)-len(windows)
     if len(windows)<40:
         return result
-    lo,hi=windows[0]['slot'],windows[-1]['slot']+PERIOD
+    # Predeclared calendar span, not the availability of later labels/inputs.
+    hi=int(now//PERIOD)*PERIOD
+    lo=hi-14*86400
+    windows=[w for w in windows if lo<=w['slot']<hi]
     cut1=lo+(hi-lo)*.6;cut2=lo+(hi-lo)*.8
     partitions={
         'train':[w for w in windows if w['slot']+PERIOD<cut1],
@@ -246,7 +248,7 @@ def history_report(history, now, memory_ok=lambda:True):
 def quote(row, now, boundary):
     t=stamp(row.get('quote_time'));bid=number(row.get('bid'));ask=number(row.get('ask'))
     if (t is None or bid is None or ask is None or not 0<bid<=ask
-            or not boundary<=t<=boundary+GRACE or not -2<=now-t<=20):
+            or not boundary<=now<=boundary+GRACE or not boundary<=t<=boundary+GRACE or not -2<=now-t<=20):
         return None
     return {'t':t,'bid':bid,'ask':ask,'spread_bps':10000*(ask-bid)/((ask+bid)/2)}
 
@@ -257,9 +259,18 @@ def quote_net(ask,bid):
 
 def action_class(row):
     action=str(row.get('action') or 'UNKNOWN').split(':',1)[0][:80]
-    if not re.fullmatch(r'[A-Za-z0-9_+.-]{1,80}',action):
-        return 'OTHER'
-    return action
+    # Fixed categories bound report growth and avoid emitting arbitrary text.
+    if action.startswith('WAIT_EDGE'):
+        return 'WAIT_EDGE'
+    for prefix in ('WAIT_SCORE','WAIT_TIER2_EDGE','WAIT_INTEL','WAIT_BROKER_DATA',
+                   'WAIT_FRESH_BARS','WAIT_BROKER_ARCHIVE','WAIT_HISTORY_RESTORE',
+                   'WAIT_EVENT_BLACKOUT','WAIT_RISK_VETO','WAIT_NEW_SIGNAL','WAIT_CONFIRM',
+                   'WAIT_CONTROL_CHANGED','QUOTE_STALE','SPREAD_BPS_TOO_WIDE',
+                   'COOLDOWN','MAX_CRYPTO_POSITIONS','OPEN_ORDER','RISK_BLOCKED',
+                   'STORAGE_BUDGET_GUARD','RENDER_USAGE_GUARD','BUY','SELL','HOLD'):
+        if action==prefix or action.startswith(prefix+'_'):
+            return prefix
+    return 'OTHER'
 
 
 class MarketLearning:
@@ -294,7 +305,10 @@ class MarketLearning:
             'pending_slot':self.pending['slot'] if self.pending else None,
             'skipped_windows':self.skipped,'missing_input_symbols':self.missing_input,
             'capacity_windows':CAPACITY,'results':compare(self.windows,LIVE_POLICIES),
-            'rejected_signal_scenarios':{k:stats(v,len(v)) for k,v in sorted(rejected.items())},
+            'rejected_signal_scenarios':{k:{'observations':len(v),'measured':sum(x is not None for x in v),
+                'missing':sum(x is None for x in v),'positive':sum(x is not None and x>0 for x in v),
+                'mean_net_bps':round(statistics.mean(x for x in v if x is not None),3) if any(x is not None for x in v) else None}
+                for k,v in sorted(rejected.items())},
             'learned_regimes':learn(self.windows),
             'last_window':self.windows[-1]['slot'] if self.windows else None,
             'note':'Bid/ask marks with two 25bp fees and 4bp extra slippage; displayed quote size not verified. One virtual position per policy per common window. Bot-positive is a hypothetical signal comparator, not actual fills. RAM evidence resets on restart; window logs are separate.'}
@@ -337,7 +351,7 @@ class MarketLearning:
         if not enabled:
             return events
         # Retry until complete, but at most one attempt per five seconds.
-        if self.last_attempt is not None and now-self.last_attempt<5:
+        if self.last_attempt is not None and 0<=now-self.last_attempt<5:
             return events
         self.last_attempt=now
         from paper_research import clean_bars

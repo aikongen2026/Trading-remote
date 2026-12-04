@@ -3796,7 +3796,11 @@ def main() -> None:
                 )
                 print("PAPER_AI_STOCK_PILOT " + json.dumps(out["paper_ai_stock_pilot"]),flush=True)
                 print("SYMBOL_PNL_STATUS " + json.dumps(symbol_pnl_meta), flush=True)
-                print("INDEPENDENT_MARKET_STATUS " + json.dumps(out["independent_market_learning"],allow_nan=False,separators=(",",":")),flush=True)
+                _learning=out["independent_market_learning"]
+                print("INDEPENDENT_MARKET_STATUS " + json.dumps({k:_learning.get(k) for k in (
+                    'version','state','storage','started_at','completed_windows','pending_slot',
+                    'skipped_windows','missing_input_symbols','last_window','order_authority')},
+                    allow_nan=False,separators=(",",":")),flush=True)
 
         except Exception as e:
             err = f"{utc_now_iso()} | ERROR | {e}"
