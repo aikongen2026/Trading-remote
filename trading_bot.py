@@ -1652,6 +1652,13 @@ class BarsCache:
                 'interval': '1m', 'complete_history': False,
                 'bars': [dict(row) for row in rows[-600:]]}
 
+    def research_bars(self, symbol: str, max_rows=70) -> List[Dict[str, Any]]:
+        # Only minute crypto data with established cache provenance.
+        snap=self._chart_snapshots.get(str(symbol).upper())
+        if not snap or snap[0]!='crypto':
+            return []
+        return [dict(row) for row in snap[1][-max_rows:]]
+
     def merge(self, symbol: str, incoming: List[Dict[str, Any]], limit: int,
               *, timeframe=None, feed=None) -> None:
         sym = symbol.upper()
@@ -1760,6 +1767,10 @@ def main() -> None:
     position_seen_ts: Dict[str, float] = {}
     bars_cache = BarsCache()
     crypto_bars_cache = BarsCache()
+    from market_learning import MarketLearning
+    market_learning = MarketLearning(time.time())
+    last_market_learning = -1e10
+    last_research_cache_submit = -1e10
 
     cached_clock: Dict[str, Any] = {"value": None, "ts": 0.0}
     cached_account: Dict[str, Any] = {"value": acct if isinstance(acct, dict) else {}, "ts": time.time() if acct else 0.0}
@@ -3557,10 +3568,29 @@ def main() -> None:
                         symbols_state[sym] = st
 
             mark_phase("crypto_execution")
-            try:
-                research.submit_periodic("persist_candles", 300, persist_candles, STATE_DIR, {ss: crypto_bars_cache.get_bars(ss) for ss in RESEARCH_SYMBOLS})
-            except (OSError, ValueError):
-                pass
+            # A bounded research companion has no broker or order interface.
+            # Sample after execution, without changing the champion's inputs.
+            if time.monotonic()-last_market_learning>=5:
+                last_market_learning=time.monotonic()
+                try:
+                    if cfg.paper is True and cfg.trading_base.rstrip('/')=='https://paper-api.alpaca.markets':
+                        events=market_learning.tick(time.time(),symbols_state,crypto_bars_cache.research_bars,
+                            paper=True,enabled=bool(trade_crypto and timeframe.strip().lower() in ('1min','1m','1t')))
+                        for event in events:
+                            print('INDEPENDENT_MARKET_WINDOW '+json.dumps(event,allow_nan=False,separators=(',',':')),flush=True)
+                except Exception as exc:
+                    print('INDEPENDENT_MARKET_DEFERRED '+type(exc).__name__,flush=True)
+            # Don't copy cache rows or enqueue a known storage-deferred task
+            # on every execution cycle. Respect minute/feed provenance.
+            if ((state_disk['small_research_allowed'] or state_disk['telemetry_allowed'])
+                    and trade_crypto and timeframe.strip().lower() in ('1min','1m','1t')
+                    and time.monotonic()-last_research_cache_submit>=300):
+                last_research_cache_submit=time.monotonic()
+                try:
+                    research.submit_periodic("persist_candles",300,persist_candles,STATE_DIR,
+                        {ss:crypto_bars_cache.research_bars(ss,4096) for ss in RESEARCH_SYMBOLS})
+                except (OSError,ValueError):
+                    pass
 
             # V4.4 training journal: persist actionable WAIT/BUY/EXIT states periodically,
             # not only order submissions. This makes EV/score threshold analysis possible.
@@ -3664,6 +3694,7 @@ def main() -> None:
                 "risk_blocked": risk_blocked,
                 "intelligence": intelligence.summary() if intelligence_enabled else {"enabled": False},
                 "paper_ai_stock_pilot":ai_stock.status(time.time()),
+                "independent_market_learning":market_learning.report(),
                 "profit_engine": {
                     "enabled": bool(profit_engine_enabled),
                     "version": runtime_bot_version(),
@@ -3765,6 +3796,7 @@ def main() -> None:
                 )
                 print("PAPER_AI_STOCK_PILOT " + json.dumps(out["paper_ai_stock_pilot"]),flush=True)
                 print("SYMBOL_PNL_STATUS " + json.dumps(symbol_pnl_meta), flush=True)
+                print("INDEPENDENT_MARKET_STATUS " + json.dumps(out["independent_market_learning"],allow_nan=False,separators=(",",":")),flush=True)
 
         except Exception as e:
             err = f"{utc_now_iso()} | ERROR | {e}"

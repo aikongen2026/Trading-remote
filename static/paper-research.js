@@ -121,6 +121,20 @@ function renderResearch(data) {
     if (ai.knowledge?.library) output.textContent += ' Kunnskapsbank '+ai.knowledge.library.version+': '+ai.knowledge.library.source_count+' kilder og '+ai.knowledge.library.rule_count+' forskningsregler.';
   }
   if (results.ai_error) output.textContent += ' Ny AI-trening utsatt; forrige modell beholdt.';
+  const independent=data.independent_market_learning;
+  const history=ai?.independent_market_history;
+  if (independent?.version) {
+    output.textContent += ' | Uavhengig markedslæring: '+independent.state+'; '+(independent.completed_windows ?? 0)+' fullførte 30m-vinduer, '+(independent.missing_input_symbols ?? 0)+' manglende instrumenter. RAM, ingen ordretilgang.';
+    const labels={cash:'Kontant',always_long:'Fast referanse',multihorizon:'Flertrend',trend:'Trend',range_reversal:'Sidelengs',recovery:'Trendvending',learned:'Lært regime',bot_positive:'Botens positive signal (virtuelt)'};
+    for (const [name,m] of Object.entries(independent.results || {})) {
+      const tr=document.createElement('tr');
+      for (const text of ['Krypto / 30m',labels[name] || name,m.measured+'/'+m.selected+' målt'+(m.missing?' (mangler '+m.missing+')':''),
+        m.mean_net_bps==null?'—':(m.mean_net_bps/100).toFixed(3)+'%',
+        '—',m.closed_window_drawdown_bps==null?'—':(m.closed_window_drawdown_bps/100).toFixed(3)+'%']) researchCell(tr,text);
+      body.appendChild(tr);
+    }
+    if (history?.state) output.textContent += ' Historisk 60/20/20-evaluering: '+history.state+', '+(history.common_slots ?? 0)+' felles vinduer, validering '+(history.validation_passed?'bestått':'ikke dokumentert')+'.';
+  }
   const sup=data.ai_supervisor;
   if (sup?.asof) {
     output.textContent += ' AI-kontroll '+sup.asof+'. '+(sup.alerts || []).join(', ')+'.';

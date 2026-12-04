@@ -91,7 +91,10 @@ def validate_news_decisions(rows, *, asof, split_at, min_samples=30):
 def timestamp(value):
     if isinstance(value, (int, float)):
         return float(value)
-    return datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp()
+    dt = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    if dt.tzinfo is None:
+        raise ValueError('research_timestamp_timezone_required')
+    return dt.timestamp()
 
 
 def clean_bars(bars, now=None, *, limit=MAX_BARS):

@@ -19,7 +19,7 @@ from ai_knowledge import metadata as knowledge_metadata, recommendations, librar
 from ai_strategy_comparison import historic
 from ai_payoff_research import evaluate as payoff_evaluate, support_indices, feature_audit
 
-VERSION='trading-intelligence-v6.7.1'
+VERSION='trading-intelligence-v6.8'
 MODEL_FILE='trading_ai_models_v6.json'
 HORIZON=60
 EMBARGO=62*60
@@ -426,7 +426,10 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True):
     sources['crypto']=meta
     models['price_crypto']=fit(crypto,CFEATURES)
     models['target_crypto']=fit(crypto,CFEATURES,'target_first')
+    from market_learning import history_report
+    independent=history_report(history,now,memory_ok=memory_ok)
     result={'version':VERSION,'mode':'PAPER_SHADOW_ONLY','asof':iso(now),
+            'independent_market_history':independent,
             'models':models,'sources':sources,'knowledge':knowledge(reports,prior),
             'auto_promotion':False,'order_authority':False,
             'trained_models':sum(m['model'] is not None for m in models.values())}
@@ -436,6 +439,7 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True):
 
 def summary(ai):
     return {**{k:ai.get(k) for k in ('version','mode','asof','model_id','trained_models','sources','knowledge','auto_promotion','order_authority')},
+            'independent_market_history':ai.get('independent_market_history'),
             'models':{k:{f:v for f,v in m.items() if f not in ('model','features')} for k,m in ai.get('models',{}).items()}}
 
 
