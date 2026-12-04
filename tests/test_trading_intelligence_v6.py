@@ -18,9 +18,24 @@ class V6Tests(unittest.TestCase):
         revised=[(t,x,-r if t>=split else r,s) for t,x,r,s in rows]
         b=fit(revised,['x'])
         self.assertEqual(a['model'],b['model'])
+        self.assertEqual(a['payoff_validation']['development_policy'],b['payoff_validation']['development_policy'])
+        self.assertEqual(a['payoff_validation']['policies']['payoff']['selected'],b['payoff_validation']['policies']['payoff']['selected'])
         self.assertFalse(b['beats_baseline'])
         self.assertFalse(a['auto_promotion'])
 
+    def test_payoff_research_rejects_cost_sensitive_and_unfamiliar_examples(self):
+        from ai_payoff_research import evaluate
+        dev=[(BASE+i*60,[0.],10. if i%2 else -50.,None) for i in range(100)]
+        hold=[(BASE+86400+i*60,[10. if i==0 else 0.],20.,None) for i in range(30)]
+        model={'means':[0.],'scales':[1.]}
+        a=evaluate(dev,hold,[.9]*30,model)
+        self.assertEqual(a['policies']['fixed']['selected'],30)
+        self.assertEqual(a['policies']['payoff']['selected'],0)
+        self.assertGreater(a['development_policy']['probability_threshold'],1)
+        self.assertEqual(a['outside_support_count'],1)
+        self.assertEqual(a['calibration_bins'][0]['count'],30)
+        self.assertFalse(a['order_authority'])
+        self.assertFalse(a['auto_promotion'])
     def test_insufficient_evidence(self):
         a=fit([(BASE,[1.],10.,None)],['x'])
         self.assertIsNone(a['model'])

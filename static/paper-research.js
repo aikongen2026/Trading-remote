@@ -106,6 +106,8 @@ function renderResearch(data) {
     for (const [name,m] of Object.entries(ai.models || {})) {
       if (m.state !== 'TRAINED_SHADOW') continue;
       output.textContent += ' '+name+': '+m.development+'/'+m.holdout+' utvikling/test; Brier '+m.brier+' mot '+m.baseline_brier+' referanse.';
+      const payoff=m.payoff_validation;
+      if (payoff?.development_policy) output.textContent += ' Kostnadsrobust kandidat: '+payoff.policies.payoff_supported.selected+'/'+payoff.common_labeled+' testobservasjoner; '+payoff.outside_support_count+' utenfor vanlig treningsområde. Forskningsresultat, ikke utførte handler.';
       for (const [baseline,c] of Object.entries(m.strategy_comparison?.comparisons || {})) output.textContent += ' '+baseline+': '+c.common_labeled+' felles utfall, AI '+c.ai.selected+' mot '+c.baseline.selected+' valgt; '+c.state+'.';
     }
     if (ai.knowledge?.report_available) output.textContent += ' Læringsrapport koblet til.';
@@ -116,7 +118,8 @@ function renderResearch(data) {
   if (sup?.asof) {
     output.textContent += ' AI-kontroll '+sup.asof+'. '+(sup.alerts || []).join(', ')+'.';
     if (sup.prospective) output.textContent += ' Forhåndsregistrert AI-test: '+(sup.prospective.rows || 0)+' vurderinger; '+(sup.prospective.outcomes?.MEASURED || 0)+' målte. '+sup.prospective.state+'.';
-    for (const rec of (sup.recommendations || []).slice(0,15)) output.textContent += ' '+rec.id+': '+rec.action;
+    for (const [market,p] of Object.entries(sup.predictions || {})) if (p.payoff_policy_scored) output.textContent += ' '+market+': '+p.payoff_buffer_candidates+'/'+p.payoff_policy_scored+' kandidater etter ekstra kostnadsbuffer og modellområde.';
+    for (const rec of (sup.recommendations || []).slice(0,24)) output.textContent += ' '+rec.id+': '+rec.action;
   }
   const storage=data.storage_measurement;
   if (storage) output.textContent += ' Render-disk: '+(storage.state_used_bytes/1048576).toFixed(1)+' MiB brukt, '+storage.remaining_mb+' MiB innenfor sikkerhetsbudsjett; fysisk ledig '+storage.physical_free_mb+' MiB. Målt '+storage.measured_at_utc+'.';

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from archive_relay import claims_allowed,authorized,REPO,REPO_ID,WORKFLOW
+from archive_relay import claims_allowed,authorized,REPO,REPO_ID,WORKFLOW,OWNER_ID,IMMUTABLE_SUB,LEGACY_SUB
 from archive_crypto import encrypt_stream,decrypt_file
 from evidence_backup_jobs import BackupJobManager
 
@@ -30,13 +30,33 @@ class RelayTests(unittest.TestCase):
             self.assertEqual((root/'restored').read_bytes(),data)
             with self.assertRaises(FileExistsError):create(root,password)
     def test_claim_scope(self):
-        c={'repository':REPO,'repository_id':REPO_ID,'ref':'refs/heads/main','workflow_ref':WORKFLOW,
-           'event_name':'schedule','runner_environment':'github-hosted','sub':'repo:'+REPO+':ref:refs/heads/main'}
+        c={'repository':REPO,'repository_id':REPO_ID,'repository_owner_id':OWNER_ID,'ref':'refs/heads/main','workflow_ref':WORKFLOW,
+           'event_name':'schedule','runner_environment':'github-hosted','sub':IMMUTABLE_SUB}
         self.assertTrue(claims_allowed(c))
+        self.assertTrue(claims_allowed({**c,'sub':LEGACY_SUB}))
         for k in c:
             self.assertFalse(claims_allowed({**c,k:'wrong'}))
         self.assertFalse(authorized('Bearer invalid'))
         self.assertFalse(authorized(''))
+    def test_authenticated_small_probe_without_backup_or_private_history(self):
+        from flask import Flask
+        from archive_relay import register,PROBE_BYTES
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.hazmat.primitives import serialization
+        key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+        pub=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
+        secret=key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption())
+        with tempfile.TemporaryDirectory() as d,patch.dict('os.environ',{'ALPACA_PAPER':'true','TRADINGBOT_ARCHIVE_RECOVERY_PUBLIC_KEY':pub.decode()}):
+            root=Path(d);app=Flask(__name__);register(app,root);client=app.test_client()
+            self.assertEqual(client.get('/api/archive-relay/status?recovery_probe=1').status_code,401)
+            with patch('archive_relay.authorized',return_value=True),patch('evidence_backup_jobs.BACKUP_JOBS.start') as start:
+                status=client.get('/api/archive-relay/status').get_json()
+                self.assertEqual(status['protocol'],2);self.assertTrue(status['recovery_key_ready'])
+                res=client.get('/api/archive-relay/status?recovery_probe=1')
+                self.assertEqual(res.status_code,200);self.assertEqual(len(res.data),len(PROBE_BYTES)+454)
+                self.assertEqual(list(root.iterdir()),[]);start.assert_not_called()
+                p=root/'enc';p.write_bytes(res.data);k=root/'key';k.write_bytes(secret)
+                out=root/'out';decrypt_file(p,out,k);self.assertEqual(out.read_bytes(),PROBE_BYTES)
     def test_stream_roundtrip_and_tamper(self):
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import rsa
@@ -60,8 +80,8 @@ class RelayTests(unittest.TestCase):
         from archive_relay import AUDIENCE,ISSUER
         key=rsa.generate_private_key(public_exponent=65537,key_size=2048)
         now=int(time.time())
-        c={'repository':REPO,'repository_id':REPO_ID,'ref':'refs/heads/main','workflow_ref':WORKFLOW,
-           'event_name':'schedule','runner_environment':'github-hosted','sub':'repo:'+REPO+':ref:refs/heads/main',
+        c={'repository':REPO,'repository_id':REPO_ID,'repository_owner_id':OWNER_ID,'ref':'refs/heads/main','workflow_ref':WORKFLOW,
+           'event_name':'schedule','runner_environment':'github-hosted','sub':IMMUTABLE_SUB,
            'iss':ISSUER,'aud':AUDIENCE,'iat':now,'nbf':now,'exp':now+300}
         def token(claims): return 'Bearer '+jwt.encode(claims,key,algorithm='RS256',headers={'kid':'test'})
         with patch('archive_relay.signing_key',return_value=SimpleNamespace(key=key.public_key())):

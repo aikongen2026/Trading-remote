@@ -16,8 +16,9 @@ from pathlib import Path
 from ai_knowledge import metadata as knowledge_metadata, recommendations, library
 
 from ai_strategy_comparison import historic
+from ai_payoff_research import evaluate as payoff_evaluate, outside_support
 
-VERSION='trading-intelligence-v6.3'
+VERSION='trading-intelligence-v6.4'
 MODEL_FILE='trading_ai_models_v6.json'
 HORIZON=60
 EMBARGO=62*60
@@ -306,6 +307,8 @@ def fit(rows,features,target='net_mark'):
                high_score_cost_stress_bps={str(extra):round(stats.mean(selected)-extra,3) if selected else None
                                            for extra in policy['cost_stress_bps']},
                note='Exploratory rolling holdout; no prospective validation or execution-profit claim.')
+    if target=='net_mark':
+        out['payoff_validation']=payoff_evaluate(dev,hold,p,model)
     if tuple(features)==JFEATURES and target=='net_mark':
         out['strategy_comparison']=historic(hold,p)
     return out
@@ -368,13 +371,14 @@ def supervise(root,now=None):
     if not ai.get('trained_models'): alerts.append('NO_TRAINED_MODEL')
     if not any(m.get('beats_baseline') for m in ai.get('models',{}).values()): alerts.append('NO_MODEL_BEATS_BASELINE')
     if (status.get('symbol_pnl') or {}).get('status')!='OK': alerts.append('PNL_NOT_VERIFIED')
-    predictions={m:{'scored':0,'above_60pct':0} for m in ('STOCK','CRYPTO')}
+    predictions={m:{'scored':0,'above_60pct':0,'outside_support':0,'payoff_buffer_candidates':0,'payoff_policy_scored':0} for m in ('STOCK','CRYPTO')}
     debug_fields=('technical_score','mtf_score','relative_strength','news_score','regime_score','global_risk','intel_score','spread_bps','estimated_rt_cost_bps')
     for row in list((status.get('symbols') or {}).values())[:128]:
         if not isinstance(row,dict): continue
         m=row.get('market')
         if m not in predictions: continue
-        model=(ai.get('models',{}).get('decision_'+m.lower()) or {}).get('model')
+        entry=ai.get('models',{}).get('decision_'+m.lower()) or {}
+        model=entry.get('model')
         dbg=row.get('debug') or {};qt=epoch(row.get('quote_time'));age=num(dbg.get('quote_age_sec'));qty=num(row.get('pos_qty'))
         if (not model or qty is None or abs(qty)>1e-9 or (num(row.get('signal')) or 0)<=0 or
                 qt is None or not -2<=now-qt<=20 or age is None or not 0<=age<=20): continue
@@ -382,6 +386,13 @@ def supervise(root,now=None):
         if any(v is None or abs(v)>1e5 for v in x): continue
         p=predict(model,x);predictions[m]['scored']+=1
         predictions[m]['above_60pct']+=int(p>=.6)
+        ood=outside_support(model,x)
+        predictions[m]['outside_support']+=int(ood)
+        policy=(entry.get('payoff_validation') or {}).get('development_policy') or {}
+        threshold=num(policy.get('probability_threshold'))
+        if threshold is not None:
+            predictions[m]['payoff_policy_scored']+=1
+            predictions[m]['payoff_buffer_candidates']+=int(p>=threshold and not ood)
     signals={m:{k:((d.get('edge_admission') or {}).get(m) or {}).get(k)
                 for k in ('positive','planned','strict_pass','research_pass','total_pass')} for m in predictions}
     result={'version':VERSION,'mode':'READ_ONLY_ADVISOR','asof':iso(now),
