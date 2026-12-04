@@ -65,3 +65,6 @@ never substitute it for a fresh executable quote.
 
 No private report contents, account identifiers, credentials or raw broker data
 are included in this public repository.
+
+## V6.7 knowledge expansion and model integration
+The reviewed library now contains 50 source records and 42 rules. New sources address economic vintages, scheduled macro/energy releases, corporate actions and filings, session timing, FX market structure, independent execution risk, costs and repeated-test bias. The knowledge is versioned public research, not unrestricted external instructions, not a guarantee of profitability and not a claim of exhaustive global coverage. Existing news and broker connectors are unchanged. The actual model learns from numerical as-observed evidence; the technical-only pilot has its own fixed training cohort instead of discarding usable observations due to unrelated missing news fields. See PAPER_AI_STOCK_PILOT.md for explicit validation gates and volatile low-disk training. Research rules do not send orders or alter risk.

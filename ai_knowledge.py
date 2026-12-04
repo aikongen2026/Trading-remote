@@ -9,18 +9,18 @@ PATH=Path(__file__).resolve().parent/'knowledge'/'Trading_Knowledge_V6_2026-12-0
 @lru_cache(maxsize=1)
 def library():
     with PATH.open('rb') as f:
-        raw=f.read(32769)
-    if len(raw)>32768:
+        raw=f.read(65537)
+    if len(raw)>65536:
         raise ValueError('knowledge_size')
     data=json.loads(raw)
     if (data.get('schema')!=1 or data.get('scope')!='PUBLIC_RESEARCH_ONLY' or
             data.get('order_authority') is not False or data.get('auto_promotion') is not False):
         raise ValueError('knowledge_schema')
     sources={s['id']:s for s in data['sources']}
-    if len(sources)!=len(data['sources']) or not 1<=len(sources)<=40:
+    if len(sources)!=len(data['sources']) or not 1<=len(sources)<=64:
         raise ValueError('knowledge_sources')
     rules=data['rules']
-    if len({r['id'] for r in rules})!=len(rules) or not 1<=len(rules)<=40:
+    if len({r['id'] for r in rules})!=len(rules) or not 1<=len(rules)<=64:
         raise ValueError('knowledge_rules')
     for r in rules:
         if not set(r['sources'])<=sources.keys() or len(r['action'])>512:

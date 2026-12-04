@@ -12,7 +12,8 @@ def valid(target):
             'policies':{'payoff_supported':{'selected':30,'days':5,'mean_net_mark_bps':50,'mean_per_opportunity_extra_25bp':5}}}}
 def report():
     return {'mode':'PAPER_SHADOW_ONLY','order_authority':False,'model_id':'0123456789abcdef','version':VERSION,'asof':datetime.fromtimestamp(NOW,timezone.utc).isoformat(),
-            'models':{'decision_stock':{'technical_challenger':valid('net_mark')},'exit_stock':valid('exit_mark')}}
+            'sources':{'decisions':{'state':'SAMPLED','partial':False}},
+            'models':{'pilot_stock':valid('net_mark'),'exit_stock':valid('exit_mark')}}
 def row(qty=0,sig=1):
     return {'pos_qty':qty,'signal':sig,'quote_time':NOW,'debug':{'quote_age_sec':0,**{k:1. for k in FIELDS}}}
 class PilotTests(unittest.TestCase):
@@ -33,7 +34,7 @@ class PilotTests(unittest.TestCase):
     def test_stale_unsupported_and_insufficient_stress(self):
         a=report()
         self.assertIsNone(ready(a,'ENTRY',NOW+86401)[0])
-        a['models']['decision_stock']['technical_challenger']['payoff_validation']['policies']['payoff_supported']['selected']=29
+        a['models']['pilot_stock']['payoff_validation']['policies']['payoff_supported']['selected']=29
         self.assertIsNone(ready(a,'ENTRY',NOW)[0])
         a=report()
         a['models']['exit_stock']['payoff_validation']['policies']['payoff_supported']['mean_net_mark_bps']=20
@@ -53,3 +54,28 @@ class PilotTests(unittest.TestCase):
         self.assertFalse(owned_pilot_position('AAPL',{'qty':'2'},plan,[order],[]))
         self.assertFalse(owned_pilot_position('AAPL',pos,plan,[order],[{'id':'manual','symbol':'AAPL','side':'sell','status':'new'}]))
         self.assertFalse(owned_pilot_position('AAPL',pos,plan,[],[]))
+
+
+    def test_pilot_uses_predeclared_cohort_and_reports_validation(self):
+        from paper_ai_stock_pilot import validation_detail
+        a=report()
+        self.assertEqual(validation_detail(a,'ENTRY')['selected'],30)
+        a['sources']['decisions']['partial']=True
+        self.assertEqual(ready(a,'ENTRY',NOW)[1],'INCOMPLETE_SOURCE')
+        a=report();a['models']['pilot_stock']['model']['scales'][0]='1'
+        self.assertEqual(ready(a,'ENTRY',NOW)[1],'MODEL_SCHEMA')
+        a=report();a['models'].pop('pilot_stock')
+        a['models']['decision_stock']={'technical_challenger':valid('net_mark')}
+        self.assertEqual(ready(a,'ENTRY',NOW)[1],'INSUFFICIENT_EVIDENCE')
+
+    def test_volatile_model_is_used_by_order_gate_and_does_not_write_disk(self):
+        from trading_intelligence_v6 import publish_runtime_model
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            a=report();a['auto_promotion']=False
+            publish_runtime_model(root,json.dumps(a).encode())
+            pilot=PaperStockPilot(root,True)
+            self.assertTrue(pilot.decide('ENTRY',row(),NOW)['allowed'])
+            self.assertTrue(pilot.decide('EXIT',row(1,-1),NOW)['allowed'])
+            self.assertEqual(pilot.status(NOW)['model_storage'],'VOLATILE_RAM_ONLY')
+            self.assertFalse((root/MODEL_FILE).exists())

@@ -5,7 +5,7 @@ Use predeclared technical-only entry model, never the flat-entry model for exits
 import math
 import re
 from pathlib import Path
-from trading_intelligence_v6 import VERSION,MODEL_FILE,TECHNICAL_FEATURES,num,epoch,read_json,predict
+from trading_intelligence_v6 import VERSION,MODEL_FILE,TECHNICAL_FEATURES,num,epoch,read_current_model,predict
 from ai_payoff_research import outside_support
 
 PAPER_BASE='https://paper-api.alpaca.markets'
@@ -32,12 +32,14 @@ def ready(data,kind,now):
     models=data.get('models') or {}
     if not isinstance(models,dict): return None,'MODEL_SCHEMA'
     if kind=='ENTRY':
-        base=models.get('decision_stock') or {}
-        entry=base.get('technical_challenger') if isinstance(base,dict) else None
+        entry=models.get('pilot_stock')
         target='net_mark'
     else:
         entry=models.get('exit_stock')
         target='exit_mark'
+    source=(data.get('sources') or {}).get('decisions') or {}
+    if source.get('partial') is not False or source.get('state')!='SAMPLED':
+        return None,'INCOMPLETE_SOURCE'
     if not isinstance(entry,dict) or entry.get('state')!='TRAINED_SHADOW' or entry.get('target')!=target:
         return None,'INSUFFICIENT_EVIDENCE'
     if entry.get('features')!=list(TECHNICAL_FEATURES): return None,'MODEL_SCHEMA'
@@ -45,9 +47,9 @@ def ready(data,kind,now):
     if not isinstance(model,dict): return None,'MODEL_SCHEMA'
     for k in ('means','scales','weights'):
         a=model.get(k)
-        if not isinstance(a,list) or len(a)!=len(FIELDS) or any(num(v) is None for v in a):
+        if not isinstance(a,list) or len(a)!=len(FIELDS) or any(type(v) not in (int,float) or num(v) is None for v in a):
             return None,'MODEL_SCHEMA'
-    if any(v<=0 for v in model['scales']) or num(model.get('bias')) is None:
+    if any(v<=0 for v in model['scales']) or type(model.get('bias')) not in (int,float) or num(model.get('bias')) is None:
         return None,'MODEL_SCHEMA'
     # Later chronological observations and conservative stress, never a
     # high probability alone. This is limited experimental admission, not
@@ -65,13 +67,27 @@ def ready(data,kind,now):
         return None,'INSUFFICIENT_VALIDATION'
     return (model,threshold),'READY'
 
+def validation_detail(data,kind):
+    """Report why an opted-in pilot is waiting, without relaxing any gate."""
+    models=data.get('models') or {}
+    m=models.get('pilot_stock' if kind=='ENTRY' else 'exit_stock') or {}
+    v=m.get('payoff_validation') or {}
+    supported=(v.get('policies') or {}).get('payoff_supported') or {}
+    return {'samples':m.get('samples'),'development':m.get('development'),'holdout':m.get('holdout'),
+            'selected':supported.get('selected'),'required_selected':MIN_SELECTED,
+            'days':supported.get('days'),'required_days':MIN_DAYS,
+            'mean_net_mark_bps':supported.get('mean_net_mark_bps'),'required_net_bps_exclusive':25,
+            'stress_per_opportunity_bps':supported.get('mean_per_opportunity_extra_25bp'),
+            'brier':m.get('brier'),'baseline_brier':m.get('baseline_brier'),
+            'probability_threshold':(v.get('development_policy') or {}).get('probability_threshold')}
+
 class PaperStockPilot:
     def __init__(self,root,active):
         self.root=Path(root);self.active=active;self.data={};self.last_read=-math.inf
 
     def refresh(self,now):
         if self.active and (now<self.last_read or now-self.last_read>=15):
-            self.data=read_json(self.root/MODEL_FILE,64*1024)
+            self.data=read_current_model(self.root)
             self.last_read=now
 
     def status(self,now):
@@ -80,6 +96,8 @@ class PaperStockPilot:
         return {'mode':'AI_PAPER_GUARDED','requested':True,'entry_readiness':ready(self.data,'ENTRY',now)[1],
                 'exit_readiness':ready(self.data,'EXIT',now)[1],
                 'fitted_version':self.data.get('version'),'model_id':self.data.get('model_id'),
+                'model_storage':self.data.get('storage_mode'),'entry_validation':validation_detail(self.data,'ENTRY'),
+                'exit_validation':validation_detail(self.data,'EXIT'),
                 'max_shares_per_new_entry':1,'legacy_protection':True,'no_legacy_entry_fallback':True}
 
     def decide(self,kind,row,now):

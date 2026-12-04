@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "2026-12-04.4",
+  "version": "2026-12-04.5",
   "scope": "PUBLIC_RESEARCH_ONLY",
   "order_authority": false,
   "auto_promotion": false,
@@ -269,6 +269,90 @@
       "url": "https://www.quantconnect.com/docs/v2/writing-algorithms/reality-modeling/trade-fills/key-concepts",
       "evidence": "Open framework documentation",
       "principle": "Simulated fills are model assumptions with price and quantity effects. Compare reference marks and simulated fills separately.",
+      "topic": "execution"
+    },
+    {
+      "id": "backtest_overfit",
+      "url": "https://papers.ssrn.com/sol3/Papers.cfm?abstract_id=2326253",
+      "evidence": "Primary quantitative research",
+      "principle": "Repeated strategy trials inflate apparent backtest quality; maintain the trial register and separate later tests.",
+      "topic": "validation"
+    },
+    {
+      "id": "anomaly_costs",
+      "url": "https://www.nber.org/papers/w20721",
+      "evidence": "Primary quantitative research",
+      "principle": "Turnover and implementation costs can eliminate historical gross returns; test distinct buy and hold decisions.",
+      "topic": "costs"
+    },
+    {
+      "id": "macro_vintages",
+      "url": "https://fred.stlouisfed.org/docs/api/fred/alfred.html",
+      "evidence": "Official data documentation",
+      "principle": "Use the vintage known at the observation date rather than later revisions.",
+      "topic": "macro"
+    },
+    {
+      "id": "bls_releases",
+      "url": "https://www.bls.gov/schedule/2026/",
+      "evidence": "Official release calendar",
+      "principle": "Use actual publication timestamps and time zones for jobs and inflation announcements.",
+      "topic": "macro"
+    },
+    {
+      "id": "eia_releases",
+      "url": "https://www.eia.gov/petroleum/supply/weekly/schedule.php",
+      "evidence": "Official release calendar",
+      "principle": "Oil inventory release timing changes on some holiday weeks; preserve event and receipt timestamps.",
+      "topic": "energy"
+    },
+    {
+      "id": "eia_petroleum",
+      "url": "https://www.eia.gov/petroleum/supply/weekly/",
+      "evidence": "Official data release",
+      "principle": "Separate crude inventories, refined products, production and demand measures; their price effects are hypotheses.",
+      "topic": "energy"
+    },
+    {
+      "id": "sec_filings",
+      "url": "https://www.sec.gov/search-filings/edgar-application-programming-interfaces",
+      "evidence": "Official public data API",
+      "principle": "Use filing acceptance timestamps and revision-aware point-in-time accounting; follow access policies.",
+      "topic": "fundamentals"
+    },
+    {
+      "id": "corporate_actions",
+      "url": "https://docs.alpaca.markets/us/reference/corporateactions-1",
+      "evidence": "Provider contract",
+      "principle": "Event availability can lag announcements; missing corporate actions are unknown, not no event.",
+      "topic": "data_quality"
+    },
+    {
+      "id": "nyse_calendar",
+      "url": "https://www.nyse.com/trade/trading-information",
+      "evidence": "Official exchange schedule",
+      "principle": "Use actual sessions and holiday/early-close schedules, not fixed local time assumptions.",
+      "topic": "sessions"
+    },
+    {
+      "id": "broker_risk",
+      "url": "https://www.sec.gov/rules-regulations/staff-guidance/trading-markets-frequently-asked-questions/divisionsmarketregfaq-0",
+      "evidence": "Official regulatory guidance; design inspiration only",
+      "principle": "Separate independent pre-order credit, size, price and duplicate-order checks from prediction.",
+      "topic": "risk"
+    },
+    {
+      "id": "fx_structure",
+      "url": "https://www.bis.org/publications/qr-202512/fx-trade-execution-landscape-through-prism-2025-bis-triennial-survey",
+      "evidence": "Central bank research",
+      "principle": "OTC FX liquidity and execution are venue-specific; avoid assuming a consolidated executable quote.",
+      "topic": "fx"
+    },
+    {
+      "id": "paper_order_details",
+      "url": "https://docs.alpaca.markets/us/docs/orders-at-alpaca",
+      "evidence": "Provider contract",
+      "principle": "Bracket exits activate after complete entry fill; reconcile partial fills and cancellation races.",
       "topic": "execution"
     }
   ],
@@ -545,6 +629,124 @@
       ],
       "trigger": "ALWAYS",
       "action": "Verify that appending later candles cannot change an earlier completed feature vector or fixed-horizon label. Broader indicator and warm-up auditing remains separate."
+    },
+    {
+      "id": "TRIAL_REGISTER",
+      "sources": [
+        "backtest_overfit",
+        "multiple_testing",
+        "time_split"
+      ],
+      "trigger": "NO_MODEL_BEATS_BASELINE",
+      "action": "Predeclare a bounded model family, record all attempted variants and separate later testing. Never choose a failed holdout's replacement on that same holdout."
+    },
+    {
+      "id": "TURNOVER_AWARE",
+      "sources": [
+        "anomaly_costs",
+        "execution_costs",
+        "fees"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Evaluate entry versus hold separately and quantify turnover, spread, fees and slippage. Gross signal frequency is not a performance objective."
+    },
+    {
+      "id": "AS_OF_MACRO",
+      "sources": [
+        "macro_vintages",
+        "bls_releases",
+        "fomc"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Freeze values, source publication time and receipt time. Do not train on revised inflation or employment figures as if available at the original decision."
+    },
+    {
+      "id": "ENERGY_EVENT_CONTEXT",
+      "sources": [
+        "eia_releases",
+        "eia_petroleum",
+        "media_sentiment"
+      ],
+      "trigger": "ALWAYS",
+      "action": "For geopolitical and petroleum events distinguish physical supply, inventories, product demand, currency and existing expectations; test market reaction instead of assigning a guaranteed direction."
+    },
+    {
+      "id": "FILING_AND_SPLIT_PROVENANCE",
+      "sources": [
+        "sec_filings",
+        "corporate_actions",
+        "stockbars"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Separate as-filed accounting and later amendments. A missing filing or corporate action is unknown, and adjusted bars cannot recreate original executable prices."
+    },
+    {
+      "id": "SESSION_AWARE_TESTS",
+      "sources": [
+        "nyse_calendar",
+        "data",
+        "paper_order_details"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Require broker-confirmed trading session for orders; distinguish regular, opening/closing auction and extended-hours evidence. Never use an Oslo fixed clock for US holidays."
+    },
+    {
+      "id": "INDEPENDENT_RISK",
+      "sources": [
+        "broker_risk",
+        "paper_order_details",
+        "paper"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Keep predictive model, ownership reconciliation, independent hard risk controls and broker execution distinct. A model output cannot bypass caps or authorize manual-position sales."
+    },
+    {
+      "id": "FX_VENUE_CONTEXT",
+      "sources": [
+        "fx_structure",
+        "data"
+      ],
+      "trigger": "NO_MODEL_BEATS_BASELINE",
+      "action": "Evaluate FX/Saxo SIM as a distinct venue with its own spread, pricing, hours and fees. Do not transfer equity/crypto coefficients or assumptions."
+    },
+    {
+      "id": "PARTIAL_FILL_PROTECTION",
+      "sources": [
+        "paper_order_details",
+        "broker_risk",
+        "orders"
+      ],
+      "trigger": "PNL_NOT_VERIFIED",
+      "action": "Track actual filled quantity and protective child orders; never equate acceptance with execution or assume an incomplete parent has an active bracket."
+    },
+    {
+      "id": "PILOT_COHORT_COVERAGE",
+      "sources": [
+        "time_split",
+        "feature_importance",
+        "backtest_overfit"
+      ],
+      "trigger": "AI_PILOT_NOT_READY",
+      "action": "Fit a fixed technical-only stock cohort without requiring unrelated news features. Report incomplete sources, later selected count, days, net stress and calibration separately; no threshold relaxation."
+    },
+    {
+      "id": "BOUNDED_MODEL_CACHE",
+      "sources": [
+        "paper",
+        "time_split"
+      ],
+      "trigger": "BULK_TELEMETRY_DEFERRED",
+      "action": "When persistent research writes are blocked, read existing data under memory and query limits and keep at most one compact volatile model. Never delete evidence or weaken the entry guard."
+    },
+    {
+      "id": "SIMULATION_LIMITS",
+      "sources": [
+        "paper",
+        "data",
+        "paper_order_details"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Label broker PAPER fills separately from reference marks and actual execution costs; simulation omits important liquidity and execution effects. Never infer LIVE profitability."
     }
   ],
   "validation": {

@@ -148,8 +148,30 @@ class V6Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             result=train(folder,{}, {}, {},now=BASE)
             self.assertEqual(result['trained_models'],0)
-            self.assertEqual(len(result['models']),7)
+            self.assertEqual(len(result['models']),8)
             self.assertFalse(result['order_authority'])
             self.assertFalse(result['auto_promotion'])
+
+    def test_technical_cohort_retains_samples_missing_unrelated_features(self):
+        from trading_intelligence_v6 import TECHNICAL_FEATURES
+        with tempfile.TemporaryDirectory() as folder:
+            p=Path(folder)/'learning_v3.sqlite'
+            keys=['id','ts','symbol','market','signal','price','position_qty','event_type','quote_age_sec',*JFEATURES,'outcome_60m','outcome_15m','action','expected_value_bps']
+            with sqlite3.connect(p) as db:
+                db.execute('CREATE TABLE decisions('+','.join(keys)+')')
+                t=datetime.fromtimestamp(BASE).astimezone().isoformat()
+                x=[None if k in ('news','global_risk','regime','composite') else 1. for k in JFEATURES]
+                rows=[[1,t,'AAPL','STOCK',1,100,0,'SNAPSHOT',1,*x,.01,None,'WAIT_EDGE',4],
+                      [2,t,'MSFT','STOCK',-1,100,1,'SNAPSHOT',1,*x,None,-.01,'HOLD',4]]
+                db.executemany('INSERT INTO decisions VALUES('+','.join('?' for _ in keys)+')',rows)
+            original=p.read_bytes()
+            groups,meta=journal_samples(folder,BASE+86400)
+            self.assertEqual(groups['STOCK'],[])
+            self.assertEqual(len(groups['STOCK_TECH']),1)
+            self.assertEqual(groups['STOCK_TECH'][0][1],[1.]*len(TECHNICAL_FEATURES))
+            self.assertEqual(groups['STOCK_TECH'][0][2],99.)
+            self.assertEqual(groups['STOCK_EXIT'][0][2],100.)
+            self.assertEqual(meta['markets']['STOCK']['missing_features'],1)
+            self.assertEqual(original,p.read_bytes())
 
 if __name__=='__main__': unittest.main()

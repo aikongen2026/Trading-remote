@@ -8,6 +8,7 @@ import re
 import sqlite3
 import statistics as stats
 import time
+import threading
 from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
@@ -18,7 +19,7 @@ from ai_knowledge import metadata as knowledge_metadata, recommendations, librar
 from ai_strategy_comparison import historic
 from ai_payoff_research import evaluate as payoff_evaluate, support_indices, feature_audit
 
-VERSION='trading-intelligence-v6.6'
+VERSION='trading-intelligence-v6.7'
 MODEL_FILE='trading_ai_models_v6.json'
 HORIZON=60
 EMBARGO=62*60
@@ -59,6 +60,41 @@ def read_json(path,limit=256*1024):
         return out if isinstance(out,dict) else {}
     except (OSError,ValueError,TypeError): return {}
 
+
+# The Render launcher runs the trading and learning workers in one process.
+# At low disk headroom use one immutable bounded model slot, never a journal.
+# A restart intentionally loses this slot; the persistent model is untouched.
+_MODEL_LOCK=threading.Lock()
+_MODEL_RUNTIME=None
+MODEL_LIMIT=64*1024
+
+def publish_runtime_model(root,raw):
+    global _MODEL_RUNTIME
+    if not isinstance(raw,bytes) or len(raw)>MODEL_LIMIT:
+        raise ValueError('runtime_model_size')
+    data=json.loads(raw)
+    if (not isinstance(data,dict) or data.get('version')!=VERSION
+            or data.get('mode')!='PAPER_SHADOW_ONLY' or data.get('order_authority') is not False
+            or data.get('auto_promotion') is not False or epoch(data.get('asof')) is None
+            or not re.fullmatch('[a-f0-9]{16}',str(data.get('model_id') or ''))
+            or not isinstance(data.get('models'),dict)):
+        raise ValueError('runtime_model_schema')
+    key=str(Path(root).resolve())
+    with _MODEL_LOCK:
+        if _MODEL_RUNTIME is not None and _MODEL_RUNTIME[0]==key and _MODEL_RUNTIME[1]>epoch(data['asof']):
+            raise ValueError('runtime_model_older')
+        _MODEL_RUNTIME=(key,epoch(data['asof']),raw)
+
+def read_current_model(root):
+    disk=read_json(Path(root)/MODEL_FILE,MODEL_LIMIT)
+    key=str(Path(root).resolve())
+    with _MODEL_LOCK:
+        slot=_MODEL_RUNTIME
+    if slot is not None and slot[0]==key:
+        stamp=epoch(disk.get('asof'))
+        if disk.get('version')!=VERSION or stamp is None or slot[1]>stamp:
+            return {**json.loads(slot[2]),'storage_mode':'VOLATILE_RAM_ONLY'}
+    return {**disk,'storage_mode':'PERSISTENT_FILE'} if disk else {}
 
 def write_summary(path,data):
     raw=json.dumps(data,sort_keys=True,allow_nan=False,separators=(',',':')).encode()
@@ -103,6 +139,7 @@ def readonly(path,deadline):
         db.execute('PRAGMA query_only=ON')
         db.execute('PRAGMA cache_size=-2048')
         db.execute('PRAGMA mmap_size=0')
+        db.execute('PRAGMA temp_store=MEMORY')
         db.set_progress_handler(lambda:int(time.monotonic()>deadline),1000)
         return db
     except BaseException:
@@ -113,7 +150,7 @@ def readonly(path,deadline):
 def journal_samples(root,now,time_budget=8):
     """Sample ID windows across the journal, independently of outcome."""
     path=Path(root)/'learning_v3.sqlite'
-    groups={'STOCK':[],'CRYPTO':[],'STOCK_EXIT':[]}
+    groups={'STOCK':[],'CRYPTO':[],'STOCK_TECH':[],'STOCK_EXIT':[]}
     meta={'state':'UNAVAILABLE','source':'learning_v3.sqlite','rows':0,'windows_read':0,'windows_planned':0,'partial':False}
     if not path.is_file(): return groups,meta
     rows=[]
@@ -159,6 +196,19 @@ def journal_samples(root,now,time_budget=8):
                 not re.fullmatch(r'[A-Z0-9._-]{1,30}',symbol) or
                 r['event_type']!='SNAPSHOT' or num(r['signal']) is None or (m!='STOCK_EXIT' and num(r['signal'])<=0)):
             c['excluded']+=1;continue
+        # Predeclared technical-only cohort is not conditioned on availability
+        # of unrelated news, regime or composite features. Missing values remain
+        # missing. The full-feature challenger still uses its matched cohort.
+        if m in ('STOCK','STOCK_EXIT'):
+            lane='STOCK_TECH' if m=='STOCK' else 'STOCK_EXIT'
+            if lane!=m: counts[lane]['raw']+=1
+            tech=[num(r[k]) for k in TECHNICAL_FEATURES]
+            if any(v is None or abs(v)>1e5 for v in tech) or tech[-2]<0:
+                counts[lane]['missing_features']+=1
+            else:
+                ordered.append((t,r['id'],lane,symbol,tech,cost,r))
+        if m=='STOCK_EXIT':
+            continue
         x=[num(r[k]) for k in JFEATURES]
         if any(v is None or abs(v)>1e5 for v in x):
             c['missing_features']+=1;continue
@@ -177,11 +227,11 @@ def journal_samples(root,now,time_budget=8):
         # waiting 15 minutes; neither is an executed sale. Do not deduct a
         # second full round-trip cost. Apply the same extra 25bp stress later.
         if m=='STOCK_EXIT':
-            groups[m].append((t,[x[JFEATURES.index(k)] for k in TECHNICAL_FEATURES],-outcome*10000,None))
+            groups[m].append((t,x,-outcome*10000,None))
         else:
             groups[m].append((t,x,outcome*10000-cost,{'action':r['action'],'ev':num(r['expected_value_bps'])}))
     meta['markets']={m:dict(c) for m,c in counts.items()}
-    meta['note']='Sampled flat positive snapshots and separate held-stock 15m exit reference labels. Legacy ownership/feed provenance incomplete; no realized fill claim.'
+    meta['note']='Sampled flat positive snapshots; independent technical-only stock cohort; separate held-stock 15m exit labels. Legacy session, ownership and feed provenance incomplete. No realized fill claim.'
     return groups,meta
 
 
@@ -339,6 +389,8 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True):
     journal,sources['decisions']=journal_samples(root,now)
     for market in ('STOCK','CRYPTO'):
         models['decision_'+market.lower()]=fit(journal[market],JFEATURES)
+    models['pilot_stock']=fit(journal['STOCK_TECH'],TECHNICAL_FEATURES,'net_mark')
+    models['pilot_stock']['cohort']='PREDECLARED_TECHNICAL_ONLY'
     models['exit_stock']=fit(journal['STOCK_EXIT'],TECHNICAL_FEATURES,'exit_mark')
     del journal
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
@@ -380,11 +432,14 @@ def supervise(root,now=None):
     if status.get('paper') is not True or status.get('auth_ok') is not True or updated is None or not -2<=now-updated<=90:
         return None
     report=read_json(root/'paper_research_results.json')
-    ai=read_json(root/MODEL_FILE,64*1024) or report.get('trading_ai_v6') or {}
+    ai=read_current_model(root) or report.get('trading_ai_v6') or {}
     d=status.get('entry_diagnostics') or {}
     mem=memory_snapshot();disk=disk_budget(root,refresh=True)
     alerts=[]
     if not disk.get('telemetry_allowed'): alerts.append('BULK_TELEMETRY_DEFERRED')
+    pilot=status.get('paper_ai_stock_pilot') or {}
+    if pilot.get('requested') and (pilot.get('entry_readiness')!='READY' or pilot.get('exit_readiness')!='READY'):
+        alerts.append('AI_PILOT_NOT_READY')
     if (mem.get('cgroup_working_set_headroom_bytes') or 0)<128*1048576: alerts.append('LOW_OR_UNKNOWN_MEMORY')
     if not ai.get('trained_models'): alerts.append('NO_TRAINED_MODEL')
     if not any(m.get('beats_baseline') for m in ai.get('models',{}).values()): alerts.append('NO_MODEL_BEATS_BASELINE')
@@ -430,7 +485,7 @@ def supervise(root,now=None):
                 for k in ('positive','planned','strict_pass','research_pass','total_pass')} for m in predictions}
     result={'version':VERSION,'mode':'READ_ONLY_ADVISOR','asof':iso(now),
             'model_id':ai.get('model_id'),'trained_models':ai.get('trained_models',0),
-            'fitted_model_version':ai.get('version'),'model_age_hours':round(age_hours,2) if age_hours is not None else None,
+            'fitted_model_version':ai.get('version'),'model_storage':ai.get('storage_mode'),'model_age_hours':round(age_hours,2) if age_hours is not None else None,
             'summary_storage_allowed':small_research_allowed(disk),
             'signals':signals,'predictions':predictions,'alerts':alerts,
             'knowledge':knowledge_metadata(),'recommendations':recommendations(alerts),

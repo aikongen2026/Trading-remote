@@ -14,7 +14,7 @@ from pathlib import Path
 from paper_research import SYMBOLS, RESEARCH_BARS, comparison, load_candles, load_long_history, save_long_history, clean_bars
 from research_calibration import calibration_review
 from decision_evidence import decision_evidence_review
-from trading_intelligence_v6 import read_json as read_ai_json, SUPERVISOR, MODEL_FILE
+from trading_intelligence_v6 import read_json as read_ai_json, SUPERVISOR, MODEL_FILE, read_current_model
 from resource_policy import disk_budget, small_research_allowed
 
 
@@ -231,7 +231,7 @@ def register_research(app, state_dir, read_json, same_origin):
         if time.monotonic() - review_cache['at'] > 60:
             review_cache.update(at=time.monotonic(), data=realized_review(root))
         results=read_results()
-        ai=read_ai_json(root/MODEL_FILE,64*1024)
+        ai=read_current_model(root)
         if ai:
             results['trading_ai_v6']=ai
             results.pop('ai_error',None)
