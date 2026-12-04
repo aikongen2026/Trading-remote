@@ -10,6 +10,10 @@ from archive_crypto import encrypt_stream,decrypt_file
 from evidence_backup_jobs import BackupJobManager
 
 class RelayTests(unittest.TestCase):
+    def test_no_unverified_bundled_recovery_key(self):
+        from archive_crypto import configured_public_key
+        with patch.dict('os.environ',{'TRADINGBOT_ARCHIVE_RECOVERY_PUBLIC_KEY':''}):
+            with self.assertRaises(ValueError): configured_public_key()
     def test_claim_scope(self):
         c={'repository':REPO,'repository_id':REPO_ID,'ref':'refs/heads/main','workflow_ref':WORKFLOW,
            'event_name':'schedule','runner_environment':'github-hosted','sub':'repo:'+REPO+':ref:refs/heads/main'}
