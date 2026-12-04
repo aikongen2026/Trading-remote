@@ -207,7 +207,7 @@ def register(app,state_dir):
         if (not isinstance(name,str) or not re.fullmatch(r'Tradingbot_Evidence_\d{8}T\d{6}Z_[a-f0-9]{12}\.trbk',name)
                 or not isinstance(digest,str) or not re.fullmatch(r'[a-f0-9]{64}',digest)
                 or digest[:12] not in name or type(size) is not int or not 0<size<=2*1024**3
-                or body.get('state') not in ('UPLOAD_UI_CONFIRMED','UPLOAD_UI_UNCERTAIN')
+                or body.get('state') not in ('UPLOAD_UI_CONFIRMED','UPLOAD_RESPONSE_CONFIRMED','UPLOAD_UI_UNCERTAIN')
                 or not isinstance(job,str) or job!=read_record(root,ATTEMPT).get('job_id')):
             return reply({'error':'receipt_invalid'},400)
         save_record(root,RECEIPT,{'at':time.time(),'name':name,'sha256_ciphertext':digest,'bytes':size,

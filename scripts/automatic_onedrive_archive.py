@@ -14,6 +14,73 @@ import requests
 BASE='https://trading-remote.onrender.com/api/archive-relay/'
 AUD='tradingbot-paper-archive-v1'
 LIMIT=2*1024**3
+CONFIRMED_STATES=frozenset(('UPLOAD_UI_CONFIRMED','UPLOAD_RESPONSE_CONFIRMED'))
+SUCCESS_TEXT=re.compile(
+    r"^(?:"
+    r"(?:your |all (?:your )?)?files? (?:has been |have been |was |were )?(?:successfully )?uploaded(?: successfully)?"
+    r"|(?:successfully uploaded|uploaded successfully) (?:\d+ |all (?:your )?)?files?"
+    r"|(?:\d+ )files? (?:was |were )?(?:successfully )?uploaded(?: successfully)?"
+    r"|(?:your |file )?upload (?:is |was )?(?:complete|completed|successful)"
+    r"|(?:alle |dine )?fil(?:en|ene|er)? (?:er |ble )?(?:lastet opp|opplastet)(?: (?:vellykket|uten feil))?"
+    r"|opplasting(?:en)? (?:er |ble )?(?:fullført|vellykket)"
+    r")[.!]?$",re.IGNORECASE)
+
+def completed_item(payload,name,size):
+    """Positive final item receipt; not a status code or a remote readback."""
+    if not isinstance(payload,dict) or 'error' in payload or 'odata.error' in payload:
+        return False
+    item=payload.get('d',payload)
+    if not isinstance(item,dict) or 'error' in item or 'odata.error' in item:
+        return False
+    if 'nextExpectedRanges' in item or 'uploadUrl' in item:
+        return False
+    names=(name,'Tradingbot_Archive_'+name)
+    if (isinstance(item.get('id'),str) and item['id']
+            and isinstance(item.get('file'),dict)
+            and item.get('name') in names
+            and type(item.get('size')) is int and item['size']==size):
+        return True
+    metadata=item.get('__metadata')
+    typed=(isinstance(metadata,dict) and metadata.get('type')=='SP.File') or item.get('@odata.type') in ('#SP.File','SP.File')
+    length=item.get('Length')
+    return bool(typed and isinstance(item.get('UniqueId'),str) and item['UniqueId']
+                and item.get('Name') in names
+                and (type(length) is int or isinstance(length,str) and length.isascii() and length.isdecimal())
+                and str(length)==str(size))
+
+def matching_write_response(request,hostname,name,size):
+    """Inspect only a completed HTTPS write to the approved tenant."""
+    try:
+        if request.method not in ('POST','PUT','PATCH') or request.resource_type not in ('xhr','fetch'):
+            return False
+        response=request.response()
+        if response is None or response.status not in (200,201):
+            return False
+        url=urlsplit(response.url)
+        if url.scheme!='https' or url.hostname!=hostname or url.username or url.password:
+            return False
+        headers=response.headers
+        if 'json' not in headers.get('content-type','').lower():
+            return False
+        if int(headers.get('content-length','0'))>65536:
+            return False
+        body=response.body()
+        return len(body)<=65536 and completed_item(json.loads(body),name,size)
+    except Exception:
+        # Never emit the response, URL, headers or capability links.
+        return False
+
+def wait_for_completion(page,response_confirmed,timeout_ms):
+    """A hidden duplicate, intermediate progress or timeout is not success."""
+    deadline=time.monotonic()+timeout_ms/1000
+    while True:
+        if response_confirmed():
+            return 'UPLOAD_RESPONSE_CONFIRMED'
+        if page.get_by_text(SUCCESS_TEXT).filter(visible=True).count():
+            return 'UPLOAD_UI_CONFIRMED'
+        if time.monotonic()>=deadline:
+            return 'UPLOAD_UI_UNCERTAIN'
+        page.wait_for_timeout(min(250,max(1,int((deadline-time.monotonic())*1000))))
 
 def oidc():
     r=requests.get(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'],
@@ -48,13 +115,22 @@ def upload(path,link,timeout_ms=600000):
                 if not field.count(): field=page.get_by_placeholder(re.compile(label,re.I))
                 if field.count() and field.first.is_visible(): field.first.fill(value)
             if urlsplit(page.url).hostname!=u.hostname: raise ValueError('unexpected_destination')
-            page.get_by_role('button',name=re.compile(r'^(Upload|Last opp)$',re.I)).first.click(timeout=15000)
+            # Capture final server evidence even if the DOM changes. Only one
+            # upload click is allowed; a timeout must never submit again.
+            if page.get_by_text(SUCCESS_TEXT).filter(visible=True).count():
+                raise ValueError('unexpected_preexisting_success')
+            confirmed=False
+            size=path.stat().st_size
+            def finished(request):
+                nonlocal confirmed
+                if not confirmed:
+                    confirmed=matching_write_response(request,u.hostname,path.name,size)
+            page.on('requestfinished',finished)
             try:
-                page.get_by_text(re.compile(r'files.*(uploaded|lastet opp)|upload.*(complete|successful)|opplastingen.*fullført',re.I)).first.wait_for(state='visible',timeout=timeout_ms)
-                return 'UPLOAD_UI_CONFIRMED'
+                page.get_by_role('button',name=re.compile(r'^(Upload|Last opp)$',re.I)).first.click(timeout=15000)
+                return wait_for_completion(page,lambda:confirmed,timeout_ms)
             except Exception:
-                # No duplicate upload when the server may have received bytes.
-                return 'UPLOAD_UI_UNCERTAIN'
+                return 'UPLOAD_RESPONSE_CONFIRMED' if confirmed else 'UPLOAD_UI_UNCERTAIN'
         finally:browser.close()
 
 def safe_http_error(stage,response):
@@ -103,8 +179,9 @@ def main():
     link=os.environ.get('ONEDRIVE_REQUEST_URL','').strip()
     if not link: raise ValueError('file_request_missing')
     state=handshake()
-    if os.getenv('GITHUB_EVENT_NAME')=='push' and not state.get('owner_afterhours_window'):
-        recovery_probe(link)
+    # Never start another large export merely because code was updated.
+    if os.getenv('GITHUB_EVENT_NAME')=='push':
+        return 0 if recovery_probe(link) in CONFIRMED_STATES else 1
     r=call('POST','start',json={})
     if r.status_code==429:
         print('ARCHIVE_RELAY_DEFERRED '+str(r.json().get('error','budget')),flush=True);return 0
@@ -137,7 +214,7 @@ def main():
         r=call('POST','receipt',json={'name':name,'sha256':digest.hexdigest(),'bytes':size,'job_id':job,'state':state})
         safe_http_error('receipt',r)
         print('ARCHIVE_RELAY '+state+' '+name+' bytes='+str(size),flush=True)
-        return 0 if state=='UPLOAD_UI_CONFIRMED' else 1
+        return 0 if state in CONFIRMED_STATES else 1
 
 if __name__=='__main__':
     try:sys.exit(main())

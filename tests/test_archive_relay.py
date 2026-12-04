@@ -119,3 +119,82 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(m.begin_download('.',profile='legacy')[1],'backup_not_ready')
         self.assertEqual(m.start('.',profile='legacy')[1],429)
         m._discard()
+
+
+class UploadConfirmationTests(unittest.TestCase):
+    def test_explicit_success_text(self):
+        from scripts.automatic_onedrive_archive import SUCCESS_TEXT
+        for text in ('Your files have been uploaded.', 'Successfully uploaded 1 file',
+                     'Upload successful!', '1 file was successfully uploaded',
+                     'Filene er lastet opp.', 'Opplastingen er fullført.'):
+            with self.subTest(text=text): self.assertIsNotNone(SUCCESS_TEXT.fullmatch(text))
+        for text in ('No files uploaded', 'Files not uploaded', 'Upload unsuccessful',
+                     'Upload complete with errors', 'Waiting for upload to complete',
+                     'Files will be uploaded', 'Your files have not been uploaded',
+                     'All done!', 'Uploading files'):
+            with self.subTest(text=text): self.assertIsNone(SUCCESS_TEXT.fullmatch(text))
+
+    def test_matching_item_receipt(self):
+        from scripts.automatic_onedrive_archive import completed_item
+        name='fixture.trbk';size=151611974
+        item={'id':'fixture-id','name':'Tradingbot_Archive_'+name,'size':size,'file':{}}
+        self.assertTrue(completed_item(item,name,size))
+        self.assertTrue(completed_item({'d':{'__metadata':{'type':'SP.File'},
+            'Name':name,'Length':str(size),'UniqueId':'fixture-uuid'}},name,size))
+        for body in ({**item,'size':size-1}, {**item,'name':'wrong.trbk'},
+                     {**item,'id':''}, {**item,'error':{'code':'failed'}},
+                     {**item,'nextExpectedRanges':['0-']}, {'status':'success'},
+                     {'value':[item]}, {'d':{'Name':name,'Length':str(size),'UniqueId':'fixture-uuid'}}):
+            self.assertFalse(completed_item(body,name,size))
+
+    def test_http_200_alone_and_foreign_tenant_are_not_confirmation(self):
+        from scripts.automatic_onedrive_archive import matching_write_response
+        from types import SimpleNamespace
+        host='fixture.sharepoint.com';name='fixture.trbk';size=151611974
+        body=json.dumps({'id':'fixture-id','name':name,'size':size,'file':{}}).encode()
+        def request(status=201,method='POST',url='https://fixture.sharepoint.com/_api/upload',payload=body):
+            response=SimpleNamespace(status=status,url=url,headers={'content-type':'application/json'},
+                                     body=lambda:payload)
+            return SimpleNamespace(method=method,resource_type='xhr',response=lambda:response)
+        self.assertTrue(matching_write_response(request(),host,name,size))
+        for req in (request(status=202),request(method='GET'),request(url='https://other.sharepoint.com/_api/upload'),
+                    request(status=200,payload=b'{"error":"failed"}'),request(payload=b'{"nextExpectedRanges":["0-"]}')):
+            self.assertFalse(matching_write_response(req,host,name,size))
+
+    def test_visible_or_response_or_uncertain(self):
+        from scripts.automatic_onedrive_archive import wait_for_completion
+        from unittest.mock import MagicMock
+        page=MagicMock()
+        locator=page.get_by_text.return_value.filter.return_value
+        locator.count.return_value=0
+        self.assertEqual(wait_for_completion(page,lambda:False,0),'UPLOAD_UI_UNCERTAIN')
+        self.assertEqual(wait_for_completion(page,lambda:True,0),'UPLOAD_RESPONSE_CONFIRMED')
+        locator.count.return_value=1
+        self.assertEqual(wait_for_completion(page,lambda:False,0),'UPLOAD_UI_CONFIRMED')
+        page.get_by_text.return_value.filter.assert_called_with(visible=True)
+
+    def test_push_probe_does_not_export_even_in_owner_window(self):
+        from scripts import automatic_onedrive_archive as runner
+        with patch.dict('os.environ',{'GITHUB_EVENT_NAME':'push','ONEDRIVE_REQUEST_URL':'synthetic'}), \
+             patch.object(runner,'handshake',return_value={'owner_afterhours_window':True}), \
+             patch.object(runner,'recovery_probe',return_value='UPLOAD_RESPONSE_CONFIRMED') as probe, \
+             patch.object(runner,'call') as call:
+            self.assertEqual(runner.main(),0)
+            probe.assert_called_once_with('synthetic');call.assert_not_called()
+
+    def test_response_receipt_cannot_authorize_deletion(self):
+        from archive_relay import register,save_record,ATTEMPT,relay_status
+        from flask import Flask
+        with tempfile.TemporaryDirectory() as d,patch.dict('os.environ',{'ALPACA_PAPER':'true'}):
+            root=Path(d);app=Flask(__name__);register(app,root)
+            save_record(root,ATTEMPT,{'job_id':'fixture-job'})
+            digest='a'*64
+            body={'name':'Tradingbot_Evidence_20261204T000000Z_'+digest[:12]+'.trbk',
+                  'sha256':digest,'bytes':151611974,'job_id':'fixture-job',
+                  'state':'UPLOAD_RESPONSE_CONFIRMED'}
+            with patch('archive_relay.authorized',return_value=True):
+                self.assertEqual(app.test_client().post('/api/archive-relay/receipt',json=body).status_code,200)
+                status=relay_status(root)
+                self.assertEqual(status['last_transfer']['state'],'UPLOAD_RESPONSE_CONFIRMED')
+                self.assertFalse(status['remote_readback_verified'])
+                self.assertFalse(status['retention_deletion_authorized'])
