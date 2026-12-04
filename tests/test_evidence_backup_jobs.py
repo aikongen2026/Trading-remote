@@ -79,6 +79,52 @@ class BackupJobTests(unittest.TestCase):
         with patch.dict(os.environ, {"RENDER": "false"}):
             self.assertFalse(_backup_conflicts_with_us_stock_session(busy))
 
+    def test_owner_exception_only_encrypted_afterhours_and_budget_health(self):
+        from evidence_backup_jobs import owner_afterhours_window
+        after = datetime(2026,12,4,22,0,tzinfo=timezone.utc)
+        regular = datetime(2026,12,4,18,0,tzinfo=timezone.utc)
+        later = datetime(2026,12,7,22,0,tzinfo=timezone.utc)
+        with patch.dict(os.environ, {"RENDER":"true"}):
+            self.assertTrue(owner_afterhours_window(after))
+            self.assertFalse(owner_afterhours_window(regular))
+            self.assertFalse(owner_afterhours_window(later))
+            with patch('evidence_backup_jobs._backup_conflicts_with_us_stock_session',return_value=True),patch('evidence_backup_jobs.owner_afterhours_window',return_value=True),patch('evidence_backup_jobs.manual_archive_health',return_value='manual_archive_engine_busy') as health:
+                self.assertEqual(self.manager.start(self.root,profile='legacy',owner_afterhours=True)[1],429)
+                self.assertEqual(self.manager.start(self.root,profile='encrypted')[0]['error'],'backup_deferred_equity_session')
+                health.assert_not_called()
+                self.assertEqual(self.manager.start(self.root,profile='encrypted',owner_afterhours=True)[0]['error'],'manual_archive_engine_busy')
+                self.meter(4.99)
+                self.assertEqual(self.manager.start(self.root,profile='encrypted',owner_afterhours=True)[0]['error'],'render_bandwidth_budget_low')
+                self.meter(1)
+                health.return_value=''
+                with patch('evidence_backup_jobs.threading.Thread') as worker:
+                    state,code=self.manager.start(self.root,profile='encrypted',owner_afterhours=True)
+                self.assertEqual(code,202)
+                self.assertTrue(state['owner_afterhours_override'])
+                worker.return_value.start.assert_called_once()
+                self.manager.job.update(phase='ready',size_bytes=2,handle=__import__('io').BytesIO(b'PK'),zip_sha256='x')
+                health.return_value='manual_archive_engine_busy'
+                self.assertEqual(self.manager.begin_download(self.root,profile='encrypted')[1],'manual_archive_engine_busy')
+                health.return_value=''
+                download,error=self.manager.begin_download(self.root,profile='encrypted')
+                self.assertEqual(error,'')
+                self.assertTrue(download['owner_afterhours_override'])
+    def test_manual_health_fails_closed(self):
+        from evidence_backup_jobs import manual_archive_health
+        report={'paper':True,'auth_ok':True,'engine_state':'RUNNING','stock_session':'AFTERHOURS','kill':False,
+                'last_update':datetime.now(timezone.utc).isoformat(),'cycle_duration_sec':1.,
+                'order_audit':{'verified':True,'partially_filled_open':0}}
+        with patch('memory_runtime.export_memory_status',return_value={'allowed':True}) as memory:
+            self.assertEqual(manual_archive_health(self.root),'manual_archive_status_unavailable')
+            (self.root/'status.json').write_text(json.dumps(report))
+            self.assertEqual(manual_archive_health(self.root),'')
+            (self.root/'status.json').write_text(json.dumps({**report,'stock_session':'REGULAR'}))
+            self.assertEqual(manual_archive_health(self.root),'manual_archive_engine_busy')
+            (self.root/'status.json').write_text(json.dumps({**report,'cycle_duration_sec':4}))
+            self.assertEqual(manual_archive_health(self.root),'manual_archive_engine_busy')
+            memory.return_value={'allowed':False}
+            self.assertEqual(manual_archive_health(self.root),'manual_archive_memory_low')
+
     def test_async_build_ready_download_and_cleanup(self):
         result, code = self.manager.start(self.root)
         self.assertEqual(code, 202)

@@ -49,7 +49,7 @@ def signing_key(kid):
             _KEY_CACHE={k.key_id:k for k in jwks().get_signing_keys()}
         return _KEY_CACHE.get(kid)
 
-def authorized(header):
+def authorized(header, *, events=None):
     if not isinstance(header,str) or not header.startswith('Bearer ') or len(header)>12000:
         return False
     try:
@@ -65,7 +65,7 @@ def authorized(header):
         if key is None: return False
         claims=jwt.decode(token,key.key,algorithms=['RS256'],audience=AUDIENCE,issuer=ISSUER,
                           options={'require':['exp','iat','nbf','sub','iss','aud']},leeway=15)
-        return claims_allowed(claims)
+        return claims_allowed(claims) and (events is None or claims.get('event_name') in events)
     except Exception:
         return False
 
@@ -129,7 +129,10 @@ def register(app,state_dir):
             try: configured_public_key()
             except (ValueError,TypeError):
                 return reply({'phase':'deferred','error':'owner_recovery_key_not_configured'},429)
-            status,code=BACKUP_JOBS.start(root,profile=PROFILE)
+            # The owner explicitly approved this one-time push/dispatch. Never
+            # trust an unsigned event name, request body or client header.
+            owner_afterhours=authorized(request.headers.get('Authorization',''), events=('workflow_dispatch','push'))
+            status,code=BACKUP_JOBS.start(root,profile=PROFILE,owner_afterhours=owner_afterhours)
             if status.get('phase') in ('building','ready'):
                 save_record(root,ATTEMPT,{'at':time.time(),'job_id':status['id'],'state':'STARTED'})
             return reply(status,code)
@@ -141,7 +144,7 @@ def register(app,state_dir):
         # Bounded, authenticated handshake. This reads no history, broker data,
         # or private key and does not acquire the heavyweight export mutex.
         from archive_crypto import configured_public_key
-        from evidence_backup_jobs import _backup_conflicts_with_us_stock_session
+        from evidence_backup_jobs import _backup_conflicts_with_us_stock_session,owner_afterhours_window
         try: public_key=configured_public_key()
         except (ValueError,TypeError): public_key=None
         if request.args.get('recovery_probe')=='1':
@@ -153,7 +156,8 @@ def register(app,state_dir):
             return res
         status=BACKUP_JOBS.status(profile=PROFILE)
         return reply({**status,'protocol':2,'recovery_key_ready':public_key is not None,
-                      'equity_session_blocked':_backup_conflicts_with_us_stock_session()})
+                      'equity_session_blocked':_backup_conflicts_with_us_stock_session(),
+                      'afterhours_override_supported':True,'owner_afterhours_window':owner_afterhours_window()})
 
     @app.get('/api/archive-relay/download')
     def relay_download():
@@ -168,6 +172,20 @@ def register(app,state_dir):
         if error: return reply({'error':error},429 if 'budget' in error else 503)
         try:
             stream=encrypt_stream(job['handle'],job['zip_sha256'],public_key)
+            if job.get('owner_afterhours_override'):
+                from evidence_backup_jobs import manual_archive_health
+                def guarded_stream(inner):
+                    last=0.
+                    try:
+                        for chunk in inner:
+                            if time.monotonic()-last>=3:
+                                last=time.monotonic()
+                                if manual_archive_health(root):
+                                    raise RuntimeError('manual_archive_health_changed')
+                            yield chunk
+                    finally:
+                        inner.close()
+                stream=guarded_stream(stream)
             res=Response(stream,mimetype='application/octet-stream',direct_passthrough=True)
             res.headers['Cache-Control']='no-store, private'
             res.headers['X-Content-Type-Options']='nosniff'

@@ -66,12 +66,12 @@ def safe_http_error(stage,response):
 def handshake():
     # Push deploys and Actions may race. Read-only protocol check, bounded
     # wait; no retry of the large archive or of a possibly completed upload.
-    until=time.monotonic()+240
+    until=time.monotonic()+360
     while True:
         r=call('GET','status')
         if r.status_code==200:
             j=r.json()
-            if j.get('protocol')==2:
+            if j.get('protocol')==2 and j.get('afterhours_override_supported') is True:
                 if not j.get('recovery_key_ready'): raise ValueError('owner_recovery_key_not_configured')
                 print('ARCHIVE_RELAY_AUTHENTICATED protocol=2 session_blocked='+str(bool(j.get('equity_session_blocked'))),flush=True)
                 return j
@@ -102,8 +102,8 @@ def recovery_probe(link):
 def main():
     link=os.environ.get('ONEDRIVE_REQUEST_URL','').strip()
     if not link: raise ValueError('file_request_missing')
-    handshake()
-    if os.getenv('GITHUB_EVENT_NAME')=='push':
+    state=handshake()
+    if os.getenv('GITHUB_EVENT_NAME')=='push' and not state.get('owner_afterhours_window'):
         recovery_probe(link)
     r=call('POST','start',json={})
     if r.status_code==429:
