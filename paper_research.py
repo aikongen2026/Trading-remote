@@ -222,18 +222,31 @@ def metrics(trades):
             'max_drawdown_pct': round(dd * 100, 3), 'total_net_bps': round(sum(values), 3)}
 
 
-def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, execution='market', exit_mode='fixed', split_at=None, timeframe_minutes=5, diagnostics=None):
-    five, hourly = aggregate(bars, timeframe_minutes), aggregate(bars, 60)
-    hour_ends = [b['end'] for b in hourly]
-    by_time = {b['t']: i for i, b in enumerate(bars)}
+def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, execution='market', exit_mode='fixed', split_at=None, timeframe_minutes=5, diagnostics=None, prepared=None, candidate_cache=None):
+    if prepared is None:
+        five, hourly = aggregate(bars, timeframe_minutes), aggregate(bars, 60)
+        hour_ends = [b['end'] for b in hourly]
+        by_time = {b['t']: i for i, b in enumerate(bars)}
+    else:
+        five, hourly, hour_ends, by_time = prepared
     trades, busy_until, missed = [], 0, 0
     for i in range(31, len(five)):
         signal_time = five[i]['end']
         if signal_time < busy_until:
             continue
+        # Fixed four-hour embargo BEFORE seeing whether a trade exits early.
+        # Development must never select based on the holdout price path.
+        if split_at is not None and signal_time < split_at < signal_time + 240*60:
+            continue
         # Slice ends at the decision: no later hourly candle can enter the filter.
-        n_hour = bisect.bisect_right(hour_ends, signal_time)
-        candidate = setup(five[max(0, i-89):i + 1], hourly[max(0, n_hour-90):n_hour], strategy)
+        # The pure setup is shared only for the identical strategy/timeframe/data.
+        if candidate_cache is not None and i in candidate_cache:
+            candidate = candidate_cache[i]
+        else:
+            n_hour = bisect.bisect_right(hour_ends, signal_time)
+            candidate = setup(five[max(0, i-89):i + 1], hourly[max(0, n_hour-90):n_hour], strategy)
+            if candidate_cache is not None:
+                candidate_cache[i] = candidate
         if not candidate or signal_time not in by_time:
             continue
         n = by_time[signal_time]
@@ -280,6 +293,9 @@ def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, executi
             if diagnostics is not None:
                 key = 'gap_censored' if reason == 'DATA_GAP' else 'end_censored'
                 diagnostics[key] = diagnostics.get(key, 0) + 1
+                partition = 'development' if split_at is not None and signal_time < split_at else 'holdout'
+                name = partition + '_' + key
+                diagnostics[name] = diagnostics.get(name, 0) + 1
             busy_until = signal_time + 240 * 60
             continue
         busy_until = exit_time
@@ -298,6 +314,7 @@ def comparison(bars, *, fee_bps=25, spread_bps=10, slippage_bps=4, now=None):
               'source': 'existing_closed_candles_only', 'models': [],
               'limitations': ['Historical simulation; no broker orders.',
                              'SMA reference is not the complete production strategy.',
+                             'Candidate selection uses development only with a fixed four-hour split embargo; holdout is evaluation only.',
                              'Fees, spread and slippage are assumptions; queue position is unknown.',
                              'Missing paths are excluded, not treated as profitable.',
                              'Results use unit notional; drawdown is a strategy-path statistic, not account drawdown.']}
@@ -305,26 +322,43 @@ def comparison(bars, *, fee_bps=25, spread_bps=10, slippage_bps=4, now=None):
         result['state'] = 'WAIT_HISTORY'
         result['selection'] = {'state': 'WAIT_HISTORY', 'candidate': None}
         return result
-    split = clean[int(len(clean) * .7)]['t']
-    completed_hours = len(aggregate(clean, 60))
+    dev_bars = clean[:int(len(clean) * .7)]
+    split = clean[len(dev_bars)]['t']
+    hourly = aggregate(clean, 60)
+    hour_ends = [b['end'] for b in hourly]
+    by_time = {b['t']:i for i,b in enumerate(clean)}
+    completed_hours = len(hourly)
+    development_hours = len(aggregate(dev_bars,60))
     result['completed_hour_bars'] = completed_hours
-    for strategy in STRATEGIES:
-        for timeframe_minutes, execution, exit_mode in ((tf, ex, exit) for tf in (5, 15) for ex, exit in (('market', 'fixed'), ('resting_limit', 'fixed'), ('market', 'atr_trail'))):
-            diagnostics = {}
-            trades, missed = replay(clean, strategy, fee_bps=fee_bps, spread_bps=spread_bps,
-                                     slippage_bps=slippage_bps, execution=execution, exit_mode=exit_mode, split_at=split, timeframe_minutes=timeframe_minutes, diagnostics=diagnostics)
-            development = [t for t in trades if t['entry_at'] < split]
-            holdout = [t for t in trades if t['entry_at'] >= split]
-            result['models'].append({'strategy': strategy, 'execution': execution, 'exit_mode': exit_mode, 'timeframe_minutes': timeframe_minutes,
-                                     'development': metrics(development), 'holdout': metrics(holdout),
-                                     'data_ready': len(aggregate(clean, timeframe_minutes)) >= 32 and (strategy not in {'trend_pullback', 'donchian_breakout'} or completed_hours >= 51),
-                                     'completed_hour_bars': completed_hours,
-                                     'required_hour_bars': 51 if strategy in {'trend_pullback', 'donchian_breakout'} else 0,
-                                     'missed_limits': missed, 'sufficient_samples': len(holdout) >= 30,
-                                     'gap_censored': diagnostics.get('gap_censored', 0),
-                                     'end_censored': diagnostics.get('end_censored', 0),
-                                     'holdout_lower_mean_bps': lower_mean(holdout),
-                                     'cost_bps': 2 * fee_bps + spread_bps + slippage_bps})
+    # Precompute bar aggregation once per timeframe; cache pure setup for
+    # only one strategy/timeframe at a time across its three execution variants.
+    for timeframe_minutes in (5, 15):
+        five=aggregate(clean,timeframe_minutes)
+        prepared=(five,hourly,hour_ends,by_time)
+        development_bars=len(aggregate(dev_bars,timeframe_minutes))
+        for strategy in STRATEGIES:
+            candidate_cache={}
+            needs_hours=strategy in {'trend_pullback','donchian_breakout'}
+            for execution,exit_mode in (('market','fixed'),('resting_limit','fixed'),('market','atr_trail')):
+                diagnostics={}
+                trades,missed=replay(clean,strategy,fee_bps=fee_bps,spread_bps=spread_bps,
+                    slippage_bps=slippage_bps,execution=execution,exit_mode=exit_mode,
+                    split_at=split,timeframe_minutes=timeframe_minutes,diagnostics=diagnostics,
+                    prepared=prepared,candidate_cache=candidate_cache)
+                development=[t for t in trades if t['entry_at']<split]
+                holdout=[t for t in trades if t['entry_at']>=split]
+                result['models'].append({'strategy':strategy,'execution':execution,'exit_mode':exit_mode,'timeframe_minutes':timeframe_minutes,
+                    'development':metrics(development),'holdout':metrics(holdout),
+                    'data_ready':len(five)>=32 and (not needs_hours or completed_hours>=51),
+                    'development_data_ready':development_bars>=32 and (not needs_hours or development_hours>=51),
+                    'completed_hour_bars':completed_hours,'required_hour_bars':51 if needs_hours else 0,
+                    'missed_limits':missed,'sufficient_samples':len(holdout)>=30,
+                    'gap_censored':diagnostics.get('gap_censored',0),'end_censored':diagnostics.get('end_censored',0),
+                    'development_gap_censored':diagnostics.get('development_gap_censored',0),
+                    'holdout_gap_censored':diagnostics.get('holdout_gap_censored',0),
+                    'development_lower_mean_bps':lower_mean(development),
+                    'holdout_lower_mean_bps':lower_mean(holdout),
+                    'cost_bps':2*fee_bps+spread_bps+slippage_bps})
     result['state'] = 'EVALUATED'
     result['selection'] = select_research_candidate(result['models'])
     result['split_at_utc'] = datetime.fromtimestamp(split, timezone.utc).isoformat()
@@ -386,21 +420,37 @@ def lower_mean(trades):
 
 
 def select_research_candidate(models):
-    """Automatic, conservative research shortlist only; never an order signal."""
-    eligible = []
-    for m in models:
-        d, h = m['development'], m['holdout']
-        if (m['data_ready'] and not m['gap_censored'] and d['trades'] >= 30 and h['trades'] >= 30
-                and d['net_expectancy_bps'] > 0 and h['net_expectancy_bps'] > 0
-                and (d['profit_factor'] or 0) >= 1.2 and (h['profit_factor'] or 0) >= 1.2
-                and m['holdout_lower_mean_bps'] is not None and m['holdout_lower_mean_bps'] > 0):
-            eligible.append(m)
+    """Choose ONE variant using development alone; then inspect its holdout.
+
+    A failed holdout cannot be rescued by selecting a different variant on
+    the same holdout. Repeated rolling runs remain exploratory, never promotion.
+    """
+    eligible=[]
+    for model in models:
+        dev=model['development']
+        lower=model.get('development_lower_mean_bps')
+        if (model.get('development_data_ready') and not model.get('development_gap_censored')
+                and dev['trades']>=30 and (dev['net_expectancy_bps'] or 0)>0
+                and (dev['profit_factor'] or 0)>=1.2 and lower is not None and lower>0):
+            eligible.append(model)
     if not eligible:
-        return {'state': 'NO_VALIDATED_CANDIDATE', 'candidate': None, 'eligible_count': 0}
-    best = max(eligible, key=lambda m: m['holdout_lower_mean_bps'])
-    return {'state': 'SHADOW_SHORTLIST_ONLY', 'eligible_count': len(eligible),
-            'candidate': {k: best[k] for k in ('strategy', 'execution', 'exit_mode', 'timeframe_minutes', 'holdout_lower_mean_bps')},
-            'note': 'Research shortlist; repeated selection on a holdout is not independent live validation.'}
+        return {'state':'NO_VALIDATED_CANDIDATE','candidate':None,'eligible_count':0,
+                'selection_basis':'development_only'}
+    # Stable tie break by fixed variant identity, never holdout.
+    best=sorted(eligible,key=lambda m:(-m['development_lower_mean_bps'],m['strategy'],
+              m['timeframe_minutes'],m['execution'],m['exit_mode']))[0]
+    holdout=best['holdout']
+    lower=best['holdout_lower_mean_bps']
+    tested={k:best[k] for k in ('strategy','execution','exit_mode','timeframe_minutes','holdout_lower_mean_bps')}
+    tested['development_lower_mean_bps']=best['development_lower_mean_bps']
+    passed=(best['data_ready'] and not best.get('holdout_gap_censored',best.get('gap_censored'))
+            and holdout['trades']>=30 and (holdout['net_expectancy_bps'] or 0)>0
+            and (holdout['profit_factor'] or 0)>=1.2 and lower is not None and lower>0)
+    return {'state':'SHADOW_SHORTLIST_ONLY' if passed else 'NO_VALIDATED_CANDIDATE',
+            'eligible_count':len(eligible),'candidate':tested if passed else None,
+            'tested_development_candidate':tested,'selection_basis':'development_only',
+            'holdout_passed':bool(passed),
+            'note':'One development-selected variant evaluated on later data; repeated windows remain exploratory. Lower mean is a ranking heuristic, not correlation-adjusted confidence. No auto-promotion.'}
 
 
 def load_long_history(state_dir):

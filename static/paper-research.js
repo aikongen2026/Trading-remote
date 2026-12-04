@@ -81,7 +81,25 @@ function renderResearch(data) {
       body.appendChild(tr); shown++;
     }
   }
-  output.textContent = shown ? 'Automatisk sammenligning hver 6. time. Siste 30 % er holdout; ingen automatisk ordre eller strategibytte. ' + (results.updated_at || '') : 'Venter på nok sammenhengende historikk. Avgrenset historikkinnhenting følger lagrings- og trafikkbudsjettet.';
+  output.textContent = shown ? 'Automatisk sammenligning hver 6. time. Én kandidat velges på utviklingsdata; siste 30 % evalueres separat. Ingen automatisk ordre eller strategibytte. ' + (results.updated_at || '') : 'Venter på nok sammenhengende historikk. Avgrenset historikkinnhenting følger lagrings- og trafikkbudsjettet.';
+  const evidence = results.decision_evidence;
+  if (evidence) {
+    output.textContent += ' Læring fra registrerte beslutninger: ' + (evidence.state || 'ukjent') + '.';
+    if (evidence.state === 'EVALUATED') {
+      for (const market of ['STOCK','CRYPTO']) {
+        const counts = (evidence.markets || {})[market] || {};
+        const ceiling = (evidence.barrier_ceiling || {})[market] || {};
+        const recent = (evidence.groups || {})[market + ':recent:15m:edge_blocked'];
+        output.textContent += ' ' + (market === 'STOCK' ? 'Aksjer' : 'Krypto') + ': ' +
+          (counts.fresh_candidates || 0) + ' ferske kandidatrader; ' +
+          (counts.labeled_15m || 0) + '/' + (counts.selected_15m || 0) + ' målte 15m-observasjoner.';
+        if (ceiling.geometry_samples) output.textContent += ' Modelltak: ' + ceiling.nonpositive_even_at_model_max + '/' + ceiling.geometry_samples + ' planer uten positiv beregnet EV selv ved maksimal P(opp).';
+        if (recent && recent.labeled && recent.mean_net_mark_bps != null) output.textContent += ' Nylig avviste Edge-signaler: ' + recent.labeled + ' målte, gjennomsnittlig prisutfall minus kostnadsanslag ' + (recent.mean_net_mark_bps/100).toFixed(3) + ' %. Ikke utførte handler.';
+      }
+      if (evidence.sample_capped) output.textContent += ' Avgrenset utvalg av nyeste loggrader.';
+      if (evidence.last_eligible_utc) output.textContent += ' Siste egnet registrering: ' + evidence.last_eligible_utc + '.';
+    }
+  }
   const d = results.edge_diagnostics;
   if (d) output.textContent += ' Kryptovurderinger med positiv beregnet nettofordel: ' + d.crypto_positive_net_ev + '/' + d.crypto_observations + (d.sample_limited ? ' (siste 10 000 loggrader).' : '.');
 }
