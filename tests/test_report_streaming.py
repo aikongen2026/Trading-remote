@@ -24,6 +24,13 @@ from report_streaming import ReportStore, DiskRows, broker_evidence, runtime_evi
 
 
 class StreamingReportTests(unittest.TestCase):
+    def test_narrow_sort_retains_order_and_all_payloads(self):
+        with ReportStore() as store:
+            rows=store.add("wide", [{"ts": 1700000000+i, "symbol":"ABC", "gross_pnl_usd":p, "debug":"x"*10000} for i,p in enumerate([4,1,9,2])])
+            result=list(rows.select(order="pnl DESC,seq",limit=3))
+            self.assertEqual([r["gross_pnl_usd"] for r in result],[9,4,2])
+            self.assertTrue(all(r["debug"]=="x"*10000 for r in result))
+
     def test_disk_fifo_and_metrics_equal_reference_including_partial_fills(self):
         fills = [
             {"id": "1", "symbol": "ABC", "side": "buy", "qty": "2", "price": "100", "transaction_time": "2026-11-04T10:00:00Z", "order_id": "b1"},

@@ -1303,7 +1303,7 @@ def _build_ai_analysis_export(days, state_dir, bot_version, api=None, *, output=
     ai_manifest["build_id"] = status.get("build_id")
     ai_manifest["server_started_at_utc"] = status.get("server_started_at_utc")
     ai_manifest["working_data_storage"] = "temporary_disk_sqlite"
-    ai_manifest["memory_policy"] = {"sqlite_cache_kib": 1024, "market_bar_page_rows": 1000,
+    ai_manifest["memory_policy"] = {"sqlite_cache_kib": 512, "market_bar_page_rows": 1000,
                                     "minimum_headroom_mib": 64, "partial_report_on_resource_pressure": False}
     payload["meta"] = ai_manifest
     out = output if output is not None else io.BytesIO()

@@ -65,15 +65,21 @@ class DiskRows:
         return sql, (self.name, *self.params)
 
     def __iter__(self):
-        sql, params = self._select()
+        # Sort and filter narrow row IDs, never large JSON payloads. SQLite's
+        # temporary sorter can otherwise allocate wide-record buffers even
+        # with temp_store=FILE and a small page cache.
+        sql, params = self._select("seq")
         cursor = self.store.db.execute(sql, params)
+        payload_cursor = self.store.db.cursor()
         try:
-            for index, (raw,) in enumerate(cursor):
+            for index, (seq,) in enumerate(cursor):
                 if index % 1000 == 0:
                     self.store.check_resources()
+                raw = payload_cursor.execute("SELECT payload FROM report_rows WHERE seq=?", (seq,)).fetchone()[0]
                 row = decoded(raw)
                 yield self.transform(row) if self.transform else row
         finally:
+            payload_cursor.close()
             cursor.close()
 
     def __len__(self):
@@ -172,14 +178,16 @@ class FieldCounts(Mapping):
 
 
 class ReportStore:
-    """Per-export SQLite spool; 1 MiB page cache, disk sorting, no mmap."""
+    """Per-export SQLite spool; 512 KiB page cache, narrow ID sorting, no mmap."""
 
     def __init__(self):
         self.directory = tempfile.TemporaryDirectory(prefix="trading-report-")
-        self.db = sqlite3.connect(str(Path(self.directory.name) / "working.sqlite"))
+        self.db = sqlite3.connect(str(Path(self.directory.name) / "working.sqlite"), cached_statements=24)
         self.db.execute("PRAGMA journal_mode=OFF")
         self.db.execute("PRAGMA synchronous=OFF")
-        self.db.execute("PRAGMA cache_size=-1024")
+        self.db.execute("PRAGMA cache_size=-512")
+        self.db.execute("PRAGMA cache_spill=ON")
+        self.db.execute("PRAGMA threads=0")
         self.db.execute("PRAGMA temp_store=FILE")
         self.db.execute("PRAGMA mmap_size=0")
         self.db.execute("""CREATE TABLE report_rows(
@@ -261,9 +269,10 @@ class ReportStore:
 
 
 def readonly_database(path):
-    db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5, cached_statements=16)
     db.execute("PRAGMA query_only=ON")
-    db.execute("PRAGMA cache_size=-1024")
+    db.execute("PRAGMA cache_size=-512")
+    db.execute("PRAGMA threads=0")
     db.execute("PRAGMA temp_store=FILE")
     db.execute("PRAGMA mmap_size=0")
     db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8 * 1024 * 1024)
