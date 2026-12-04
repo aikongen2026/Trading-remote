@@ -38,10 +38,11 @@ class MarketLearningTests(unittest.TestCase):
     def test_common_snapshot_is_independent_and_frozen(self):
         a=MarketLearning(BASE)
         s=states(BASE)
-        b=bars(BASE)
+        b=bars(BASE,slope=.001)
         event=a.tick(BASE,s,lambda _:b,paper=True,enabled=True)
         self.assertEqual(event[0]['event'],'FROZEN')
         frozen=copy.deepcopy(event[0]['window'])
+        self.assertIsNotNone(frozen['picks']['multihorizon'])
         s2=states(BASE);selected=frozen['picks']['bot_positive'];s2[selected]['signal']=-1
         s2[selected]['debug']['ev_bps']=-999
         c=MarketLearning(BASE)
@@ -76,7 +77,7 @@ class MarketLearningTests(unittest.TestCase):
         a=MarketLearning(BASE)
         self.assertEqual(a.tick(BASE,states(BASE),lambda _:bars(BASE),paper=False,enabled=True),[])
         self.assertIsNone(a.pending)
-        for t in (BASE-21,BASE+3):
+        for t in (BASE-21,BASE+1,BASE+3):
             b=MarketLearning(BASE)
             self.assertEqual(b.tick(BASE,states(t),lambda _:bars(BASE),paper=True,enabled=True),[])
             self.assertIsNone(b.pending)
@@ -106,6 +107,8 @@ class MarketLearningTests(unittest.TestCase):
                     for key in ('o','h','l','c'): b[key]*=1.1
         b=history_report(changed,BASE+n*60)
         self.assertEqual(a['learned_regimes'],b['learned_regimes'])
+        self.assertEqual(len(a['walk_forward_development']),2)
+        self.assertEqual(a['walk_forward_development'],b['walk_forward_development'])
         self.assertEqual(a['partitions']['validation'],b['partitions']['validation'])
         self.assertEqual(a['validation_passed'],b['validation_passed'])
         self.assertFalse(a['order_authority'])
@@ -129,3 +132,11 @@ class MarketLearningTests(unittest.TestCase):
         from market_learning import action_class
         self.assertEqual(action_class({'action':'WAIT_EDGE_tp_before_sl+negative_ev:42'}),'WAIT_EDGE')
         self.assertEqual(action_class({'action':'untrusted-arbitrary-value'}),'OTHER')
+
+
+    def test_no_measurement_not_zero_and_old_history_is_insufficient(self):
+        from market_learning import stats
+        self.assertIsNone(stats([],0)['net_bps_sum'])
+        self.assertEqual(stats([],1)['net_bps_sum'],0)
+        h={s:bars(BASE-20*86400,3000) for s in HISTORY_UNIVERSE}
+        self.assertEqual(history_report(h,BASE)['state'],'INSUFFICIENT_HISTORY')

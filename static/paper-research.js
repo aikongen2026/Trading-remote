@@ -133,6 +133,7 @@ function renderResearch(data) {
         '—',m.closed_window_drawdown_bps==null?'—':(m.closed_window_drawdown_bps/100).toFixed(3)+'%']) researchCell(tr,text);
       body.appendChild(tr);
     }
+    for (const [reason,m] of Object.entries(independent.rejected_signal_scenarios || {})) output.textContent += ' Avvist '+reason+': '+m.measured+'/'+m.observations+' målte, '+m.positive+' positive etter scenario-kostnader.';
     if (history?.state) output.textContent += ' Historisk 60/20/20-evaluering: '+history.state+', '+(history.common_slots ?? 0)+' felles vinduer, validering '+(history.validation_passed?'bestått':'ikke dokumentert')+'.';
   }
   const sup=data.ai_supervisor;

@@ -163,9 +163,9 @@ def stats(values, slots):
         cum+=v;peak=max(peak,cum);dd=max(dd,peak-cum)
     return {'slots':slots,'selected':len(values),'measured':n,'missing':missing,
         'mean_net_bps':round(total/n,3) if n else None,
-        'net_bps_sum':round(total,3) if not missing else None,
-        'stress_bps_sum':round(total-STRESS*n,3) if not missing else None,
-        'closed_window_drawdown_bps':round(dd,3) if not missing else None,
+        'net_bps_sum':round(total,3) if slots and not missing else None,
+        'stress_bps_sum':round(total-STRESS*n,3) if slots and not missing else None,
+        'closed_window_drawdown_bps':round(dd,3) if slots and not missing else None,
         'worst_bps':round(min(measured),3) if n else None,
         'wins':sum(v>0 for v in measured),
         'exposure_pct':round(100*len(values)/slots,2) if slots else None}
@@ -224,13 +224,27 @@ def history_report(history, now, memory_ok=lambda:True):
     hi=int(now//PERIOD)*PERIOD
     lo=hi-14*86400
     windows=[w for w in windows if lo<=w['slot']<hi]
+    result['common_slots_in_calendar']=len(windows)
+    if len(windows)<40:
+        return result
     cut1=lo+(hi-lo)*.6;cut2=lo+(hi-lo)*.8
     partitions={
         'train':[w for w in windows if w['slot']+PERIOD<cut1],
         'validation':[w for w in windows if w['slot']>=cut1 and w['slot']+PERIOD<cut2],
         'test':[w for w in windows if w['slot']>=cut2]}
+    # Two expanding-window evaluations inside the DEVELOPMENT partition.
+    # They never choose the policy or see final validation/test outcomes.
+    folds=[]
+    for a,b in ((.4,.5),(.5,.6)):
+        first=lo+(hi-lo)*a;end=lo+(hi-lo)*b
+        training=[w for w in windows if w['slot']+PERIOD<first]
+        evaluation=[w for w in windows if w['slot']>=first and w['slot']+PERIOD<end]
+        fold_model=learn(training)
+        evaluated=[{**w,'picks':{k:select(w['rows'],k,fold_model) for k in ('cash','multihorizon','learned')}} for w in evaluation]
+        folds.append({'train_slots':len(training),'test_start':first,'test_end':end,
+                      'results':compare(evaluated,('cash','multihorizon','learned'))})
     model=learn(partitions['train'])
-    result.update(split_utc_epoch=[cut1,cut2],start=lo,end=hi,
+    result.update(split_utc_epoch=[cut1,cut2],start=lo,end=hi,walk_forward_development=folds,
                   learned_regimes=model,partitions={})
     for name,ws in partitions.items():
         for w in ws:
@@ -248,7 +262,7 @@ def history_report(history, now, memory_ok=lambda:True):
 def quote(row, now, boundary):
     t=stamp(row.get('quote_time'));bid=number(row.get('bid'));ask=number(row.get('ask'))
     if (t is None or bid is None or ask is None or not 0<bid<=ask
-            or not boundary<=now<=boundary+GRACE or not boundary<=t<=boundary+GRACE or not -2<=now-t<=20):
+            or not boundary<=now<=boundary+GRACE or not boundary<=t<=boundary+GRACE or not 0<=now-t<=20):
         return None
     return {'t':t,'bid':bid,'ask':ask,'spread_bps':10000*(ask-bid)/((ask+bid)/2)}
 
