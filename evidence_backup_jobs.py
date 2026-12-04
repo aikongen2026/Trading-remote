@@ -170,7 +170,9 @@ class BackupJobManager:
                                     completed_monotonic=time.monotonic())
                     return
                 print("EVIDENCE_BACKUP_READY " + json.dumps({
-                    "bytes": length, "build_seconds": int(time.monotonic() - began)
+                    "bytes": length, "build_seconds": int(time.monotonic() - began),
+                    "exact_logical_restore": _manifest.get('exact_logical_restore',True),
+                    "redacted_values": sum(v.get('redacted_values',0) for v in _manifest.get('credential_redactions',{}).values())
                 }), flush=True)
                 self.job.update(
                     phase="ready", stage="ready", handle=handle, zip_sha256=digest,
