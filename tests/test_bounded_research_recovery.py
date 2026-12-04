@@ -1,4 +1,5 @@
 """Regression fixtures: no broker, no network, no actual secret payloads."""
+import json
 import os
 import random
 import sqlite3
@@ -40,7 +41,12 @@ class RecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'ALPACA_PAPER':'true'}):
             app=Flask(__name__)
             app.extensions['paper_research_backfill']=Mock()
-            register_research(app, root, lambda p,d: d, lambda: True)
+            def read_json(path, default):
+                try:
+                    return json.loads(Path(path).read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    return default
+            register_research(app, root, read_json, lambda: True)
             with patch('research_routes.threading.Thread', InlineThread), \
                  patch('research_routes.disk_budget', return_value=budget), \
                  patch('memory_runtime.export_memory_status', return_value={'allowed':True}), \
