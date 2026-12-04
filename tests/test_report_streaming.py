@@ -229,7 +229,13 @@ def memory_case(count, days):
         before = memory_snapshot()["process_rss_bytes"]
         with patch.object(trade_export, "_now", return_value=NOW):
             output, manifest = trade_export.build_ai_analysis_export_file(days, state, "stress-test", ReadOnlyAPI())
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+        # Linux getrusage(RUSAGE_SELF).ru_maxrss may retain the pre-exec
+        # high-water mark inherited from the parent running the entire suite.
+        # /proc/self/status VmHWM measures the actual new process image.
+        # Preserve the same 32 MiB acceptance limit and fail if unavailable.
+        peak = memory_snapshot()["process_peak_rss_bytes"]
+        assert isinstance(peak, int) and peak >= before
+        inherited_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
         zip_bytes = output.seek(0, 2)
         output.seek(0)
         # Verify completeness in a separate process: reading a JSON document
@@ -265,7 +271,7 @@ def memory_case(count, days):
         output.close()
         print(json.dumps({"days": days, "source_bytes": source_bytes, "source_decisions": count,
                           "decisions": decisions, "shadow_rows": shadows, "events": events,
-                          "rss_before_bytes": before, "peak_rss_bytes": peak,
+                          "rss_before_bytes": before, "peak_rss_bytes": peak, "getrusage_peak_bytes": inherited_peak,
                           "report_peak_delta_bytes": max(0, peak-before), "json_bytes": info.file_size,
                           "zip_bytes": zip_bytes, "duration_sec": round(time.monotonic()-started, 3)}))
 
