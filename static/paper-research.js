@@ -108,10 +108,14 @@ function renderResearch(data) {
       output.textContent += ' '+name+': '+m.development+'/'+m.holdout+' utvikling/test; Brier '+m.brier+' mot '+m.baseline_brier+' referanse.';
     }
     if (ai.knowledge?.report_available) output.textContent += ' Læringsrapport koblet til.';
+    if (ai.knowledge?.library) output.textContent += ' Kunnskapsbank '+ai.knowledge.library.version+': '+ai.knowledge.library.source_count+' kilder og '+ai.knowledge.library.rule_count+' forskningsregler.';
   }
   if (results.ai_error) output.textContent += ' Ny AI-trening utsatt; forrige modell beholdt.';
   const sup=data.ai_supervisor;
-  if (sup?.asof) output.textContent += ' AI-kontroll '+sup.asof+'. '+(sup.alerts || []).join(', ')+'.';
+  if (sup?.asof) {
+    output.textContent += ' AI-kontroll '+sup.asof+'. '+(sup.alerts || []).join(', ')+'.';
+    for (const rec of (sup.recommendations || []).slice(0,10)) output.textContent += ' '+rec.id+': '+rec.action;
+  }
   const d = results.edge_diagnostics;
   if (d) output.textContent += ' Kryptovurderinger med positiv beregnet nettofordel: ' + d.crypto_positive_net_ev + '/' + d.crypto_observations + (d.sample_limited ? ' (siste 10 000 loggrader).' : '.');
 }
