@@ -15,7 +15,9 @@ from pathlib import Path
 
 from ai_knowledge import metadata as knowledge_metadata, recommendations, library
 
-VERSION='trading-intelligence-v6.2'
+from ai_strategy_comparison import historic
+
+VERSION='trading-intelligence-v6.3'
 MODEL_FILE='trading_ai_models_v6.json'
 HORIZON=60
 EMBARGO=62*60
@@ -129,7 +131,8 @@ def journal_samples(root,now,time_budget=8):
                     substr(market,1,10) AS market,signal,price,position_qty,
                     substr(event_type,1,20) AS event_type,quote_age_sec,
                     technical,mtf,relative,news,regime,global_risk,composite,
-                    spread_bps,estimated_cost_bps,outcome_60m
+                    spread_bps,estimated_cost_bps,outcome_60m,
+                    substr(action,1,100) AS action,expected_value_bps
                     FROM decisions WHERE id BETWEEN ? AND ? ORDER BY id''',
                     (max(lo,anchor-width+1),anchor)).fetchall()
                 rows.extend(part);meta['windows_read']+=1
@@ -167,7 +170,7 @@ def journal_samples(root,now,time_budget=8):
         outcome=num(r['outcome_60m'])
         if outcome is None or not -1<outcome<=10:
             counts[m]['missing_label']+=1;continue
-        groups[m].append((t,x,outcome*10000-cost,None))
+        groups[m].append((t,x,outcome*10000-cost,{'action':r['action'],'ev':num(r['expected_value_bps'])}))
     meta['markets']={m:dict(c) for m,c in counts.items()}
     meta['note']='Sampled historical flat positive snapshots, including rejected signals; legacy provenance incomplete.'
     return groups,meta
@@ -303,6 +306,8 @@ def fit(rows,features,target='net_mark'):
                high_score_cost_stress_bps={str(extra):round(stats.mean(selected)-extra,3) if selected else None
                                            for extra in policy['cost_stress_bps']},
                note='Exploratory rolling holdout; no prospective validation or execution-profit claim.')
+    if tuple(features)==JFEATURES and target=='net_mark':
+        out['strategy_comparison']=historic(hold,p)
     return out
 
 
@@ -386,5 +391,16 @@ def supervise(root,now=None):
             'disk_remaining_mb':disk.get('remaining_mb'),'order_authority':False,
             'working_set_headroom_mb':round(mem['cgroup_working_set_headroom_bytes']/1048576,1)
             if mem.get('cgroup_working_set_headroom_bytes') is not None else None}
-    if small_research_allowed(disk): write_summary(root/SUPERVISOR,result)
+    if small_research_allowed(disk):
+        from prospective_ai import update
+        try:
+            prospective=update(root,status,ai,now)
+            # Aggregate only the current model; the complete bounded journal
+            # keeps older model IDs and original observations on private disk.
+            by_model=prospective.pop('by_model',{})
+            prospective['current_model']=by_model.get(ai.get('model_id'),{})
+            result['prospective']=prospective
+        except (OSError,ValueError,TypeError,KeyError,OverflowError) as exc:
+            result['prospective']={'state':'DEFERRED','error_type':type(exc).__name__}
+        write_summary(root/SUPERVISOR,result)
     return result

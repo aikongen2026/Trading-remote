@@ -95,6 +95,7 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None):
             with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED,
                                  compresslevel=2, allowZip64=True) as output:
                 items = []
+                redaction_summary = {}
                 names = EVIDENCE_FILES + tuple(name for name in OPTIONAL_EVIDENCE_FILES if (root / name).is_file())
                 for name in names:
                     pulse("snapshot", name, 0, 0)
@@ -135,6 +136,14 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None):
                     except ValueError as exc:
                         if str(exc) != "ARCHIVE_CREDENTIAL_PATTERN_BLOCKED":
                             raise
+                        # A known structured learning-context field can contain
+                        # credential-shaped metadata. Sanitize ONLY the disposable
+                        # copy; never interpret it as a byte-exact restore.
+                        if name == 'learning_v3.sqlite':
+                            from history_archive_safety import scrub_learning_copy
+                            clean = scrub_learning_copy(temp_db, lambda: pulse('credential_check', name))
+                            if clean['redacted_values']:
+                                redaction_summary[name] = clean
                         # Raw SQLite pages can retain bytes of deleted records.
                         # VACUUM INTO rewrites *only a temporary snapshot* to
                         # eliminate non-live remnants while retaining SQL rows.
@@ -202,7 +211,10 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None):
                     "created_utc": datetime.now(timezone.utc).isoformat(),
                     "mode": "PAPER",
                     "files": items,
-                    "note": "Only evidence databases. Never restore order intents automatically."
+                    "credential_redactions": redaction_summary,
+                    "exact_logical_restore": not bool(redaction_summary),
+                    "retention_deletion_authorized": False,
+                    "note": "Evidence databases only. Credential-shaped values in allowlisted context fields may be redacted on the copy; never treat a redacted archive as an exact original or authorize deletion."
                 }
                 output.writestr("manifest.json", json.dumps(
                     manifest, ensure_ascii=False, indent=2).encode("utf-8"))

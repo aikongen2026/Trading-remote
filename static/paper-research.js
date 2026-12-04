@@ -106,6 +106,7 @@ function renderResearch(data) {
     for (const [name,m] of Object.entries(ai.models || {})) {
       if (m.state !== 'TRAINED_SHADOW') continue;
       output.textContent += ' '+name+': '+m.development+'/'+m.holdout+' utvikling/test; Brier '+m.brier+' mot '+m.baseline_brier+' referanse.';
+      for (const [baseline,c] of Object.entries(m.strategy_comparison?.comparisons || {})) output.textContent += ' '+baseline+': '+c.common_labeled+' felles utfall, AI '+c.ai.selected+' mot '+c.baseline.selected+' valgt; '+c.state+'.';
     }
     if (ai.knowledge?.report_available) output.textContent += ' Læringsrapport koblet til.';
     if (ai.knowledge?.library) output.textContent += ' Kunnskapsbank '+ai.knowledge.library.version+': '+ai.knowledge.library.source_count+' kilder og '+ai.knowledge.library.rule_count+' forskningsregler.';
@@ -114,6 +115,7 @@ function renderResearch(data) {
   const sup=data.ai_supervisor;
   if (sup?.asof) {
     output.textContent += ' AI-kontroll '+sup.asof+'. '+(sup.alerts || []).join(', ')+'.';
+    if (sup.prospective) output.textContent += ' Forhåndsregistrert AI-test: '+(sup.prospective.rows || 0)+' vurderinger; '+(sup.prospective.outcomes?.MEASURED || 0)+' målte. '+sup.prospective.state+'.';
     for (const rec of (sup.recommendations || []).slice(0,10)) output.textContent += ' '+rec.id+': '+rec.action;
   }
   const d = results.edge_diagnostics;

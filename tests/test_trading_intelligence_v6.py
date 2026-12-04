@@ -41,11 +41,11 @@ class V6Tests(unittest.TestCase):
     def test_journal_is_read_only_and_keeps_missing_labels(self):
         with tempfile.TemporaryDirectory() as folder:
             p=Path(folder)/'learning_v3.sqlite'
-            keys=['id','ts','symbol','market','signal','price','position_qty','event_type','quote_age_sec',*JFEATURES,'outcome_60m']
+            keys=['id','ts','symbol','market','signal','price','position_qty','event_type','quote_age_sec',*JFEATURES,'outcome_60m','action','expected_value_bps']
             with sqlite3.connect(p) as db:
                 db.execute('CREATE TABLE decisions('+','.join(keys)+')')
                 t=datetime.fromtimestamp(BASE).astimezone().isoformat()
-                row=[1,t,'AAPL','STOCK',1,100,0,'SNAPSHOT',1, *([1]*len(JFEATURES)),None]
+                row=[1,t,'AAPL','STOCK',1,100,0,'SNAPSHOT',1, *([1]*len(JFEATURES)),None,'WAIT_EDGE',-4]
                 db.execute('INSERT INTO decisions VALUES('+','.join('?' for _ in keys)+')',row)
             before=p.read_bytes()
             groups,meta=journal_samples(folder,BASE+86400)
