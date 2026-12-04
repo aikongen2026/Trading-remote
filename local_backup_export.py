@@ -73,7 +73,7 @@ def _release_file_cache(path):
         _drop_read_cache(stream, 0, 0)
 
 
-def make_archive(state_dir, *, on_progress=None, max_seconds=None):
+def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=False):
     """Return open temporary ZIP, sha256, manifest. Caller owns zip.close().
 
     Progress contains only allowlisted database names/stages and page counts;
@@ -206,8 +206,12 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None):
                     temp_db.unlink()
                     pulse("completed", name)
                     items.append({"name": name, "sha256": digest, "bytes": size})
+                supplemental,excluded=[],[]
+                if extended:
+                    from extended_evidence import add_supplemental
+                    supplemental,excluded=add_supplemental(root,output,work,pulse)
                 manifest = {
-                    "format": "tradingbot-paper-evidence-v1",
+                    "format": "tradingbot-paper-evidence-v2" if extended else "tradingbot-paper-evidence-v1",
                     "created_utc": datetime.now(timezone.utc).isoformat(),
                     "mode": "PAPER",
                     "files": items,
@@ -216,6 +220,9 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None):
                     "retention_deletion_authorized": False,
                     "note": "Evidence databases only. Credential-shaped values in allowlisted context fields may be redacted on the copy; never treat a redacted archive as an exact original or authorize deletion."
                 }
+                if extended:
+                    manifest.update(supplemental_files=supplemental,supplemental_excluded=excluded,
+                                    exact_logical_restore=not bool(redaction_summary or excluded))
                 output.writestr("manifest.json", json.dumps(
                     manifest, ensure_ascii=False, indent=2).encode("utf-8"))
         archive.seek(0, os.SEEK_END)

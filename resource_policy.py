@@ -47,7 +47,13 @@ def disk_budget(state_dir, *, refresh=False):
            'telemetry_allowed': remaining > 96 * MIB,
            'telemetry_resume_threshold_mb': 96,
            'new_entries_blocked': remaining < 16 * MIB,
-           'scope': 'state_directory_including_sqlite_wal_and_snapshots'}
+           'scope': 'state_directory_including_sqlite_wal_and_snapshots',
+           'measured_at_utc': __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat(),
+           'state_used_bytes':used,'physical_free_bytes':free,'physical_total_bytes':usage.total,
+           'internal_cap_bytes':cap,'reserve_bytes':reserve,
+           'remaining_bytes':remaining,
+           'bytes_to_resume_telemetry':max(0,96*MIB+1-remaining),
+           'bytes_to_entry_guard':max(0,remaining-16*MIB)}
     _CACHE[key] = (time.monotonic(), out)
     return dict(out)
 

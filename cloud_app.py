@@ -295,6 +295,15 @@ def memory_monitor() -> None:
         if time.monotonic()-last_ai_review>=600 or not last_ai_review:
             last_ai_review=time.monotonic()
             try:
+                from resource_policy import disk_budget
+                from storage_inventory import state_file_inventory,learning_sqlite_pages
+                from archive_relay import relay_status
+                print('STATE_STORAGE_MEASUREMENT '+json.dumps({'budget':disk_budget(trading_bot.STATE_DIR,refresh=True),
+                    'inventory':state_file_inventory(trading_bot.STATE_DIR),'sqlite':learning_sqlite_pages(trading_bot.STATE_DIR),
+                    'archive':relay_status(trading_bot.STATE_DIR)},sort_keys=True),flush=True)
+            except Exception as exc:
+                print('STATE_STORAGE_MEASUREMENT_DEFERRED '+type(exc).__name__,flush=True)
+            try:
                 cfg=trading_bot.load_cfg()
                 if cfg.paper is True and cfg.trading_base.rstrip('/')=='https://paper-api.alpaca.markets':
                     ai=supervise(trading_bot.STATE_DIR)

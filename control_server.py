@@ -121,6 +121,10 @@ def require_login():
     # The SIM OAuth callback validates one-time state and a dedicated browser
     # cookie. Keep the dashboard session cookie Strict, including during OAuth.
     public = p in {"/login", "/healthz", "/manifest.webmanifest", "/service-worker.js", "/saxo/oauth/callback", "/saxo/oauth/result", "/onedrive/oauth/callback", "/onedrive/oauth/result", "/api/onedrive/pair", "/api/google-drive/pair"} or p.startswith("/static/")
+    from archive_relay import PATHS as archive_relay_paths
+    if p in archive_relay_paths:
+        # Exact routes authenticate GitHub OIDC themselves, never the dashboard.
+        return None
     if public or is_authed():
         return None
     if p.startswith("/api/"):
@@ -3313,6 +3317,10 @@ def api_evidence_backup():
     except Exception:
         BACKUP_JOBS.finish_download(job["job_id"])
         return jsonify({"ok": False, "error": "backup_download_failed"}), 500
+
+
+from archive_relay import register as register_archive_relay
+register_archive_relay(app,STATE_DIR)
 
 
 def order_check(side):

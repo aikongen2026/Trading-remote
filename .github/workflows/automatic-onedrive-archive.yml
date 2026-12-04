@@ -1,0 +1,32 @@
+name: Automatic encrypted OneDrive archive
+on:
+  schedule:
+    - cron: '15 1 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/automatic-onedrive-archive.yml'
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: tradingbot-encrypted-archive
+  cancel-in-progress: false
+jobs:
+  archive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'requests>=2.31,<3' 'playwright==1.56.0'
+      - run: python -m playwright install --with-deps chromium
+      - name: Transfer encrypted evidence only
+        env:
+          ONEDRIVE_REQUEST_URL: ${{ secrets.ONEDRIVE_REQUEST_URL }}
+        run: python scripts/automatic_onedrive_archive.py

@@ -55,7 +55,7 @@ class BackupJobManager:
     def _paper():
         return os.getenv("ALPACA_PAPER", "true").strip().lower() in ("true", "1", "yes", "on")
 
-    def _size_and_budget(self, state_dir):
+    def _size_and_budget(self, state_dir, profile='legacy'):
         if not self._paper():
             return 0, "paper_only_required"
         root = Path(state_dir)
@@ -70,6 +70,9 @@ class BackupJobManager:
                 if not item.is_file():
                     return 0, "evidence_database_missing"
                 raw_size += item.stat().st_size
+            if profile=='encrypted':
+                from extended_evidence import supplemental_candidates
+                raw_size+=sum(p.stat().st_size for p in supplemental_candidates(root))
             metering = json.loads((root / "render_usage.json").read_text(encoding="utf-8"))
             if not isinstance(metering, dict) or metering.get("source") != "render_api":
                 return raw_size, "render_metering_not_verified"
@@ -119,7 +122,7 @@ class BackupJobManager:
                     pass
         self.job = None
 
-    def _build(self, job_id, state_dir):
+    def _build(self, job_id, state_dir, profile='legacy'):
         handle = None
         from memory_runtime import HEAVY_WORK_LOCK, export_memory_status
         acquired = HEAVY_WORK_LOCK.acquire(blocking=False)
@@ -153,7 +156,8 @@ class BackupJobManager:
                     last_log[:] = [now, stage, filename]
             began = time.monotonic()
             handle, digest, _manifest = make_archive(
-                state_dir, on_progress=report, max_seconds=MAX_BUILD_SECONDS)
+                state_dir, on_progress=report, max_seconds=MAX_BUILD_SECONDS,
+                extended=(profile=='encrypted'))
             handle.seek(0, os.SEEK_END)
             length = handle.tell()
             handle.seek(0)
@@ -163,7 +167,7 @@ class BackupJobManager:
                     return
                 # Prevent the download if compressed bytes themselves exceed
                 # the same conservative remaining-budget calculation.
-                _size, budget_error = self._size_and_budget(state_dir)
+                _size, budget_error = self._size_and_budget(state_dir,profile)
                 if budget_error:
                     handle.close()
                     self.job.update(phase="error", error=budget_error,
@@ -203,15 +207,19 @@ class BackupJobManager:
             if acquired:
                 HEAVY_WORK_LOCK.release()
 
-    def start(self, state_dir):
+    def start(self, state_dir, profile='legacy'):
         with self.lock:
             if self.job:
                 duration = time.monotonic() - self.job.get("completed_monotonic", time.monotonic())
-                if self.job["phase"] == "building" or self.job["phase"] == "downloading":
+                if self.job.get('profile','legacy')!=profile:
+                    if self.job['phase'] in ('building','downloading') or (self.job['phase']=='ready' and duration<READY_LIFETIME_SEC):
+                        return {'phase':'blocked','error':'other_archive_in_progress'},429
+                    self._discard()
+                if self.job and (self.job["phase"] == "building" or self.job["phase"] == "downloading"):
                     return self._snapshot(), 202
-                if self.job["phase"] == "ready" and duration < READY_LIFETIME_SEC:
+                if self.job and self.job["phase"] == "ready" and duration < READY_LIFETIME_SEC:
                     return self._snapshot(), 200
-                if self.job["phase"] == "error" and duration < 30:
+                if self.job and self.job["phase"] == "error" and duration < 30:
                     return self._snapshot(), 503
                 self._discard()
             if _backup_conflicts_with_us_stock_session():
@@ -219,38 +227,41 @@ class BackupJobManager:
                     "phase": "blocked", "error": "backup_deferred_equity_session",
                     "detail": "An existing PAPER trading session takes priority over optional large exports."
                 }, 429
-            _raw_size, error = self._size_and_budget(state_dir)
+            _raw_size, error = self._size_and_budget(state_dir,profile)
             if error:
                 code = 403 if error == "paper_only_required" else 429 if "budget" in error else 503
                 return {"phase": "blocked", "error": error}, code
             job_id = secrets.token_urlsafe(18)
             self.job = {
                 "id": job_id,
+                "profile":profile,
                 "phase": "building",
                 "started_utc": datetime.now(timezone.utc).isoformat(),
                 "started_monotonic": time.monotonic(),
                 "stage": "starting", "database": "", "database_pages_percent": None,
             }
-            threading.Thread(target=self._build, args=(job_id, state_dir),
+            threading.Thread(target=self._build, args=(job_id, state_dir, profile),
                              name="one-time-evidence-export", daemon=True).start()
             return self._snapshot(), 202
 
-    def status(self):
+    def status(self, profile='legacy'):
         with self.lock:
+            if self.job and self.job.get('profile','legacy')!=profile:
+                return {'phase':'idle'}
             if self.job and self.job["phase"] == "ready":
                 age = time.monotonic() - self.job.get("completed_monotonic", 0)
                 if age > READY_LIFETIME_SEC:
                     self._discard()
             return self._snapshot()
 
-    def begin_download(self, state_dir):
+    def begin_download(self, state_dir, profile='legacy'):
         with self.lock:
             job = self.job
-            if not job or job["phase"] != "ready":
+            if not job or job.get('profile','legacy')!=profile or job["phase"] != "ready":
                 return None, "backup_not_ready"
             if _backup_conflicts_with_us_stock_session():
                 return None, "backup_deferred_equity_session"
-            _raw_size, error = self._size_and_budget(state_dir)
+            _raw_size, error = self._size_and_budget(state_dir,profile)
             if error:
                 return None, error
             self.sent_reserved_bytes += max(_raw_size, int(job["size_bytes"]))
