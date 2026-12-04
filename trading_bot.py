@@ -1436,6 +1436,11 @@ def intelligence_from_status(st: Dict[str, Any]) -> Dict[str, Any]:
         "spread_bps": dbg.get("spread_bps"),
         "quote_age_sec": dbg.get("quote_age_sec"),
         "context_json": {"strategy": dbg.get("effective_strategy"), "router": dbg.get("router"),
+                         "forecast_horizon_min": dbg.get("forecast_horizon_min"),
+                         "probability_model": dbg.get("probability_model"),
+                         "target_probability_validated": dbg.get("target_probability_validated"),
+                         "quote_feed": dbg.get("research_quote_feed"), "bar_timeframe": dbg.get("research_bar_timeframe"),
+                         "quote_time": st.get("quote_time"),
                          "sector_confirmation": dbg.get("sector_confirmation"), "debug": dbg,
                          "bid": st.get("bid"), "ask": st.get("ask"), "action": st.get("action")},
     }
@@ -2246,7 +2251,8 @@ def main() -> None:
                             notes.append(f"Bars refresh failed: {e}")
 
                 mark_phase('stock_bars')
-                research.submit_periodic('capture_bars', 60, runtime_audit.capture_bars, {s: bars_cache.get_bars(s) for s in stocks}, cfg.stock_feed)
+                if state_disk['telemetry_allowed']:
+                    research.submit_periodic('capture_bars', 60, runtime_audit.capture_bars, {s: bars_cache.get_bars(s) for s in stocks}, cfg.stock_feed)
                 # Fetch quotes AFTER potentially slow history loads.
                 quotes_by_sym: Dict[str, Dict[str, Any]] = {}
                 quote_parts = chunk(stocks, quotes_batch_size)
@@ -2426,6 +2432,11 @@ def main() -> None:
                                 st["debug"].update({
                                     "prob_up_pct": pd.get("probability_up_pct"),
                                     "p_tp_before_sl_pct": pd.get("probability_tp_before_sl_pct"),
+                                    "forecast_horizon_min": pd.get("horizon_min"),
+                                    "probability_model": pd.get("probability_model"),
+                                    "target_probability_validated": pd.get("target_probability_validated"),
+                                    "research_quote_feed": stock_live_feed,
+                                    "research_bar_timeframe": timeframe,
                                     "ev_bps": pd.get("expected_value_bps"),
                                     "dynamic_tp_pct": pd.get("take_profit_pct"),
                                     "dynamic_sl_pct": pd.get("stop_loss_pct"),
@@ -2987,7 +2998,7 @@ def main() -> None:
                 for sym, row in analysis_rows.items():
                     st, pos, closes, effective_strategy, sig, intel, profit_plan, quote_is_stale_early = row
                     try:
-                        if champion_challenger_enabled and sig > 0 and st.get("price") and not quote_is_stale_early and profit_plan is not None:
+                        if state_disk['telemetry_allowed'] and champion_challenger_enabled and sig > 0 and st.get("price") and not quote_is_stale_early and profit_plan is not None:
                             try:
                                 _pd = profit_plan.to_dict()
                                 _sector = intel.get("sector_confirmation") or {"ok": True, "score": 0.0}
@@ -3199,6 +3210,11 @@ def main() -> None:
                                     st["debug"].update({
                                         "prob_up_pct": pd.get("probability_up_pct"),
                                         "p_tp_before_sl_pct": pd.get("probability_tp_before_sl_pct"),
+                                        "forecast_horizon_min": pd.get("horizon_min"),
+                                        "probability_model": pd.get("probability_model"),
+                                        "target_probability_validated": pd.get("target_probability_validated"),
+                                        "research_quote_feed": "alpaca_crypto_us",
+                                        "research_bar_timeframe": timeframe,
                                         "ev_bps": pd.get("expected_value_bps"),
                                         "dynamic_tp_pct": pd.get("take_profit_pct"),
                                         "dynamic_sl_pct": pd.get("stop_loss_pct"),
@@ -3234,7 +3250,7 @@ def main() -> None:
                             # Challengers only write observations; they cannot submit orders.
                             if champion_challenger_enabled and st.get("price") and not quote_is_stale:
                                 try:
-                                    if sig > 0 and profit_plan is not None:
+                                    if state_disk['telemetry_allowed'] and sig > 0 and profit_plan is not None:
                                         research.submit_periodic(("shadow", "CRYPTO", sym), shadow_log_interval_sec, shadow_lab.observe,
                                             observed_at=utc_now_iso(), symbol=sym, price=float(st["price"]), signal=int(sig or 0),
                                             intel=intel, plan=profit_plan.to_dict(),
@@ -3493,7 +3509,7 @@ def main() -> None:
 
             # V4.4 training journal: persist actionable WAIT/BUY/EXIT states periodically,
             # not only order submissions. This makes EV/score threshold analysis possible.
-            if intelligence_enabled and (time.time() - last_decision_snapshot_ts >= decision_log_interval_sec):
+            if state_disk['telemetry_allowed'] and intelligence_enabled and (time.time() - last_decision_snapshot_ts >= decision_log_interval_sec):
                 for _sym, _st in symbols_state.items():
                     try:
                         _action = str(_st.get("action") or "")
@@ -3604,6 +3620,7 @@ def main() -> None:
                 "order_audit": order_audit(flatten_orders(orders), pos_raw, time.time(), broker_fresh),
                 "cycle_duration_sec": round(time.time()-loop_start, 2),
                 "entry_diagnostics": {
+                    "bulk_telemetry_deferred": not state_disk['telemetry_allowed'],
                     "positive_signals": positive_signal_count,
                     "rank_audit": rank_audit,
                     "confirmation_audit": confirmation_audit,

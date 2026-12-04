@@ -13,6 +13,7 @@ from pathlib import Path
 
 from paper_research import SYMBOLS, RESEARCH_BARS, comparison, load_candles, load_long_history, save_long_history, clean_bars
 from research_calibration import calibration_review
+from decision_evidence import decision_evidence_review
 from resource_policy import disk_budget, small_research_allowed
 
 
@@ -184,7 +185,10 @@ def register_research(app, state_dir, read_json, same_origin):
                     spread_bps=spread,
                     slippage_bps=max(0, float(control.get('crypto_slippage_bps', 4))))
                 reports[symbol]['spread_assumption_bps'] = spread
+            evidence = (decision_evidence_review(root) if export_memory_status(reserve_mb=128)['allowed']
+                        else {'state':'MEMORY_DEFERRED','auto_promotion':False})
             data = {'paper': True, 'mode': 'RESEARCH_ONLY', 'auto_promotion': False,
+                    'decision_evidence': evidence,
                     'updated_at': datetime.now(timezone.utc).isoformat(), 'symbols': reports,
                     'storage_mode': 'full_history' if history_persisted else 'bounded_existing_history',
                     'history_persisted': history_persisted,
@@ -205,6 +209,11 @@ def register_research(app, state_dir, read_json, same_origin):
                 tmp.unlink(missing_ok=True)
             state['error'] = ''
             print('PAPER_RESEARCH_STORAGE_MODE ' + data['storage_mode'], flush=True)
+            print('PAPER_DECISION_EVIDENCE ' + json.dumps({
+                'state':evidence.get('state'), 'recorded_rows':evidence.get('recorded_rows'),
+                'sample_capped':evidence.get('sample_capped'), 'markets':evidence.get('markets',{}),
+                'barrier_ceiling':evidence.get('barrier_ceiling',{})
+            },sort_keys=True),flush=True)
             print('PAPER_RESEARCH_COMPLETE ' + json.dumps({s: {'bars': reports[s]['bars'], 'selection': reports[s]['selection']['state']} for s in SYMBOLS}), flush=True)
         except Exception as exc:
             state['error'] = type(exc).__name__
