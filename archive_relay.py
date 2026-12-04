@@ -1,0 +1,146 @@
+"""GitHub OIDC authenticated, encrypted-only, read-only archive relay."""
+import functools
+import json
+import re
+import time
+from pathlib import Path
+
+ISSUER='https://token.actions.githubusercontent.com'
+AUDIENCE='tradingbot-paper-archive-v1'
+REPO='aikongen2026/Trading-remote'
+REPO_ID='1404567251'
+WORKFLOW=REPO+'/.github/workflows/automatic-onedrive-archive.yml@refs/heads/main'
+PATHS=frozenset('/api/archive-relay/'+p for p in ('start','status','download','receipt'))
+RECEIPT='archive_relay_receipt.json'
+ATTEMPT='archive_relay_attempt.json'
+PROFILE='encrypted'
+INTERVAL=72*3600
+
+@functools.lru_cache(maxsize=1)
+def jwks():
+    import jwt
+    return jwt.PyJWKClient(ISSUER+'/.well-known/jwks',cache_keys=True,max_cached_keys=4,timeout=5)
+
+def claims_allowed(claims):
+    return (claims.get('repository')==REPO and str(claims.get('repository_id'))==REPO_ID
+            and claims.get('ref')=='refs/heads/main' and claims.get('workflow_ref')==WORKFLOW
+            and claims.get('event_name') in ('schedule','workflow_dispatch','push')
+            and claims.get('runner_environment')=='github-hosted'
+            and claims.get('sub')=='repo:'+REPO+':ref:refs/heads/main')
+
+def authorized(header):
+    if not isinstance(header,str) or not header.startswith('Bearer ') or len(header)>12000:
+        return False
+    try:
+        import jwt
+        token=header[7:]
+        if jwt.get_unverified_header(token).get('alg')!='RS256': return False
+        key=jwks().get_signing_key_from_jwt(token)
+        claims=jwt.decode(token,key.key,algorithms=['RS256'],audience=AUDIENCE,issuer=ISSUER,
+                          options={'require':['exp','iat','nbf','sub','iss','aud']},leeway=15)
+        return claims_allowed(claims)
+    except Exception:
+        return False
+
+def read_record(root,name):
+    try:
+        with (Path(root)/name).open('rb') as f:
+            raw=f.read(8193)
+        return json.loads(raw) if len(raw)<=8192 else {}
+    except (OSError,ValueError): return {}
+
+def save_record(root,name,data):
+    p=Path(root)/name;tmp=p.with_suffix('.tmp')
+    try:
+        tmp.write_text(json.dumps(data,sort_keys=True,separators=(',',':')),encoding='utf-8')
+        tmp.replace(p)
+    finally: tmp.unlink(missing_ok=True)
+
+def relay_status(root):
+    return {'last_transfer':read_record(root,RECEIPT),
+            'last_attempt':read_record(root,ATTEMPT),
+            'remote_readback_verified':False,'retention_deletion_authorized':False,
+            'transport':'GITHUB_OIDC_ENCRYPTED_ONEDRIVE'}
+
+def register(app,state_dir):
+    from flask import request,jsonify,Response
+    from evidence_backup_jobs import BACKUP_JOBS
+    from archive_crypto import encrypt_stream
+    from werkzeug.wsgi import ClosingIterator
+    root=Path(state_dir)
+
+    def paper():
+        import os
+        return os.getenv('ALPACA_PAPER','true').strip().lower() in ('true','1','yes','on')
+
+    def reply(data,code=200):
+        res=jsonify(data);res.status_code=code
+        res.headers['Cache-Control']='no-store, private'
+        return res
+
+    def guard():
+        if not authorized(request.headers.get('Authorization','')):
+            return reply({'error':'relay_identity_required'},401)
+        if not paper(): return reply({'error':'paper_only_required'},403)
+        return None
+
+    @app.post('/api/archive-relay/start')
+    def relay_start():
+        blocked=guard()
+        if blocked is not None: return blocked
+        with BACKUP_JOBS.lock:
+            current=BACKUP_JOBS.status(profile=PROFILE)
+            if current.get('phase') in ('building','ready','downloading'):
+                return reply(current,202)
+            last=read_record(root,RECEIPT)
+            if time.time()-last.get('at',0)<INTERVAL:
+                return reply({'phase':'deferred','error':'archive_interval'},429)
+            attempt=read_record(root,ATTEMPT)
+            if time.time()-attempt.get('at',0)<6*3600:
+                return reply({'phase':'deferred','error':'archive_attempt_cooldown'},429)
+            status,code=BACKUP_JOBS.start(root,profile=PROFILE)
+            if status.get('phase') in ('building','ready'):
+                save_record(root,ATTEMPT,{'at':time.time(),'job_id':status['id'],'state':'STARTED'})
+            return reply(status,code)
+
+    @app.get('/api/archive-relay/status')
+    def relay_poll():
+        blocked=guard()
+        if blocked is not None: return blocked
+        return reply(BACKUP_JOBS.status(profile=PROFILE))
+
+    @app.get('/api/archive-relay/download')
+    def relay_download():
+        blocked=guard()
+        if blocked is not None: return blocked
+        if request.method!='GET': return reply({'error':'method'},405)
+        job,error=BACKUP_JOBS.begin_download(root,profile=PROFILE)
+        if error: return reply({'error':error},429 if 'budget' in error else 503)
+        try:
+            stream=encrypt_stream(job['handle'],job['zip_sha256'])
+            res=Response(stream,mimetype='application/octet-stream',direct_passthrough=True)
+            res.headers['Cache-Control']='no-store, private'
+            res.headers['X-Content-Type-Options']='nosniff'
+            res.response=ClosingIterator(res.response,lambda:BACKUP_JOBS.finish_download(job['job_id']))
+            return res
+        except Exception:
+            BACKUP_JOBS.finish_download(job['job_id'])
+            return reply({'error':'encryption_failed'},500)
+
+    @app.post('/api/archive-relay/receipt')
+    def relay_receipt():
+        blocked=guard()
+        if blocked is not None: return blocked
+        body=request.get_json(silent=True)
+        if not isinstance(body,dict): return reply({'error':'receipt_invalid'},400)
+        name=body.get('name');digest=body.get('sha256');size=body.get('bytes');job=body.get('job_id')
+        if (not isinstance(name,str) or not re.fullmatch(r'Tradingbot_Evidence_\d{8}T\d{6}Z_[a-f0-9]{12}\.trbk',name)
+                or not isinstance(digest,str) or not re.fullmatch(r'[a-f0-9]{64}',digest)
+                or digest[:12] not in name or type(size) is not int or not 0<size<=2*1024**3
+                or body.get('state') not in ('UPLOAD_UI_CONFIRMED','UPLOAD_UI_UNCERTAIN')
+                or not isinstance(job,str) or job!=read_record(root,ATTEMPT).get('job_id')):
+            return reply({'error':'receipt_invalid'},400)
+        save_record(root,RECEIPT,{'at':time.time(),'name':name,'sha256_ciphertext':digest,'bytes':size,
+                    'state':body['state'],'job_id':job,'remote_readback_verified':False,
+                    'retention_deletion_authorized':False})
+        return reply({'ok':True,'remote_readback_verified':False})

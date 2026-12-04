@@ -237,7 +237,9 @@ def register_research(app, state_dir, read_json, same_origin):
             results.pop('ai_error',None)
         return jsonify({'paper': True, 'busy': state['busy'], 'error': state['error'],
                         'results': results, 'realized_review': review_cache['data'],
-                        'ai_supervisor':read_ai_json(root/SUPERVISOR,32*1024)})
+                        'ai_supervisor':read_ai_json(root/SUPERVISOR,32*1024),
+                        'storage_measurement':disk_budget(root,refresh=True),
+                        'archive_relay':__import__('archive_relay').relay_status(root)})
 
     @app.post('/api/research/run')
     def research_run():
