@@ -1,0 +1,25 @@
+name: OneDrive request probe
+on:
+  push:
+    branches:
+      - research/onedrive-file-request-probe
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'playwright==1.56.0'
+      - run: python -m playwright install --with-deps chromium
+      - run: python scripts/onedrive_request_probe.py --fixture
+      - name: Upload one harmless test file
+        env:
+          ONEDRIVE_REQUEST_URL: ${{ secrets.ONEDRIVE_REQUEST_URL }}
+        run: python scripts/onedrive_request_probe.py
