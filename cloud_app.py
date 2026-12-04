@@ -281,6 +281,8 @@ def memory_monitor() -> None:
     from memory_maintenance import MemoryMaintenance
     import json
     maintenance = MemoryMaintenance(trading_bot.STATE_DIR)
+    from trading_intelligence_v6 import supervise
+    last_ai_review=0.0
     print('MEMORY_MAINTENANCE_SCHEDULE ' + json.dumps(maintenance.schedule(), sort_keys=True), flush=True)
     while not STOP_EVENT.wait(60):
         print('MEMORY_RUNTIME ' + json.dumps(memory_snapshot(), sort_keys=True), flush=True)
@@ -290,6 +292,16 @@ def memory_monitor() -> None:
                 print('MEMORY_MAINTENANCE ' + json.dumps(event, sort_keys=True), flush=True)
         except Exception as exc:
             print('MEMORY_MAINTENANCE_ERROR ' + type(exc).__name__, flush=True)
+        if time.monotonic()-last_ai_review>=600 or not last_ai_review:
+            last_ai_review=time.monotonic()
+            try:
+                cfg=trading_bot.load_cfg()
+                if cfg.paper is True and cfg.trading_base.rstrip('/')=='https://paper-api.alpaca.markets':
+                    ai=supervise(trading_bot.STATE_DIR)
+                    if ai:
+                        print('TRADING_AI_V6_REVIEW '+json.dumps(ai,sort_keys=True),flush=True)
+            except Exception as exc:
+                print('TRADING_AI_V6_REVIEW_DEFERRED '+type(exc).__name__,flush=True)
         if MARKET_DISCOVERY is not None:
             try:
                 summary = MARKET_DISCOVERY.status()

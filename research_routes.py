@@ -14,6 +14,7 @@ from pathlib import Path
 from paper_research import SYMBOLS, RESEARCH_BARS, comparison, load_candles, load_long_history, save_long_history, clean_bars
 from research_calibration import calibration_review
 from decision_evidence import decision_evidence_review
+from trading_intelligence_v6 import train as train_ai, summary as ai_summary, read_json as read_ai_json, SUPERVISOR
 from resource_policy import disk_budget, small_research_allowed
 
 
@@ -194,6 +195,20 @@ def register_research(app, state_dir, read_json, same_origin):
                     'history_persisted': history_persisted,
                     'edge_diagnostics': edge_diagnostics(root), 'calibration_review': calibration_review(root),
                     'storage_budget': disk_budget(root, refresh=True)}
+            prior = read_results()
+            # Train inside the existing heavy-work lock; never duplicate the loaded history.
+            try:
+                def ai_memory_ok():
+                    guard=export_memory_status(reserve_mb=192)
+                    raw=guard.get('cgroup_raw_headroom_bytes')
+                    return guard['allowed'] and (raw is None or raw>=128*1024*1024)
+                if not ai_memory_ok():
+                    raise RuntimeError('ai_memory_deferred')
+                data['trading_ai_v6']=train_ai(root,history,reports,prior,memory_ok=ai_memory_ok)
+            except Exception as exc:
+                data['trading_ai_v6']=prior.get('trading_ai_v6') or {}
+                data['ai_error']=type(exc).__name__
+                print('TRADING_AI_V6_DEFERRED '+type(exc).__name__,flush=True)
             raw = json.dumps(data, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
             if len(raw.encode()) > 256 * 1024:
                 raise ValueError('research_result_budget')
@@ -208,6 +223,8 @@ def register_research(app, state_dir, read_json, same_origin):
             finally:
                 tmp.unlink(missing_ok=True)
             state['error'] = ''
+            if data.get('trading_ai_v6') and not data.get('ai_error'):
+                print('TRADING_AI_V6_TRAINED '+json.dumps(ai_summary(data['trading_ai_v6']),sort_keys=True),flush=True)
             print('PAPER_RESEARCH_STORAGE_MODE ' + data['storage_mode'], flush=True)
             print('PAPER_DECISION_EVIDENCE ' + json.dumps({
                 'state':evidence.get('state'), 'recorded_rows':evidence.get('recorded_rows'),
@@ -230,7 +247,8 @@ def register_research(app, state_dir, read_json, same_origin):
         if time.monotonic() - review_cache['at'] > 60:
             review_cache.update(at=time.monotonic(), data=realized_review(root))
         return jsonify({'paper': True, 'busy': state['busy'], 'error': state['error'],
-                        'results': read_results(), 'realized_review': review_cache['data']})
+                        'results': read_results(), 'realized_review': review_cache['data'],
+                        'ai_supervisor':read_ai_json(root/SUPERVISOR,32*1024)})
 
     @app.post('/api/research/run')
     def research_run():

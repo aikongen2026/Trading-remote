@@ -25,7 +25,7 @@ jobs:
       - run: python -m unittest tests.test_market_discovery tests.test_market_discovery_integration tests.test_local_backup_export tests.test_storage_inventory -v
       - run: python -m unittest tests.test_shared_news tests.test_news_source_reliability tests.test_global_intelligence_v5 -v
       - run: python -m unittest tests.test_analysis_jobs tests.test_memory_runtime tests.test_memory_maintenance tests.test_diagnostic_summary_cache tests.test_report_streaming tests.test_scheduled_backup_memory -v
-      - run: python -m unittest tests.test_evidence_backup_jobs tests.test_bounded_research_recovery tests.test_research_memory_gate tests.test_paper_research tests.test_decision_evidence tests.test_symbol_pnl -v
+      - run: python -m unittest tests.test_evidence_backup_jobs tests.test_bounded_research_recovery tests.test_research_memory_gate tests.test_paper_research tests.test_decision_evidence tests.test_trading_intelligence_v6 tests.test_symbol_pnl -v
       - run: python -m unittest onedrive_backup_test -v
       - run: python -m unittest tests.test_onedrive_rclone -v
       - run: python -m unittest v414_test -v
