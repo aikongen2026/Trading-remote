@@ -13,7 +13,10 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION='trading-intelligence-v6.1'
+from ai_knowledge import metadata as knowledge_metadata, recommendations, library
+
+VERSION='trading-intelligence-v6.2'
+MODEL_FILE='trading_ai_models_v6.json'
 HORIZON=60
 EMBARGO=62*60
 SUPERVISOR='trading_ai_supervisor.json'
@@ -79,7 +82,7 @@ def knowledge(reports,prior):
         return {s:(items.get(s,{}).get('selection') or {}).get('state')
                 for s in ('BTC/USD','ETH/USD','SOL/USD')}
     return {'report':'docs/TRADING_KNOWLEDGE_AND_EVIDENCE.md','sha256':digest,
-            'report_available':digest is not None,'previous_report_at':prior.get('updated_at'),
+            'report_available':digest is not None,'library':knowledge_metadata(),'previous_report_at':prior.get('updated_at'),
             'previous_strategy_results':selection(prior.get('symbols') or {}),
             'current_strategy_results':selection(reports),
             'principles':['PAPER_ONLY','NO_ORDER_AUTHORITY','FROZEN_FEATURES','NO_LOOKAHEAD',
@@ -263,14 +266,16 @@ def fit(rows,features,target='net_mark'):
          'features':list(features),'model':None,'auto_promotion':False}
     if not rows: return out
     rows=sorted(rows,key=lambda r:r[0])
-    split=rows[int(.7*len(rows))][0]
+    policy=library()[0]['validation']
+    split=rows[int(policy['development_fraction']*len(rows))][0]
     dev=[r for r in rows if r[0]+EMBARGO<=split]
     hold=[r for r in rows if r[0]>=split]
     days=lambda rr:len({int(r[0]//86400) for r in rr})
     out.update(development=len(dev),holdout=len(hold),development_days=days(dev),
                holdout_days=days(hold),split_utc=iso(split),last_sample_utc=iso(rows[-1][0]),
                embargoed=len(rows)-len(dev)-len(hold))
-    if len(dev)<60 or len(hold)<30 or days(dev)<3 or days(hold)<2: return out
+    if (len(dev)<policy['minimum_development'] or len(hold)<policy['minimum_holdout'] or
+            days(dev)<policy['minimum_development_days'] or days(hold)<policy['minimum_holdout_days']): return out
     label=lambda r:int(r[2]>0) if target=='net_mark' else int(r[3]=='TARGET')
     y=[label(r) for r in dev];h=[label(r) for r in hold]
     if min(sum(y),len(y)-sum(y))<10 or min(sum(h),len(h)-sum(h))<5: return out
@@ -295,6 +300,8 @@ def fit(rows,features,target='net_mark'):
                baseline_brier=round(baseline,6),beats_baseline=score<baseline,
                high_score_count=len(selected),
                high_score_mean_net_mark_bps=round(stats.mean(selected),3) if selected else None,
+               high_score_cost_stress_bps={str(extra):round(stats.mean(selected)-extra,3) if selected else None
+                                           for extra in policy['cost_stress_bps']},
                note='Exploratory rolling holdout; no prospective validation or execution-profit claim.')
     return out
 
@@ -347,7 +354,7 @@ def supervise(root,now=None):
     if status.get('paper') is not True or status.get('auth_ok') is not True or updated is None or not -2<=now-updated<=90:
         return None
     report=read_json(root/'paper_research_results.json')
-    ai=report.get('trading_ai_v6') or {}
+    ai=read_json(root/MODEL_FILE,64*1024) or report.get('trading_ai_v6') or {}
     d=status.get('entry_diagnostics') or {}
     mem=memory_snapshot();disk=disk_budget(root,refresh=True)
     alerts=[]
@@ -375,6 +382,7 @@ def supervise(root,now=None):
     result={'version':VERSION,'mode':'READ_ONLY_ADVISOR','asof':iso(now),
             'model_id':ai.get('model_id'),'trained_models':ai.get('trained_models',0),
             'signals':signals,'predictions':predictions,'alerts':alerts,
+            'knowledge':knowledge_metadata(),'recommendations':recommendations(alerts),
             'disk_remaining_mb':disk.get('remaining_mb'),'order_authority':False,
             'working_set_headroom_mb':round(mem['cgroup_working_set_headroom_bytes']/1048576,1)
             if mem.get('cgroup_working_set_headroom_bytes') is not None else None}

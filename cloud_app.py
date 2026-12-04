@@ -386,6 +386,22 @@ def research_worker():
             return
 
 
+def ai_training_scheduler():
+    from ai_training_worker import tick
+    import json
+    while not STOP_EVENT.wait(15):
+        try:
+            cfg=trading_bot.load_cfg()
+            if cfg.paper is True and cfg.trading_base.rstrip('/')=='https://paper-api.alpaca.markets':
+                event=tick(trading_bot.STATE_DIR)
+                if event['state']!='CURRENT':
+                    print('TRADING_AI_V6_TRAINING '+json.dumps(event,sort_keys=True),flush=True)
+        except Exception as exc:
+            print('TRADING_AI_V6_TRAINING_ERROR '+type(exc).__name__,flush=True)
+        if STOP_EVENT.wait(285):
+            return
+
+
 def main() -> None:
     from state_storage import StateBackup
 
@@ -419,6 +435,7 @@ def main() -> None:
     SAXO_SIM.start()
     start_engine()
     start_market_discovery()
+    threading.Thread(target=ai_training_scheduler, name="paper-ai-training", daemon=True).start()
     threading.Thread(target=research_worker, name="paper-research-scheduler", daemon=True).start()
     backup.start()
     # Custom Entra/Graph backup intentionally disabled: owner chose rclone.
