@@ -44,9 +44,9 @@ def encrypt_stream(source, expected_sha, public_key=None):
         raise ValueError('source_hash_mismatch')
     yield enc.finalize()+enc.tag
 
-def decrypt_file(source, destination, private_key):
+def decrypt_file(source, destination, private_key, password=None):
     hashes,serialization,padding,rsa,Cipher,algorithms,modes=_primitives()
-    priv=serialization.load_pem_private_key(Path(private_key).read_bytes(),password=None)
+    priv=serialization.load_pem_private_key(Path(private_key).read_bytes(),password=password)
     dest=Path(destination)
     if dest.exists(): raise FileExistsError('destination_exists')
     pending=dest.with_suffix(dest.suffix+'.partial')

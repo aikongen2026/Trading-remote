@@ -14,6 +14,21 @@ class RelayTests(unittest.TestCase):
         from archive_crypto import configured_public_key
         with patch.dict('os.environ',{'TRADINGBOT_ARCHIVE_RECOVERY_PUBLIC_KEY':''}):
             with self.assertRaises(ValueError): configured_public_key()
+    def test_owner_encrypted_key_generation_and_recovery(self):
+        from scripts.create_archive_recovery_key import create
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);password=b'synthetic password fixture only'
+            pub=create(root,password)
+            private=root/'archive-recovery-private.pem'
+            self.assertIn(b'ENCRYPTED PRIVATE KEY',private.read_bytes())
+            self.assertIn(b'BEGIN PUBLIC KEY',pub.read_bytes())
+            data=b'fixture only';digest=hashlib.sha256(data).hexdigest()
+            enc=root/'archive';enc.write_bytes(b''.join(encrypt_stream(io.BytesIO(data),digest,pub.read_bytes())))
+            with self.assertRaises(ValueError):decrypt_file(enc,root/'bad',private,password=b'wrong')
+            self.assertFalse((root/'bad').exists())
+            self.assertEqual(decrypt_file(enc,root/'restored',private,password=password),digest)
+            self.assertEqual((root/'restored').read_bytes(),data)
+            with self.assertRaises(FileExistsError):create(root,password)
     def test_claim_scope(self):
         c={'repository':REPO,'repository_id':REPO_ID,'ref':'refs/heads/main','workflow_ref':WORKFLOW,
            'event_name':'schedule','runner_environment':'github-hosted','sub':'repo:'+REPO+':ref:refs/heads/main'}
