@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "2026-12-04.2",
+  "version": "2026-12-04.3",
   "scope": "PUBLIC_RESEARCH_ONLY",
   "order_authority": false,
   "auto_promotion": false,
@@ -123,6 +123,111 @@
       "principle": "Unique client order ID and trade updates support reconciliation; outstanding buys consume buying power.",
       "topic": "execution",
       "evidence": "Provider contract, reviewed 2026-12-04"
+    },
+    {
+      "id": "freqai_age",
+      "url": "https://www.freqtrade.io/en/stable/freqai-running/",
+      "evidence": "Open framework documentation",
+      "principle": "Track the age of each model independently; retraining frequency alone does not guarantee a recent model.",
+      "topic": "model_freshness"
+    },
+    {
+      "id": "freqai_support",
+      "url": "https://www.freqtrade.io/en/stable/freqai-feature-engineering/",
+      "evidence": "Open framework documentation",
+      "principle": "Detect observations outside training support; a high score in an unfamiliar region is unreliable. Use a cheap marginal-distance diagnostic here, not their full DI.",
+      "topic": "model_support"
+    },
+    {
+      "id": "freqai_lookahead",
+      "url": "https://www.freqtrade.io/en/stable/lookahead-analysis/",
+      "evidence": "Open framework documentation",
+      "principle": "Compare features and signals calculated on full history against prefixes that end at the decision time; future-informed features invalidate results.",
+      "topic": "validation"
+    },
+    {
+      "id": "freqai_warmup",
+      "url": "https://www.freqtrade.io/en/stable/recursive-analysis/",
+      "evidence": "Open framework documentation",
+      "principle": "Compare indicators using different lengths of historical warm-up; limited runtime history can change recursive indicators.",
+      "topic": "data_quality"
+    },
+    {
+      "id": "lean_fills",
+      "url": "https://www.quantconnect.com/docs/v2/writing-algorithms/reality-modeling/key-concepts",
+      "evidence": "Open framework documentation",
+      "principle": "Model execution, slippage, fees, buying power and settlement separately. No assumption that a touch of a limit guarantees a fill.",
+      "topic": "execution"
+    },
+    {
+      "id": "nautilus_reconcile",
+      "url": "https://nautilustrader.io/docs/latest/concepts/execution/reconciliation/",
+      "evidence": "Open framework documentation",
+      "principle": "Reconcile local order and position state against venue reports, including unknown outcomes after network failures.",
+      "topic": "execution"
+    },
+    {
+      "id": "qlib_workflow",
+      "url": "https://github.com/microsoft/qlib/blob/main/docs/introduction/introduction.rst",
+      "evidence": "Open framework documentation",
+      "principle": "Separate forecast models, portfolio or order decisions, execution environments and performance analysis.",
+      "topic": "architecture"
+    },
+    {
+      "id": "finrl_pipeline",
+      "url": "https://github.com/AI4Finance-Foundation/FinRL/blob/master/docs/source/finrl_meta/overview.rst",
+      "evidence": "Open research framework documentation",
+      "principle": "Separate development, validation and trading periods; benchmark agents with common environments.",
+      "topic": "validation"
+    },
+    {
+      "id": "finrl_modular",
+      "url": "https://github.com/AI4Finance-Foundation/FinRL-Trading",
+      "evidence": "Open framework documentation",
+      "principle": "Separate candidate selection, allocation, timing and risk overlay. Do not use advertised architecture as profitability evidence.",
+      "topic": "architecture"
+    },
+    {
+      "id": "hummingbot",
+      "url": "https://hummingbot.org/docs/",
+      "evidence": "Open framework documentation",
+      "principle": "Modular trading and market-making infrastructure is useful for execution design, not proof of return or permission for new exchanges.",
+      "topic": "execution"
+    },
+    {
+      "id": "ml_asset_pricing",
+      "url": "https://doi.org/10.1093/rfs/hhaa009",
+      "evidence": "Peer reviewed; monthly US stock returns 1957-2016",
+      "principle": "Study finds nonlinear interactions among momentum, liquidity and volatility useful in monthly asset pricing; no proof of intraday returns.",
+      "topic": "strategy"
+    },
+    {
+      "id": "liquidity_reversal",
+      "url": "https://www.nber.org/papers/w17653",
+      "evidence": "Academic working paper; equity liquidity provision",
+      "principle": "Short-term reversals and liquidity conditions vary with market stress. Test reversal by spread and volatility; do not assume free arbitrage.",
+      "topic": "regime"
+    },
+    {
+      "id": "media_sentiment",
+      "url": "https://business.columbia.edu/faculty/research/giving-content-investor-sentiment-role-media-stock-market",
+      "evidence": "Peer reviewed; daily newspaper sentiment",
+      "principle": "Historical news pessimism related to price pressure followed by reversal; tone alone does not establish today's direction.",
+      "topic": "news"
+    },
+    {
+      "id": "volatility_managed",
+      "url": "https://www.nber.org/papers/w22208",
+      "evidence": "Academic paper; factor portfolios",
+      "principle": "Volatility-conditioned risk reduction is a research hypothesis, not authorization to increase leverage or risk in calm markets.",
+      "topic": "risk"
+    },
+    {
+      "id": "execution_costs",
+      "url": "https://www.aqr.com/Insights/Research/Working-Paper/Trading-Costs",
+      "evidence": "Institutional empirical research; large trade dataset",
+      "principle": "Execution costs vary by instruments, size, market and time. Use own verified costs and stress tests rather than transplant institutional estimates.",
+      "topic": "costs"
     }
   ],
   "rules": [
@@ -256,6 +361,91 @@
       ],
       "trigger": "ALWAYS",
       "action": "Report missing feature counts by market; retain actually observed zero values where defined. Do not manufacture features for earlier snapshots."
+    },
+    {
+      "id": "MODEL_AGE_AND_SUPPORT",
+      "sources": [
+        "freqai_age",
+        "freqai_support"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Report age and marginal standardized-distance warnings; evaluate confidence and coverage separately. Never replace the frozen prospective trial."
+    },
+    {
+      "id": "PAYOFF_AWARE_RESEARCH",
+      "sources": [
+        "lean_fills",
+        "execution_costs",
+        "overfit"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Estimate mean gains/losses on development observations only. Compare fixed 60% probability with a conservative payoff threshold after extra 25 bp and support warnings on the same holdout. No promotion."
+    },
+    {
+      "id": "PREFIX_AND_WARMUP",
+      "sources": [
+        "freqai_lookahead",
+        "freqai_warmup"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Test indicators on decision-time prefixes and different warm-up histories; no future candles or revised historical values in earlier decisions."
+    },
+    {
+      "id": "MATCHED_EXECUTION",
+      "sources": [
+        "lean_fills",
+        "nautilus_reconcile",
+        "paper"
+      ],
+      "trigger": "PNL_NOT_VERIFIED",
+      "action": "Separate simulated reference marks, fills, order states and actual fees. Account for unknown outcomes after reconnect; never resubmit merely because a response was lost."
+    },
+    {
+      "id": "MODULAR_AGENT",
+      "sources": [
+        "qlib_workflow",
+        "finrl_modular",
+        "finrl_pipeline"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Keep ranking, timing, execution and risk independent. Compare challenger under same portfolio constraints and independent evaluation periods."
+    },
+    {
+      "id": "REGIME_LIQUIDITY",
+      "sources": [
+        "liquidity_reversal",
+        "volatility_managed",
+        "ml_asset_pricing"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Evaluate trend and reversal separately by spread and volatility. Longer-horizon research cannot prove a minute-level strategy. No risk increase."
+    },
+    {
+      "id": "NEWS_EVENT_REPLAY",
+      "sources": [
+        "media_sentiment",
+        "fomc"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Separate original publication, receipt and revision time; compare market reaction and later reversal by event window, not headline sentiment alone."
+    },
+    {
+      "id": "ORDERBOOK_RESEARCH",
+      "sources": [
+        "hummingbot",
+        "lean_fills"
+      ],
+      "trigger": "NO_MODEL_BEATS_BASELINE",
+      "action": "Research fill uncertainty, adverse selection and quoted liquidity before any market-making strategy. Do not add exchanges or real orders."
+    },
+    {
+      "id": "LOW_COMPLEXITY_FIRST",
+      "sources": [
+        "ml_asset_pricing",
+        "finrl_pipeline"
+      ],
+      "trigger": "ALWAYS",
+      "action": "Compare compact linear and nonlinear candidates with common data. No heavy deep-learning package on the 512 MiB service without resource evidence."
     }
   ],
   "validation": {
