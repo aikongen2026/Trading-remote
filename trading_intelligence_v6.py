@@ -1,0 +1,382 @@
+"""Bounded, CPU-only PAPER learning. No broker or execution interface."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import sqlite3
+import statistics as stats
+import time
+from collections import Counter
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+
+VERSION='trading-intelligence-v6.1'
+HORIZON=60
+EMBARGO=62*60
+SUPERVISOR='trading_ai_supervisor.json'
+JFEATURES=('technical','mtf','relative','news','regime','global_risk','composite','spread_bps','estimated_cost_bps')
+CFEATURES=('return_5m_bps','return_15m_bps','return_60m_bps','volatility_bps','range_position','relative_volume','stop_bps','target_bps','cost_bps')
+STOCKS=('SPY','QQQ','IWM','AAPL','MSFT','NVDA','XLE','XLF')
+DOC=Path(__file__).resolve().parent/'docs'/'TRADING_KNOWLEDGE_AND_EVIDENCE.md'
+
+
+def num(x):
+    try:
+        if x is None or isinstance(x,bool): return None
+        x=float(x)
+        return x if math.isfinite(x) else None
+    except (ValueError,TypeError,OverflowError):
+        return None
+
+
+def epoch(x):
+    try:
+        if isinstance(x,(int,float)) and not isinstance(x,bool): return num(x)
+        d=datetime.fromisoformat(str(x).replace('Z','+00:00'))
+        return d.timestamp() if d.tzinfo is not None else None
+    except (ValueError,TypeError,OverflowError,OSError): return None
+
+
+def iso(t):
+    return datetime.fromtimestamp(t,timezone.utc).isoformat()
+
+
+def read_json(path,limit=256*1024):
+    try:
+        with Path(path).open('rb') as f: raw=f.read(limit+1)
+        if len(raw)>limit: return {}
+        out=json.loads(raw)
+        return out if isinstance(out,dict) else {}
+    except (OSError,ValueError,TypeError): return {}
+
+
+def write_summary(path,data):
+    raw=json.dumps(data,sort_keys=True,allow_nan=False,separators=(',',':')).encode()
+    if len(raw)>32*1024: raise ValueError('supervisor_size')
+    tmp=path.with_suffix('.tmp')
+    try:
+        tmp.write_bytes(raw)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def knowledge(reports,prior):
+    """Curated executable principles from the reviewed research document.
+    
+    Read its fingerprint, not arbitrary instructions from a document or news.
+    Actual report selections and prior results are contextual evidence only.
+    """
+    try:
+        with DOC.open('rb') as f: raw=f.read(65537)
+        digest=hashlib.sha256(raw).hexdigest() if len(raw)<=65536 else None
+    except OSError:
+        digest=None
+    def selection(items):
+        return {s:(items.get(s,{}).get('selection') or {}).get('state')
+                for s in ('BTC/USD','ETH/USD','SOL/USD')}
+    return {'report':'docs/TRADING_KNOWLEDGE_AND_EVIDENCE.md','sha256':digest,
+            'report_available':digest is not None,'previous_report_at':prior.get('updated_at'),
+            'previous_strategy_results':selection(prior.get('symbols') or {}),
+            'current_strategy_results':selection(reports),
+            'principles':['PAPER_ONLY','NO_ORDER_AUTHORITY','FROZEN_FEATURES','NO_LOOKAHEAD',
+                          'CHRONOLOGICAL_SPLIT','NONOVERLAP','COST_ADJUSTED_MARKS',
+                          'SEPARATE_TARGET_STOP_TIMEOUT','BASELINE_REQUIRED',
+                          'MISSING_DATA_NOT_ZERO','NO_AUTOMATIC_PROMOTION'],
+            'note':'Reviewed report translated into fixed algorithms; not a language model or raw PDF training.'}
+
+
+def readonly(path,deadline):
+    db=sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro',uri=True,timeout=1)
+    try:
+        db.row_factory=sqlite3.Row
+        db.execute('PRAGMA query_only=ON')
+        db.execute('PRAGMA cache_size=-2048')
+        db.execute('PRAGMA mmap_size=0')
+        db.set_progress_handler(lambda:int(time.monotonic()>deadline),1000)
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def journal_samples(root,now,time_budget=8):
+    """Sample ID windows across the journal, independently of outcome."""
+    path=Path(root)/'learning_v3.sqlite'
+    groups={'STOCK':[],'CRYPTO':[]}
+    meta={'state':'UNAVAILABLE','source':'learning_v3.sqlite','rows':0,'windows_read':0,'windows_planned':0,'partial':False}
+    if not path.is_file(): return groups,meta
+    rows=[]
+    deadline=time.monotonic()+time_budget
+    try:
+        with closing(readonly(path,deadline)) as db:
+            lo=db.execute('SELECT min(id) FROM decisions').fetchone()[0]
+            hi=db.execute('SELECT max(id) FROM decisions').fetchone()[0]
+            if lo is None: return groups,{**meta,'state':'EMPTY'}
+            width=384
+            n=min(16,max(1,math.ceil((hi-lo+1)/width)))
+            anchors=sorted({round(hi-(hi-lo)*i/max(n-1,1)) for i in range(n)},reverse=True)
+            meta['windows_planned']=len(anchors)
+            for anchor in anchors:
+                if time.monotonic()>deadline: break
+                part=db.execute('''SELECT id,substr(ts,1,80) AS ts,substr(symbol,1,40) AS symbol,
+                    substr(market,1,10) AS market,signal,price,position_qty,
+                    substr(event_type,1,20) AS event_type,quote_age_sec,
+                    technical,mtf,relative,news,regime,global_risk,composite,
+                    spread_bps,estimated_cost_bps,outcome_60m
+                    FROM decisions WHERE id BETWEEN ? AND ? ORDER BY id''',
+                    (max(lo,anchor-width+1),anchor)).fetchall()
+                rows.extend(part);meta['windows_read']+=1
+            meta['state']='SAMPLED'
+    except (sqlite3.Error,OSError,ValueError) as exc:
+        meta.update(state='PARTIAL' if rows else 'UNAVAILABLE',partial=True,error_type=type(exc).__name__)
+    meta['partial']=meta['partial'] or meta['windows_read']<meta['windows_planned']
+    unique={r['id']:r for r in rows}
+    meta['rows']=len(unique)
+    counts={m:Counter() for m in groups};ordered=[]
+    for r in unique.values():
+        m=r['market']
+        if m not in groups: continue
+        c=counts[m];c['raw']+=1
+        t=epoch(r['ts']);age=num(r['quote_age_sec']);q=num(r['position_qty'])
+        cost=num(r['estimated_cost_bps']);price=num(r['price'])
+        symbol=str(r['symbol'] or '').upper().replace('/','')
+        if (t is None or not now-90*86400<=t<=now-EMBARGO or
+                age is None or not 0<=age<=20 or q is None or abs(q)>1e-9 or
+                price is None or price<=0 or cost is None or not 0<=cost<=2000 or
+                not re.fullmatch(r'[A-Z0-9._-]{1,30}',symbol) or
+                r['event_type']!='SNAPSHOT' or (num(r['signal']) or 0)<=0):
+            c['excluded']+=1;continue
+        x=[num(r[k]) for k in JFEATURES]
+        if any(v is None or abs(v)>1e5 for v in x):
+            c['missing_features']+=1;continue
+        ordered.append((t,r['id'],m,symbol,x,cost,r))
+    last={}
+    for t,_id,m,symbol,x,cost,r in sorted(ordered,key=lambda x:(x[0],x[1])):
+        key=(m,symbol)
+        if t-last.get(key,-math.inf)<EMBARGO:
+            counts[m]['overlap']+=1;continue
+        last[key]=t
+        counts[m]['selected']+=1
+        outcome=num(r['outcome_60m'])
+        if outcome is None or not -1<outcome<=10:
+            counts[m]['missing_label']+=1;continue
+        groups[m].append((t,x,outcome*10000-cost,None))
+    meta['markets']={m:dict(c) for m,c in counts.items()}
+    meta['note']='Sampled historical flat positive snapshots, including rejected signals; legacy provenance incomplete.'
+    return groups,meta
+
+
+def candle_examples(bars,cost):
+    """Disjoint 60m reference-price paths. No fabricated bars or fills."""
+    out=[];counts=Counter();last=-math.inf
+    for i in range(60,len(bars)-HORIZON):
+        t=bars[i]['t']+60
+        if t-last<EMBARGO: continue
+        w=bars[i-60:i+1]
+        if w[-1]['t']-w[0]['t']!=3600 or any(b['t']-a['t']!=60 for a,b in zip(w,w[1:])):
+            continue
+        entry=w[-1]['c']
+        ret=[math.log(b['c']/a['c']) for a,b in zip(w,w[1:])]
+        vol=stats.pstdev(ret)*math.sqrt(60)*10000
+        high=max(b['h'] for b in w);low=min(b['l'] for b in w)
+        volume=stats.mean(b['v'] for b in w[:-1])
+        stop=min(150.,max(30.,vol*.65))
+        target=min(300.,max(60.,stop*1.8,cost+20.))
+        x=[(entry/w[-6]['c']-1)*10000,(entry/w[-16]['c']-1)*10000,
+           (entry/w[0]['c']-1)*10000,vol,(entry-low)/max(high-low,1e-12),
+           min(20.,w[-1]['v']/volume) if volume>0 else 0.,stop,target,cost]
+        if any(not math.isfinite(v) or abs(v)>1e5 for v in x): continue
+        last=t;counts['selected']+=1
+        future=bars[i+1:i+HORIZON+1]
+        if future[-1]['t']-bars[i]['t']!=HORIZON*60 or any(b['t']-a['t']!=60 for a,b in zip(bars[i:i+HORIZON],future)):
+            counts['gap']+=1;continue
+        upper=entry*(1+target/10000);lower=entry*(1-stop/10000)
+        state='TIMEOUT'
+        for bar in future:
+            if bar['l']<=lower:
+                state='STOP';break
+            if bar['h']>=upper:
+                state='TARGET';break
+        counts[state]+=1
+        net=(future[-1]['c']/entry-1)*10000-cost
+        if math.isfinite(net): out.append((t,x,net,state))
+    return out,dict(counts)
+
+
+def stock_samples(root,now,time_budget=8):
+    from paper_research import clean_bars
+    from zoneinfo import ZoneInfo
+    path=Path(root)/'runtime_audit.sqlite'
+    meta={'source':'runtime_audit.sqlite/IEX','state':'UNAVAILABLE','symbols':{},'partial':False,'cost_assumption_bps':12}
+    out=[]
+    if not path.is_file(): return out,meta
+    deadline=time.monotonic()+time_budget
+    zone=ZoneInfo('America/New_York')
+    try:
+        with closing(readonly(path,deadline)) as db:
+            for symbol in STOCKS:
+                if time.monotonic()>deadline: break
+                raw=[]
+                for row in db.execute("""SELECT substr(payload,1,2048) FROM bars
+                         WHERE symbol=? AND feed='iex' ORDER BY ts DESC LIMIT 4800""",(symbol,)):
+                    try:
+                        b=json.loads(row[0])
+                        if isinstance(b,dict): raw.append(b)
+                    except (ValueError,TypeError): pass
+                clean=clean_bars(raw,now=now,limit=4800)
+                regular=[]
+                for b in clean:
+                    dt=datetime.fromtimestamp(b['t'],zone)
+                    if dt.weekday()<5 and 570<=dt.hour*60+dt.minute<960:
+                        regular.append(b)
+                rows,counts=candle_examples(regular,12.)
+                out.extend(rows)
+                meta['symbols'][symbol]={'bars':len(regular),**counts}
+            meta['state']='SAMPLED'
+    except (sqlite3.Error,OSError,ValueError) as exc:
+        meta.update(state='PARTIAL' if out else 'UNAVAILABLE',partial=True,error_type=type(exc).__name__)
+    meta['partial']=meta['partial'] or len(meta['symbols'])<len(STOCKS)
+    meta['note']='IEX, regular-hours contiguous paths only; historical revisions and corporate actions not independently verified.'
+    return out,meta
+
+
+def sigmoid(v):
+    return 1/(1+math.exp(-max(-35.,min(35.,v))))
+
+
+def norm(x,means,scales):
+    return [max(-5.,min(5.,(v-m)/s)) for v,m,s in zip(x,means,scales)]
+
+
+def predict(model,x):
+    z=norm(x,model['means'],model['scales'])
+    return sigmoid(model['bias']+sum(a*b for a,b in zip(z,model['weights'])))
+
+
+def fit(rows,features,target='net_mark'):
+    """Fixed L2-regularized logistic model, trained on earlier data only."""
+    out={'state':'INSUFFICIENT_EVIDENCE','target':target,'samples':len(rows),
+         'features':list(features),'model':None,'auto_promotion':False}
+    if not rows: return out
+    rows=sorted(rows,key=lambda r:r[0])
+    split=rows[int(.7*len(rows))][0]
+    dev=[r for r in rows if r[0]+EMBARGO<=split]
+    hold=[r for r in rows if r[0]>=split]
+    days=lambda rr:len({int(r[0]//86400) for r in rr})
+    out.update(development=len(dev),holdout=len(hold),development_days=days(dev),
+               holdout_days=days(hold),split_utc=iso(split),last_sample_utc=iso(rows[-1][0]),
+               embargoed=len(rows)-len(dev)-len(hold))
+    if len(dev)<60 or len(hold)<30 or days(dev)<3 or days(hold)<2: return out
+    label=lambda r:int(r[2]>0) if target=='net_mark' else int(r[3]=='TARGET')
+    y=[label(r) for r in dev];h=[label(r) for r in hold]
+    if min(sum(y),len(y)-sum(y))<10 or min(sum(h),len(h)-sum(h))<5: return out
+    d=len(features);means=[stats.mean(r[1][j] for r in dev) for j in range(d)]
+    scales=[max(1e-6,stats.pstdev(r[1][j] for r in dev)) for j in range(d)]
+    prior=sum(y)/len(y)
+    bias=math.log(prior/(1-prior));weights=[0.]*d
+    z=[norm(r[1],means,scales) for r in dev]
+    for _ in range(32):
+        grad=[0.]*d;gb=0.
+        for x,yy in zip(z,y):
+            e=sigmoid(bias+sum(a*b for a,b in zip(x,weights)))-yy;gb+=e
+            for j,v in enumerate(x):grad[j]+=e*v
+        bias-=.2*gb/len(y)
+        weights=[w-.2*(g/len(y)+.04*w) for w,g in zip(weights,grad)]
+    model={'means':means,'scales':scales,'weights':weights,'bias':bias}
+    p=[predict(model,r[1]) for r in hold]
+    score=stats.mean((a-b)**2 for a,b in zip(p,h))
+    baseline=stats.mean((prior-b)**2 for b in h)
+    selected=[r[2] for r,prob in zip(hold,p) if prob>=.6]
+    out.update(state='TRAINED_SHADOW',model=model,brier=round(score,6),
+               baseline_brier=round(baseline,6),beats_baseline=score<baseline,
+               high_score_count=len(selected),
+               high_score_mean_net_mark_bps=round(stats.mean(selected),3) if selected else None,
+               note='Exploratory rolling holdout; no prospective validation or execution-profit claim.')
+    return out
+
+
+def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True):
+    from paper_research import SYMBOLS,clean_bars,RESEARCH_BARS
+    now=time.time() if now is None else now
+    models={};sources={}
+    if not memory_ok(): raise RuntimeError('ai_memory_deferred')
+    journal,sources['decisions']=journal_samples(root,now)
+    for market,rows in journal.items():
+        models['decision_'+market.lower()]=fit(rows,JFEATURES)
+    del journal
+    if not memory_ok(): raise RuntimeError('ai_memory_deferred')
+    stock,sources['stock']=stock_samples(root,now)
+    models['price_stock']=fit(stock,CFEATURES)
+    models['target_stock']=fit(stock,CFEATURES,'target_first')
+    del stock
+    crypto=[];meta={'source':'existing Alpaca crypto candles','symbols':{},'cost_assumption_bps':64}
+    for s in SYMBOLS:
+        if not memory_ok(): raise RuntimeError('ai_memory_deferred')
+        bars=clean_bars(history.get(s,[]),now=now,limit=RESEARCH_BARS)
+        rows,counts=candle_examples(bars,64.)
+        crypto.extend(rows)
+        meta['symbols'][s]={'bars':len(bars),'last_bar_utc':iso(bars[-1]['t']+60) if bars else None,**counts}
+    sources['crypto']=meta
+    models['price_crypto']=fit(crypto,CFEATURES)
+    models['target_crypto']=fit(crypto,CFEATURES,'target_first')
+    result={'version':VERSION,'mode':'PAPER_SHADOW_ONLY','asof':iso(now),
+            'models':models,'sources':sources,'knowledge':knowledge(reports,prior),
+            'auto_promotion':False,'order_authority':False,
+            'trained_models':sum(m['model'] is not None for m in models.values())}
+    result['model_id']=hashlib.sha256(json.dumps(models,sort_keys=True,allow_nan=False).encode()).hexdigest()[:16]
+    return result
+
+
+def summary(ai):
+    return {**{k:ai.get(k) for k in ('version','mode','asof','model_id','trained_models','sources','knowledge','auto_promotion','order_authority')},
+            'models':{k:{f:v for f,v in m.items() if f not in ('model','features')} for k,m in ai.get('models',{}).items()}}
+
+
+def supervise(root,now=None):
+    """Ten-minute read-only advisor; no decisions are sent to order engine."""
+    from memory_runtime import memory_snapshot
+    from resource_policy import disk_budget,small_research_allowed
+    now=time.time() if now is None else now
+    root=Path(root)
+    status=read_json(root/'status.json',2*1024*1024)
+    updated=epoch(status.get('last_update'))
+    if status.get('paper') is not True or status.get('auth_ok') is not True or updated is None or not -2<=now-updated<=90:
+        return None
+    report=read_json(root/'paper_research_results.json')
+    ai=report.get('trading_ai_v6') or {}
+    d=status.get('entry_diagnostics') or {}
+    mem=memory_snapshot();disk=disk_budget(root,refresh=True)
+    alerts=[]
+    if not disk.get('telemetry_allowed'): alerts.append('BULK_TELEMETRY_DEFERRED')
+    if (mem.get('cgroup_working_set_headroom_bytes') or 0)<128*1048576: alerts.append('LOW_OR_UNKNOWN_MEMORY')
+    if not ai.get('trained_models'): alerts.append('NO_TRAINED_MODEL')
+    if not any(m.get('beats_baseline') for m in ai.get('models',{}).values()): alerts.append('NO_MODEL_BEATS_BASELINE')
+    if (status.get('symbol_pnl') or {}).get('status')!='OK': alerts.append('PNL_NOT_VERIFIED')
+    predictions={m:{'scored':0,'above_60pct':0} for m in ('STOCK','CRYPTO')}
+    debug_fields=('technical_score','mtf_score','relative_strength','news_score','regime_score','global_risk','intel_score','spread_bps','estimated_rt_cost_bps')
+    for row in list((status.get('symbols') or {}).values())[:128]:
+        if not isinstance(row,dict): continue
+        m=row.get('market')
+        if m not in predictions: continue
+        model=(ai.get('models',{}).get('decision_'+m.lower()) or {}).get('model')
+        dbg=row.get('debug') or {};qt=epoch(row.get('quote_time'));age=num(dbg.get('quote_age_sec'));qty=num(row.get('pos_qty'))
+        if (not model or qty is None or abs(qty)>1e-9 or (num(row.get('signal')) or 0)<=0 or
+                qt is None or not -2<=now-qt<=20 or age is None or not 0<=age<=20): continue
+        x=[num(dbg.get(k)) for k in debug_fields]
+        if any(v is None or abs(v)>1e5 for v in x): continue
+        p=predict(model,x);predictions[m]['scored']+=1
+        predictions[m]['above_60pct']+=int(p>=.6)
+    signals={m:{k:((d.get('edge_admission') or {}).get(m) or {}).get(k)
+                for k in ('positive','planned','strict_pass','research_pass','total_pass')} for m in predictions}
+    result={'version':VERSION,'mode':'READ_ONLY_ADVISOR','asof':iso(now),
+            'model_id':ai.get('model_id'),'trained_models':ai.get('trained_models',0),
+            'signals':signals,'predictions':predictions,'alerts':alerts,
+            'disk_remaining_mb':disk.get('remaining_mb'),'order_authority':False,
+            'working_set_headroom_mb':round(mem['cgroup_working_set_headroom_bytes']/1048576,1)
+            if mem.get('cgroup_working_set_headroom_bytes') is not None else None}
+    if small_research_allowed(disk): write_summary(root/SUPERVISOR,result)
+    return result

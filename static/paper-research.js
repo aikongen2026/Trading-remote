@@ -100,6 +100,18 @@ function renderResearch(data) {
       if (evidence.last_eligible_utc) output.textContent += ' Siste egnet registrering: ' + evidence.last_eligible_utc + '.';
     }
   }
+  const ai=results.trading_ai_v6;
+  if (ai && ai.version) {
+    output.textContent += ' | Trading Intelligence V6: '+(ai.trained_models || 0)+' trenede skyggemodeller. '+(ai.asof || '')+'.';
+    for (const [name,m] of Object.entries(ai.models || {})) {
+      if (m.state !== 'TRAINED_SHADOW') continue;
+      output.textContent += ' '+name+': '+m.development+'/'+m.holdout+' utvikling/test; Brier '+m.brier+' mot '+m.baseline_brier+' referanse.';
+    }
+    if (ai.knowledge?.report_available) output.textContent += ' Læringsrapport koblet til.';
+  }
+  if (results.ai_error) output.textContent += ' Ny AI-trening utsatt; forrige modell beholdt.';
+  const sup=data.ai_supervisor;
+  if (sup?.asof) output.textContent += ' AI-kontroll '+sup.asof+'. '+(sup.alerts || []).join(', ')+'.';
   const d = results.edge_diagnostics;
   if (d) output.textContent += ' Kryptovurderinger med positiv beregnet nettofordel: ' + d.crypto_positive_net_ev + '/' + d.crypto_observations + (d.sample_limited ? ' (siste 10 000 loggrader).' : '.');
 }
