@@ -33,11 +33,17 @@ def disk_budget(state_dir, *, refresh=False):
                 used += p.stat().st_size
         except FileNotFoundError:
             continue  # atomic status/snapshot replacement raced the inventory
-    free = shutil.disk_usage(root).free
+    usage = shutil.disk_usage(root)
+    free = usage.free
     reserve = 96 * MIB
     remaining = max(0, min(cap - used, free - reserve))
     out = {'cap_mb': round(cap / MIB, 1), 'used_mb': round(used / MIB, 1),
            'remaining_mb': round(remaining / MIB, 1), 'reserve_mb': 96,
+           'physical_total_mb': round(usage.total / MIB, 1),
+           'physical_free_mb': round(free / MIB, 1),
+           'physical_headroom_mb': round(max(0, free - reserve) / MIB, 1),
+           'internal_headroom_mb': round(max(0, cap - used) / MIB, 1),
+           'small_research_allowed': remaining >= 24 * MIB,
            'telemetry_allowed': remaining > 96 * MIB,
            'telemetry_resume_threshold_mb': 96,
            'new_entries_blocked': remaining < 16 * MIB,
@@ -51,6 +57,16 @@ def telemetry_allowed(state_dir):
         return disk_budget(state_dir)['telemetry_allowed']
     except (OSError, ValueError):
         return False
+
+
+def small_research_allowed(budget):
+    """Bounded replace-only research caches; never permit journal growth.
+    
+    24 MiB admission preserves the existing 16 MiB entry guard plus
+    8 MiB for short-lived cache files and concurrent essential writes.
+    The physical 96 MiB reserve and the 850 MiB default cap are unchanged.
+    """
+    return budget.get('telemetry_allowed') is True or budget.get('small_research_allowed') is True
 
 
 def stream_quotes_first(symbols, intelligence, stale_sec, rest_fetch):

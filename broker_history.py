@@ -152,6 +152,8 @@ class BrokerHistory:
                             'window_days':report['window_days'], 'history_since':report['history_since'],
                             'currency':report['currency'], 'basis':report['basis'],
                             'reason':report['reason'], 'by_symbol':report['symbols'],
+                            'unscoped_activity_counts':report.get('unscoped_activity_counts', {}),
+                            'excess_symbols':report.get('excess_symbols', False),
                         }
             except Exception:
                 # Display accounting never interrupts the broker archive or
@@ -161,7 +163,8 @@ class BrokerHistory:
 
     def _pnl_unavailable(self, reason, status='UNAVAILABLE'):
         with self.lock:
-            self._symbol_pnl = {**self._symbol_pnl, 'status':status, 'reason':reason, 'by_symbol':{}}
+            self._symbol_pnl = {**self._symbol_pnl, 'status':status, 'reason':reason, 'by_symbol':{},
+                                'unscoped_activity_counts':{}, 'excess_symbols':False}
 
     def symbol_pnl_snapshot(self, now=None):
         """Cheap in-memory copy; no network or database read on dashboard poll."""
@@ -184,6 +187,8 @@ class BrokerHistory:
             rows = list(report['by_symbol'].values())
             amounts = [row['realized_gross_usd'] for row in rows if row.get('realized_state')=='OK' and row.get('realized_gross_usd') is not None]
             summary = {'status':report['status'], 'asof':report['asof'], 'reason':report['reason'],
+                       'unscoped_activity_counts':report.get('unscoped_activity_counts', {}),
+                       'excess_symbols':report.get('excess_symbols', False),
                        'window_days':7, 'basis':'FIFO_GROSS_USD', 'symbols':len(rows),
                        'closed_symbols':len(amounts), 'profitable_symbols':sum(value>0 for value in amounts),
                        'losing_symbols':sum(value<0 for value in amounts),

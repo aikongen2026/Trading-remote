@@ -60,6 +60,19 @@ def _file_hash(path, *, on_progress=None):
     return digest.hexdigest(), size
 
 
+def _bound_sqlite_cache(db):
+    # Large sequential checks should not retain hundreds of MiB in SQLite's
+    # private page cache or memory-map the entire evidence database.
+    db.execute('PRAGMA cache_size=-4096')
+    db.execute('PRAGMA mmap_size=0')
+    db.execute('PRAGMA temp_store=FILE')
+
+
+def _release_file_cache(path):
+    with open(path, 'rb') as stream:
+        _drop_read_cache(stream, 0, 0)
+
+
 def make_archive(state_dir, *, on_progress=None, max_seconds=None):
     """Return open temporary ZIP, sha256, manifest. Caller owns zip.close().
 
@@ -94,7 +107,9 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None):
                     try:
                         uri = "file:" + quote(source.resolve().as_posix(), safe="/") + "?mode=ro"
                         with closing(sqlite3.connect(uri, uri=True, timeout=15)) as src:
+                            _bound_sqlite_cache(src)
                             with closing(sqlite3.connect(str(temp_db), timeout=15)) as dst:
+                                _bound_sqlite_cache(dst)
                                 def on_pages(status, remaining, total):
                                     pulse("snapshot", name, max(0, total - remaining), total)
                                 src.backup(dst, pages=256, sleep=0.02, progress=on_pages)
@@ -102,13 +117,15 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None):
                         if temp_db.stat().st_size > MAX_EVIDENCE_DB_BYTES:
                             raise EvidenceArchiveError("EVIDENCE_DATABASE_TOO_LARGE")
                         with closing(sqlite3.connect(str(temp_db), timeout=15)) as check:
+                            _bound_sqlite_cache(check)
                             integrity = check.execute("PRAGMA integrity_check").fetchone()
                             if not integrity or integrity[0] != "ok":
                                 raise EvidenceArchiveError("EVIDENCE_DATABASE_INVALID")
                     except sqlite3.Error as exc:
                         raise EvidenceArchiveError("EVIDENCE_SNAPSHOT_FAILED") from exc
+                    _release_file_cache(temp_db)
                     pulse("credential_check", name)
-                    from archive_safety import verify_no_credentials
+                    from archive_safety import verify_no_credentials, credential_location
                     def checked_scan(path):
                         total = path.stat().st_size
                         verify_no_credentials(path, on_progress=lambda done: pulse(
@@ -129,6 +146,7 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None):
                             raise EvidenceArchiveError("EVIDENCE_COMPACTION_DISK_LOW")
                         timed_out = [False]
                         with closing(sqlite3.connect(str(temp_db), timeout=15)) as compactor:
+                            _bound_sqlite_cache(compactor)
                             def vacuum_watchdog():
                                 try:
                                     pulse("compact", name)
@@ -147,12 +165,17 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None):
                                 compactor.set_progress_handler(None, 0)
                         pulse("integrity", name)
                         with closing(sqlite3.connect(str(compact), timeout=15)) as check:
+                            _bound_sqlite_cache(check)
                             if check.execute("PRAGMA quick_check").fetchone() != ("ok",):
                                 raise EvidenceArchiveError("EVIDENCE_COMPACTION_INVALID")
+                        _release_file_cache(compact)
                         try:
                             checked_scan(compact)
                         except ValueError as actual:
                             if str(actual) == "ARCHIVE_CREDENTIAL_PATTERN_BLOCKED":
+                                print('EVIDENCE_CREDENTIAL_DIAGNOSTIC ' + json.dumps({
+                                    'database': name, **credential_location(compact, actual)
+                                }, sort_keys=True), flush=True)
                                 raise EvidenceArchiveError("EVIDENCE_CREDENTIAL_PATTERN_BLOCKED") from actual
                             raise
                         os.replace(compact, temp_db)
@@ -189,8 +212,12 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None):
         archive.seek(0)
         pulse("archive_hash")
         digest = hashlib.sha256()
+        offset = 0
         for chunk in iter(lambda: archive.read(1024 * 1024), b""):
             digest.update(chunk)
+            _drop_read_cache(archive, offset, len(chunk))
+            offset += len(chunk)
+            pulse('archive_hash')
         archive.seek(0)
         return archive, digest.hexdigest(), manifest
     except Exception:

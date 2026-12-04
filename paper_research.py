@@ -336,10 +336,10 @@ def persist_candles(state_dir, by_symbol, *, now=None):
     root = Path(state_dir)
     at = time.time() if now is None else now
     if at - _LAST_SAVE.get(str(root), 0) < 300:
-        return
-    from resource_policy import telemetry_allowed
-    if not telemetry_allowed(root):
-        return
+        return 'skipped_interval'
+    from resource_policy import disk_budget, small_research_allowed
+    if not small_research_allowed(disk_budget(root)):
+        return 'skipped_budget'
     previous = load_candles(root)
     data = {}
     for symbol in SYMBOLS:
@@ -348,11 +348,18 @@ def persist_candles(state_dir, by_symbol, *, now=None):
             data[symbol] = rows
     packed = gzip.compress(json.dumps(data, separators=(',', ':')).encode(), compresslevel=1, mtime=0)
     if len(packed) > 2 * 1024 * 1024:
-        return
+        return 'skipped_size'
+    if not data:
+        return 'skipped_no_data'
+    if not small_research_allowed(disk_budget(root, refresh=True)):
+        return 'skipped_budget'
     path = root / 'paper_research_candles.json.gz'
     pending = path.with_suffix('.tmp')
-    pending.write_bytes(packed)
-    os.replace(pending, path)
+    try:
+        pending.write_bytes(packed)
+        os.replace(pending, path)
+    finally:
+        pending.unlink(missing_ok=True)
     _LAST_SAVE[str(root)] = at
 
 
