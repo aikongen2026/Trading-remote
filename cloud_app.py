@@ -411,6 +411,25 @@ def ai_training_scheduler():
             return
 
 
+def half_hour_ai_trial():
+    from ai_half_hour_trial import tick
+    import json
+    while not STOP_EVENT.wait(15):
+        try:
+            cfg=trading_bot.load_cfg()
+            if cfg.paper is not True or cfg.trading_base.rstrip('/')!='https://paper-api.alpaca.markets':
+                return
+            event=tick(trading_bot.STATE_DIR)
+            if event['state'] in ('ALREADY_FINISHED','EXPIRED'):
+                return
+            print('AI_HALF_HOUR_TRIAL '+json.dumps(event,sort_keys=True),flush=True)
+            if event['state'] in ('FINISHED','STOPPED_SAFETY','INVALID_PRESERVED'):
+                return
+        except Exception as exc:
+            print('AI_HALF_HOUR_TRIAL_ERROR '+type(exc).__name__,flush=True)
+            return
+
+
 def main() -> None:
     from state_storage import StateBackup
 
@@ -444,6 +463,7 @@ def main() -> None:
     SAXO_SIM.start()
     start_engine()
     start_market_discovery()
+    threading.Thread(target=half_hour_ai_trial, name="paper-ai-half-hour-trial", daemon=True).start()
     threading.Thread(target=ai_training_scheduler, name="paper-ai-training", daemon=True).start()
     threading.Thread(target=research_worker, name="paper-research-scheduler", daemon=True).start()
     backup.start()

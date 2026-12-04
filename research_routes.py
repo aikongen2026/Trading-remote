@@ -239,7 +239,8 @@ def register_research(app, state_dir, read_json, same_origin):
                         'results': results, 'realized_review': review_cache['data'],
                         'ai_supervisor':read_ai_json(root/SUPERVISOR,32*1024),
                         'storage_measurement':disk_budget(root,refresh=True),
-                        'archive_relay':__import__('archive_relay').relay_status(root)})
+                        'archive_relay':__import__('archive_relay').relay_status(root),
+                        'half_hour_trial': __import__('ai_half_hour_trial').report(trial) if (trial:=read_ai_json(root/'ai_half_hour_trial_20261204.json',64*1024)) and 'portfolios' in trial else {}})
 
     @app.post('/api/research/run')
     def research_run():

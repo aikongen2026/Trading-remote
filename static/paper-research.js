@@ -122,6 +122,11 @@ function renderResearch(data) {
   if (storage) output.textContent += ' Render-disk: '+(storage.state_used_bytes/1048576).toFixed(1)+' MiB brukt, '+storage.remaining_mb+' MiB innenfor sikkerhetsbudsjett; fysisk ledig '+storage.physical_free_mb+' MiB. Målt '+storage.measured_at_utc+'.';
   const archive=data.archive_relay;
   if (archive) output.textContent += ' Kryptert arkiv: '+(archive.last_transfer?.state || 'ikke overført ennå')+'. Tilbakelesing '+(archive.remote_readback_verified?'bekreftet':'ikke bekreftet')+'. Ingen automatisk sletting.';
+  const trial=data.half_hour_trial;
+  if (trial?.state) {
+    output.textContent += ' 30-min AI-prøve (virtuell, ingen meglerordre): '+trial.state+'.';
+    for (const [name,p] of Object.entries(trial.portfolios || {})) output.textContent += ' '+name+': '+p.entries+' innganger, '+p.closed+' målte, '+p.net_usd_on_100_per_trade+' USD hypotetisk netto, '+p.unmeasured+' ukjente.';
+  }
   const d = results.edge_diagnostics;
   if (d) output.textContent += ' Kryptovurderinger med positiv beregnet nettofordel: ' + d.crypto_positive_net_ev + '/' + d.crypto_observations + (d.sample_limited ? ' (siste 10 000 loggrader).' : '.');
 }
