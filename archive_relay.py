@@ -1,5 +1,7 @@
 """GitHub OIDC authenticated, encrypted-only, read-only archive relay."""
 import functools
+import hashlib
+import io
 import json
 import re
 import time
@@ -10,6 +12,10 @@ ISSUER='https://token.actions.githubusercontent.com'
 AUDIENCE='tradingbot-paper-archive-v1'
 REPO='aikongen2026/Trading-remote'
 REPO_ID='1404567251'
+OWNER_ID='289039130'
+IMMUTABLE_SUB='repo:aikongen2026@'+OWNER_ID+'/Trading-remote@'+REPO_ID+':ref:refs/heads/main'
+LEGACY_SUB='repo:'+REPO+':ref:refs/heads/main'
+PROBE_BYTES=b'Tradingbot recovery probe v1. No trading or personal data.\n'
 WORKFLOW=REPO+'/.github/workflows/automatic-onedrive-archive.yml@refs/heads/main'
 PATHS=frozenset('/api/archive-relay/'+p for p in ('start','status','download','receipt'))
 RECEIPT='archive_relay_receipt.json'
@@ -27,10 +33,11 @@ def jwks():
 
 def claims_allowed(claims):
     return (claims.get('repository')==REPO and str(claims.get('repository_id'))==REPO_ID
+            and str(claims.get('repository_owner_id'))==OWNER_ID
             and claims.get('ref')=='refs/heads/main' and claims.get('workflow_ref')==WORKFLOW
             and claims.get('event_name') in ('schedule','workflow_dispatch','push')
             and claims.get('runner_environment')=='github-hosted'
-            and claims.get('sub')=='repo:'+REPO+':ref:refs/heads/main')
+            and claims.get('sub') in (IMMUTABLE_SUB,LEGACY_SUB))
 
 def signing_key(kid):
     # Never force-refresh a public JWKS endpoint on arbitrary unknown kid values.
@@ -131,7 +138,22 @@ def register(app,state_dir):
     def relay_poll():
         blocked=guard()
         if blocked is not None: return blocked
-        return reply(BACKUP_JOBS.status(profile=PROFILE))
+        # Bounded, authenticated handshake. This reads no history, broker data,
+        # or private key and does not acquire the heavyweight export mutex.
+        from archive_crypto import configured_public_key
+        from evidence_backup_jobs import _backup_conflicts_with_us_stock_session
+        try: public_key=configured_public_key()
+        except (ValueError,TypeError): public_key=None
+        if request.args.get('recovery_probe')=='1':
+            if public_key is None: return reply({'error':'owner_recovery_key_not_configured'},429)
+            stream=encrypt_stream(io.BytesIO(PROBE_BYTES),hashlib.sha256(PROBE_BYTES).hexdigest(),public_key)
+            res=Response(stream,mimetype='application/octet-stream')
+            res.headers['Cache-Control']='no-store, private'
+            res.headers['X-Content-Type-Options']='nosniff'
+            return res
+        status=BACKUP_JOBS.status(profile=PROFILE)
+        return reply({**status,'protocol':2,'recovery_key_ready':public_key is not None,
+                      'equity_session_blocked':_backup_conflicts_with_us_stock_session()})
 
     @app.get('/api/archive-relay/download')
     def relay_download():
