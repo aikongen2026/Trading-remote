@@ -136,6 +136,8 @@ function renderResearch(data) {
     }
     for (const rec of (sup.recommendations || []).slice(0,30)) output.textContent += ' '+rec.id+': '+rec.action;
   }
+  const pilot=data.paper_ai_stock_pilot;
+  if (pilot?.requested) output.textContent += ' AI PAPER aksjer: '+pilot.mode+'; kjop '+pilot.entry_readiness+'; salg '+pilot.exit_readiness+'; maks 1 aksje per ny handel, eksisterende vern beholdt. Ingen gammel kjopsfallback.';
   const storage=data.storage_measurement;
   if (storage) output.textContent += ' Render-disk: '+(storage.state_used_bytes/1048576).toFixed(1)+' MiB brukt, '+storage.remaining_mb+' MiB innenfor sikkerhetsbudsjett; fysisk ledig '+storage.physical_free_mb+' MiB. Målt '+storage.measured_at_utc+'.';
   const archive=data.archive_relay;
