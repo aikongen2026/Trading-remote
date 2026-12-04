@@ -119,7 +119,7 @@ function renderResearch(data) {
     for (const rec of (sup.recommendations || []).slice(0,10)) output.textContent += ' '+rec.id+': '+rec.action;
   }
   const storage=data.storage_measurement;
-  if (storage) output.textContent += ' Render-disk: '+storage.state_used_bytes/1048576+' MiB brukt, '+storage.remaining_mb+' MiB innenfor sikkerhetsbudsjett; fysisk ledig '+storage.physical_free_mb+' MiB. Målt '+storage.measured_at_utc+'.';
+  if (storage) output.textContent += ' Render-disk: '+(storage.state_used_bytes/1048576).toFixed(1)+' MiB brukt, '+storage.remaining_mb+' MiB innenfor sikkerhetsbudsjett; fysisk ledig '+storage.physical_free_mb+' MiB. Målt '+storage.measured_at_utc+'.';
   const archive=data.archive_relay;
   if (archive) output.textContent += ' Kryptert arkiv: '+(archive.last_transfer?.state || 'ikke overført ennå')+'. Tilbakelesing '+(archive.remote_readback_verified?'bekreftet':'ikke bekreftet')+'. Ingen automatisk sletting.';
   const d = results.edge_diagnostics;

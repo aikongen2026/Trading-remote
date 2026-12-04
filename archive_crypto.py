@@ -41,6 +41,8 @@ def decrypt_file(source, destination, private_key):
     dest=Path(destination)
     if dest.exists(): raise FileExistsError('destination_exists')
     pending=dest.with_suffix(dest.suffix+'.partial')
+    if pending.exists(): raise FileExistsError('pending_destination_exists')
+    created=False
     try:
         with Path(source).open('rb') as src:
             first=src.read(10)
@@ -59,6 +61,7 @@ def decrypt_file(source, destination, private_key):
             dec.authenticate_additional_data(header)
             digest=hashlib.sha256()
             with pending.open('xb') as out:
+                created=True
                 while remaining:
                     block=src.read(min(CHUNK,remaining))
                     if not block: raise ValueError('truncated_payload')
@@ -70,4 +73,4 @@ def decrypt_file(source, destination, private_key):
             os.replace(pending,dest)
         return digest.hexdigest()
     finally:
-        pending.unlink(missing_ok=True)
+        if created: pending.unlink(missing_ok=True)

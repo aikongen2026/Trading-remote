@@ -32,6 +32,7 @@ def add_supplemental(root,output,work,pulse):
         if size<1 or used+size>MAX_TOTAL:
             excluded.append({'name':name,'reason':'size_limit'});continue
         temp=Path(work)/'supplemental.tmp'
+        writing=False
         try:
             with source.open('rb') as src,temp.open('wb') as dst:
                 while True:
@@ -51,11 +52,13 @@ def add_supplemental(root,output,work,pulse):
                             raise ValueError('archive_scan_blocked')
                         tail=(tail+b)[-1024:]
             digest=hashlib.sha256()
+            writing=True
             with temp.open('rb') as src,output.open(name,'w',force_zip64=True) as dst:
                 for b in iter(lambda:src.read(1024*1024),b''):
                     digest.update(b);dst.write(b);pulse('supplemental')
             records.append({'name':name,'bytes':size,'sha256':digest.hexdigest()});used+=size
         except (OSError,ValueError,EOFError):
+            if writing: raise  # never return ZIP with unmanifested partial member
             excluded.append({'name':name,'reason':'not_verified'})
         finally: temp.unlink(missing_ok=True)
     return records,excluded

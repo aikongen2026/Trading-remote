@@ -3,6 +3,7 @@ import functools
 import json
 import re
 import time
+import threading
 from pathlib import Path
 
 ISSUER='https://token.actions.githubusercontent.com'
@@ -15,6 +16,9 @@ RECEIPT='archive_relay_receipt.json'
 ATTEMPT='archive_relay_attempt.json'
 PROFILE='encrypted'
 INTERVAL=72*3600
+_KEY_LOCK=threading.Lock()
+_KEY_CACHE={}
+_KEY_REFRESH_AFTER=0.0
 
 @functools.lru_cache(maxsize=1)
 def jwks():
@@ -28,14 +32,30 @@ def claims_allowed(claims):
             and claims.get('runner_environment')=='github-hosted'
             and claims.get('sub')=='repo:'+REPO+':ref:refs/heads/main')
 
+def signing_key(kid):
+    # Never force-refresh a public JWKS endpoint on arbitrary unknown kid values.
+    global _KEY_CACHE,_KEY_REFRESH_AFTER
+    with _KEY_LOCK:
+        if time.monotonic()>=_KEY_REFRESH_AFTER:
+            _KEY_REFRESH_AFTER=time.monotonic()+300
+            _KEY_CACHE={}
+            _KEY_CACHE={k.key_id:k for k in jwks().get_signing_keys()}
+        return _KEY_CACHE.get(kid)
+
 def authorized(header):
     if not isinstance(header,str) or not header.startswith('Bearer ') or len(header)>12000:
         return False
     try:
         import jwt
         token=header[7:]
-        if jwt.get_unverified_header(token).get('alg')!='RS256': return False
-        key=jwks().get_signing_key_from_jwt(token)
+        h=jwt.get_unverified_header(token)
+        if h.get('alg')!='RS256' or not isinstance(h.get('kid'),str) or len(h['kid'])>200: return False
+        # This untrusted precheck is only a cheap rejection. Signature, issuer,
+        # audience, expiry and all claims are verified independently below.
+        preview=jwt.decode(token,options={'verify_signature':False})
+        if not claims_allowed(preview): return False
+        key=signing_key(h['kid'])
+        if key is None: return False
         claims=jwt.decode(token,key.key,algorithms=['RS256'],audience=AUDIENCE,issuer=ISSUER,
                           options={'require':['exp','iat','nbf','sub','iss','aud']},leeway=15)
         return claims_allowed(claims)
@@ -131,6 +151,8 @@ def register(app,state_dir):
     def relay_receipt():
         blocked=guard()
         if blocked is not None: return blocked
+        if request.content_length is None or not 0<request.content_length<=4096:
+            return reply({'error':'receipt_size'},400)
         body=request.get_json(silent=True)
         if not isinstance(body,dict): return reply({'error':'receipt_invalid'},400)
         name=body.get('name');digest=body.get('sha256');size=body.get('bytes');job=body.get('job_id')
