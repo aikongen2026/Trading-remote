@@ -2816,6 +2816,29 @@ def main() -> None:
 
                         if sig > 0 and st["pos_qty"] <= 0:
                             qty = float(profit_plan.qty) if profit_engine_enabled and profit_plan is not None else stock_qty
+                            # Read-only research eligibility. Never changes any order branch.
+                            # Existing non-edge checks, with independent two-observation
+                            # confirmation in the isolated virtual experiment.
+                            if cfg.paper and regular_market_open and profit_plan is not None:
+                                st["debug"]["half_hour_trial_eligible"] = bool(
+                                    broker_fresh and not quote_is_stale and bar_fresh and discovery_covered
+                                    and armed and not paused and not kill and not risk_blocked
+                                    and not state_disk["new_entries_blocked"] and not usage_entry_blocked
+                                    and not entry_close_window and not runtime_audit.last_error
+                                    and broker_history.enabled
+                                    and (not intelligence_enabled or (intelligence.journal._enabled and not intelligence.journal.last_error and intel.get("entry_allowed")))
+                                    and (not corporate_actions_enabled or sym not in corporate_action_blocked)
+                                    and (not dynamic_universe_enabled or sym in active_universe_set)
+                                    and not (entry_require_signal_reset and execution_guard.entry_blocked("STOCK", sym))
+                                    and not has_open_order_for_symbol(orders, sym)
+                                    and recent_filled_stop_count(orders, sym, stock_loss_streak_window_sec) < stock_loss_streak_count
+                                    and recent_group_stop_count(orders, current_group, stock_loss_streak_window_sec) < stock_group_loss_streak_count
+                                    and now_ts - last_trade_ts.get(sym, 0) >= cooldown_sec
+                                    and bool(st["debug"].get("rank_gate_trace", {}).get("spread_ok"))
+                                    and open_position_count < max_positions
+                                    and (max_positions_per_group <= 0 or same_group_count < max_positions_per_group)
+                                    and qty >= 1)
+                                st["debug"]["half_hour_trial_edge_allowed"] = bool(profit_plan.allowed)
                             if not broker_fresh:
                                 st["action"] = "WAIT_BROKER_DATA"
                             elif quote_is_stale:
