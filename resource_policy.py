@@ -1,7 +1,7 @@
 """Bounded local research/telemetry and compact dashboard responses.
 
 Never deletes broker history, credentials, execution state or trade plans.
-The 1 GB disk and 5 GB egress allowance are separate budgets.
+Physical disk capacity and egress are independent budgets.
 """
 from __future__ import annotations
 
@@ -16,6 +16,36 @@ from pathlib import Path
 
 MIB = 1024 * 1024
 _CACHE = {}
+EXPANDED_MIN_TOTAL = 9 * 1024 * MIB
+EXPANDED_MAX_CAP = 8192 * MIB
+
+
+def mounted_render_disk(root):
+    """Never infer a paid persistent volume from ephemeral filesystem size."""
+    if os.getenv('RENDER','').strip().lower() not in {'true','1','yes','on'}:
+        return False
+    mount = Path('/var/data')
+    try:
+        resolved = Path(root).resolve()
+        if not resolved.is_relative_to(mount.resolve()) or resolved.stat().st_dev != mount.stat().st_dev:
+            return False
+        if os.path.ismount(mount):
+            return True
+        # Linux bind mounts can share a device ID with the parent.
+        with open('/proc/self/mountinfo',encoding='utf-8') as source:
+            return any(len(row.split())>5 and row.split()[4]=='/var/data' for row in source)
+    except (OSError,ValueError):
+        return False
+
+
+def configured_cap(name,default,maximum):
+    try:
+        value=float(os.getenv(name,str(default)))
+        if not math.isfinite(value):
+            raise ValueError('invalid_budget')
+        return min(maximum,max(64*MIB,int(value*MIB)))
+    except (ValueError,TypeError,OverflowError):
+        return min(maximum,default*MIB)
 
 
 def disk_budget(state_dir, *, refresh=False):
@@ -24,8 +54,12 @@ def disk_budget(state_dir, *, refresh=False):
     cached = _CACHE.get(key)
     if not refresh and cached and time.monotonic() - cached[0] < 15:
         return dict(cached[1])
-    # This is a ceiling, never a request to resize the Render disk.
-    cap = min(1024 * MIB, max(64 * MIB, int(float(os.getenv('TRADINGBOT_STATE_BUDGET_MB', '850')) * MIB)))
+    # Only a measured existing persistent mount authorizes the larger local
+    # write budget. This performs no cloud API calls or billing changes.
+    usage = shutil.disk_usage(root)
+    expanded = usage.total >= EXPANDED_MIN_TOTAL and mounted_render_disk(root)
+    cap = (configured_cap('TRADINGBOT_EXPANDED_STATE_BUDGET_MB',8192,EXPANDED_MAX_CAP)
+           if expanded else configured_cap('TRADINGBOT_STATE_BUDGET_MB',850,1024*MIB))
     used = 0
     for p in root.rglob('*'):
         try:
@@ -33,12 +67,12 @@ def disk_budget(state_dir, *, refresh=False):
                 used += p.stat().st_size
         except FileNotFoundError:
             continue  # atomic status/snapshot replacement raced the inventory
-    usage = shutil.disk_usage(root)
     free = usage.free
-    reserve = 96 * MIB
+    reserve = (512 if expanded else 96) * MIB
     remaining = max(0, min(cap - used, free - reserve))
     out = {'cap_mb': round(cap / MIB, 1), 'used_mb': round(used / MIB, 1),
-           'remaining_mb': round(remaining / MIB, 1), 'reserve_mb': 96,
+           'remaining_mb': round(remaining / MIB, 1), 'reserve_mb': reserve // MIB,
+           'capacity_profile':'EXPANDED_VERIFIED' if expanded else 'LEGACY',
            'physical_total_mb': round(usage.total / MIB, 1),
            'physical_free_mb': round(free / MIB, 1),
            'physical_headroom_mb': round(max(0, free - reserve) / MIB, 1),
@@ -70,7 +104,8 @@ def small_research_allowed(budget):
     
     24 MiB admission preserves the existing 16 MiB entry guard plus
     8 MiB for short-lived cache files and concurrent essential writes.
-    The physical 96 MiB reserve and the 850 MiB default cap are unchanged.
+    Legacy 96 MiB reserve and 850 MiB default are unchanged. A verified
+    expanded mount instead reserves 512 MiB and caps the state at 8 GiB.
     """
     return budget.get('telemetry_allowed') is True or budget.get('small_research_allowed') is True
 

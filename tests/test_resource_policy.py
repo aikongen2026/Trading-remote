@@ -189,5 +189,56 @@ class DashboardTests(unittest.TestCase):
         self.assertIn('/static/paper-research.js', page)
 
 
+class ExpandedDiskTests(unittest.TestCase):
+    def test_measured_persistent_mount_required_for_expanded_budget(self):
+        from resource_policy import MIB
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ,{
+                'TRADINGBOT_STATE_BUDGET_MB':'850','TRADINGBOT_EXPANDED_STATE_BUDGET_MB':'8192'}):
+            p=Path(root)/'learning_v3.sqlite'
+            with p.open('wb') as f:
+                f.truncate(826*MIB)
+            small=SimpleNamespace(total=973*MIB,free=123*MIB)
+            large=SimpleNamespace(total=9700*MIB,free=8850*MIB)
+            with patch('resource_policy.mounted_render_disk',return_value=True),patch('resource_policy.shutil.disk_usage',return_value=small):
+                old=disk_budget(root,refresh=True)
+                self.assertEqual(old['cap_mb'],850)
+                self.assertEqual(old['reserve_mb'],96)
+                self.assertFalse(old['telemetry_allowed'])
+            with patch('resource_policy.mounted_render_disk',return_value=False),patch('resource_policy.shutil.disk_usage',return_value=large):
+                self.assertEqual(disk_budget(root,refresh=True)['capacity_profile'],'LEGACY')
+            with patch('resource_policy.mounted_render_disk',return_value=True),patch('resource_policy.shutil.disk_usage',return_value=large):
+                new=disk_budget(root,refresh=True)
+                self.assertEqual(new['capacity_profile'],'EXPANDED_VERIFIED')
+                self.assertEqual(new['cap_mb'],8192)
+                self.assertEqual(new['reserve_mb'],512)
+                self.assertTrue(new['telemetry_allowed'])
+                self.assertEqual(new['remaining_mb'],8192-826)
+                with patch.dict(os.environ,{'TRADINGBOT_EXPANDED_STATE_BUDGET_MB':'999999'}):
+                    self.assertEqual(disk_budget(root,refresh=True)['cap_mb'],8192)
+                with patch.dict(os.environ,{'TRADINGBOT_EXPANDED_STATE_BUDGET_MB':'1024'}):
+                    self.assertEqual(disk_budget(root,refresh=True)['cap_mb'],1024)
+            self.assertEqual(p.stat().st_size,826*MIB)
+
+    def test_expanded_disk_still_blocks_entries_when_physical_headroom_is_low(self):
+        from resource_policy import MIB
+        with tempfile.TemporaryDirectory() as root,patch('resource_policy.mounted_render_disk',return_value=True),patch('resource_policy.shutil.disk_usage',return_value=SimpleNamespace(total=9700*MIB,free=520*MIB)):
+            result=disk_budget(root,refresh=True)
+            self.assertTrue(result['new_entries_blocked'])
+            self.assertFalse(result['telemetry_allowed'])
+
+    def test_non_render_or_unrelated_mount_is_not_expanded(self):
+        from resource_policy import mounted_render_disk
+        with tempfile.TemporaryDirectory() as root:
+            for value in ('true','false'):
+                with patch.dict(os.environ,{'RENDER':value}):
+                    self.assertFalse(mounted_render_disk(root))
+
+    def test_invalid_budget_configuration_falls_back_safely(self):
+        from resource_policy import MIB,configured_cap
+        for value in ('nan','inf','not-a-number'):
+            with patch.dict(os.environ,{'TRADINGBOT_EXPANDED_STATE_BUDGET_MB':value}):
+                self.assertEqual(configured_cap('TRADINGBOT_EXPANDED_STATE_BUDGET_MB',8192,8192*MIB),8192*MIB)
+
+
 if __name__ == '__main__':
     unittest.main()

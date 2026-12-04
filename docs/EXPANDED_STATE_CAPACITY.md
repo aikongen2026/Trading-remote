@@ -1,0 +1,5 @@
+# Existing persistent volume capacity
+
+This change does not resize a disk, create infrastructure, modify billing, request an API key or change trade risk. On a verified Render /var/data persistent mount with measured total capacity of at least 9 GiB, the local state budget is 8 GiB and the physical free-space reserve is 512 MiB. The lower of internal remaining space and physical free space minus reserve is used. Existing 16/24/96 MiB gates remain. An unverified or smaller mount retains the existing 850 MiB default and 96 MiB physical reserve. The expanded cap can be reduced using TRADINGBOT_EXPANDED_STATE_BUDGET_MB; it cannot exceed 8192 MiB. No files are deleted.
+
+GitHub Actions: existing standard hosted runners are for short-lived CI and offline research, not a permanent extension of Render RAM. A future research workflow must accept only explicitly scoped market observations, not private account or credentials, and return research-only results through separately verified authentication. No external model transfer is enabled by this disk change. OneDrive remains encrypted archive storage; no automatic deletion without verified restore.
