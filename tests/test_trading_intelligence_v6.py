@@ -174,4 +174,41 @@ class V6Tests(unittest.TestCase):
             self.assertEqual(meta['markets']['STOCK']['missing_features'],1)
             self.assertEqual(original,p.read_bytes())
 
+    def test_wider_fixed_windows_cover_small_journal_and_preserve_read_only(self):
+        from trading_intelligence_v6 import JOURNAL_WINDOWS,JOURNAL_WINDOW_WIDTH
+        with tempfile.TemporaryDirectory() as folder:
+            p=Path(folder)/'learning_v3.sqlite'
+            keys=['id','ts','symbol','market','signal','price','position_qty','event_type','quote_age_sec',*JFEATURES,'outcome_60m','outcome_15m','action','expected_value_bps']
+            with sqlite3.connect(p) as db:
+                db.execute('CREATE TABLE decisions('+','.join(keys)+')')
+                rows=[]
+                for i in range(1200):
+                    t=datetime.fromtimestamp(BASE+i*60).astimezone().isoformat()
+                    rows.append([i+1,t,'AAPL','STOCK',1,100,0,'SNAPSHOT',1,*([1]*len(JFEATURES)),.01,None,'WAIT_EDGE',4])
+                db.executemany('INSERT INTO decisions VALUES('+','.join('?' for _ in keys)+')',rows)
+            original=p.read_bytes()
+            groups,meta=journal_samples(folder,BASE+86400)
+            self.assertEqual(meta['rows'],1200)
+            self.assertEqual(meta['max_rows'],JOURNAL_WINDOWS*JOURNAL_WINDOW_WIDTH)
+            self.assertFalse(meta['partial'])
+            self.assertEqual(original,p.read_bytes())
+            _,partial=journal_samples(folder,BASE+86400,memory_ok=lambda:False)
+            self.assertTrue(partial['partial'])
+            self.assertEqual(partial['windows_read'],0)
+
+    def test_exit_nonoverlap_matches_15m_label_not_60m_entry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            p=Path(folder)/'learning_v3.sqlite'
+            keys=['id','ts','symbol','market','signal','price','position_qty','event_type','quote_age_sec',*JFEATURES,'outcome_60m','outcome_15m','action','expected_value_bps']
+            with sqlite3.connect(p) as db:
+                db.execute('CREATE TABLE decisions('+','.join(keys)+')')
+                rows=[]
+                for i,m in enumerate((0,5,17,34,51)):
+                    t=datetime.fromtimestamp(BASE+m*60).astimezone().isoformat()
+                    rows.append([i+1,t,'AAPL','STOCK',-1,100,1,'SNAPSHOT',1,*([1]*len(JFEATURES)),None,-.01,'HOLD',4])
+                db.executemany('INSERT INTO decisions VALUES('+','.join('?' for _ in keys)+')',rows)
+            groups,meta=journal_samples(folder,BASE+86400)
+            self.assertEqual(len(groups['STOCK_EXIT']),4)
+            self.assertEqual(meta['markets']['STOCK_EXIT']['overlap'],1)
+
 if __name__=='__main__': unittest.main()

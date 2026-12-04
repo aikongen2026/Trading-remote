@@ -19,10 +19,13 @@ from ai_knowledge import metadata as knowledge_metadata, recommendations, librar
 from ai_strategy_comparison import historic
 from ai_payoff_research import evaluate as payoff_evaluate, support_indices, feature_audit
 
-VERSION='trading-intelligence-v6.7'
+VERSION='trading-intelligence-v6.7.1'
 MODEL_FILE='trading_ai_models_v6.json'
 HORIZON=60
 EMBARGO=62*60
+EXIT_SAMPLE_EMBARGO=17*60
+JOURNAL_WINDOWS=64
+JOURNAL_WINDOW_WIDTH=384
 SUPERVISOR='trading_ai_supervisor.json'
 JFEATURES=('technical','mtf','relative','news','regime','global_risk','composite','spread_bps','estimated_cost_bps')
 TECHNICAL_FEATURES=('technical','mtf','relative','spread_bps','estimated_cost_bps')
@@ -147,11 +150,13 @@ def readonly(path,deadline):
         raise
 
 
-def journal_samples(root,now,time_budget=8):
+def journal_samples(root,now,time_budget=12,memory_ok=lambda:True):
     """Sample ID windows across the journal, independently of outcome."""
     path=Path(root)/'learning_v3.sqlite'
     groups={'STOCK':[],'CRYPTO':[],'STOCK_TECH':[],'STOCK_EXIT':[]}
-    meta={'state':'UNAVAILABLE','source':'learning_v3.sqlite','rows':0,'windows_read':0,'windows_planned':0,'partial':False}
+    meta={'state':'UNAVAILABLE','source':'learning_v3.sqlite','rows':0,'windows_read':0,'windows_planned':0,'partial':False,
+          'sampling_plan':'FIXED_ID_WINDOWS_64_V1','max_rows':JOURNAL_WINDOWS*JOURNAL_WINDOW_WIDTH,
+          'exit_nonoverlap_seconds':EXIT_SAMPLE_EMBARGO}
     if not path.is_file(): return groups,meta
     rows=[]
     deadline=time.monotonic()+time_budget
@@ -160,12 +165,16 @@ def journal_samples(root,now,time_budget=8):
             lo=db.execute('SELECT min(id) FROM decisions').fetchone()[0]
             hi=db.execute('SELECT max(id) FROM decisions').fetchone()[0]
             if lo is None: return groups,{**meta,'state':'EMPTY'}
-            width=384
-            n=min(16,max(1,math.ceil((hi-lo+1)/width)))
-            anchors=sorted({round(hi-(hi-lo)*i/max(n-1,1)) for i in range(n)},reverse=True)
+            width=JOURNAL_WINDOW_WIDTH
+            n=min(JOURNAL_WINDOWS,max(1,math.ceil((hi-lo+1)/width)))
+            first_end=min(hi,lo+width-1)
+            # Sample both ends of the source span with complete-width windows.
+            # Selection is fixed by source IDs, not labels or model scores.
+            anchors=sorted({round(hi-(hi-first_end)*i/max(n-1,1)) for i in range(n)},reverse=True)
             meta['windows_planned']=len(anchors)
             for anchor in anchors:
-                if time.monotonic()>deadline: break
+                if time.monotonic()>deadline or not memory_ok():
+                    break
                 part=db.execute('''SELECT id,substr(ts,1,80) AS ts,substr(symbol,1,40) AS symbol,
                     substr(market,1,10) AS market,signal,price,position_qty,
                     substr(event_type,1,20) AS event_type,quote_age_sec,
@@ -182,7 +191,10 @@ def journal_samples(root,now,time_budget=8):
     unique={r['id']:r for r in rows}
     meta['rows']=len(unique)
     counts={m:Counter() for m in groups};ordered=[]
-    for r in unique.values():
+    for i,r in enumerate(unique.values()):
+        if i%512==0 and not memory_ok():
+            meta.update(partial=True,state='PARTIAL',error_type='memory_guard')
+            break
         m=r['market']
         if m not in ('STOCK','CRYPTO'): continue
         t=epoch(r['ts']);age=num(r['quote_age_sec']);q=num(r['position_qty'])
@@ -216,7 +228,10 @@ def journal_samples(root,now,time_budget=8):
     last={}
     for t,_id,m,symbol,x,cost,r in sorted(ordered,key=lambda x:(x[0],x[1])):
         key=(m,symbol)
-        if t-last.get(key,-math.inf)<EMBARGO:
+        # A held-stock exit uses a 15m reference label (+2m tolerance),
+        # not a 60m entry label. Keep the longer training/holdout embargo.
+        gap=EXIT_SAMPLE_EMBARGO if m=='STOCK_EXIT' else EMBARGO
+        if t-last.get(key,-math.inf)<gap:
             counts[m]['overlap']+=1;continue
         last[key]=t
         counts[m]['selected']+=1
@@ -386,9 +401,12 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True):
     now=time.time() if now is None else now
     models={};sources={}
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
-    journal,sources['decisions']=journal_samples(root,now)
+    journal,sources['decisions']=journal_samples(root,now,memory_ok=memory_ok)
+    if not memory_ok(): raise RuntimeError('ai_memory_deferred')
     for market in ('STOCK','CRYPTO'):
+        if not memory_ok(): raise RuntimeError('ai_memory_deferred')
         models['decision_'+market.lower()]=fit(journal[market],JFEATURES)
+    if not memory_ok(): raise RuntimeError('ai_memory_deferred')
     models['pilot_stock']=fit(journal['STOCK_TECH'],TECHNICAL_FEATURES,'net_mark')
     models['pilot_stock']['cohort']='PREDECLARED_TECHNICAL_ONLY'
     models['exit_stock']=fit(journal['STOCK_EXIT'],TECHNICAL_FEATURES,'exit_mark')
