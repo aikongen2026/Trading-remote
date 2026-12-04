@@ -36,6 +36,64 @@ class V6Tests(unittest.TestCase):
         self.assertEqual(a['calibration_bins'][0]['count'],30)
         self.assertFalse(a['order_authority'])
         self.assertFalse(a['auto_promotion'])
+    def test_feature_drift_and_fixed_technical_challenger(self):
+        from ai_payoff_research import feature_audit
+        from trading_intelligence_v6 import TECHNICAL_FEATURES
+        rows=[]
+        for i in range(240):
+            x=[float(i%2)]*len(JFEATURES)
+            x[JFEATURES.index('global_risk')]=10. if i<168 else 30.
+            rows.append((BASE+i*3600,x,30. if i%2 else -20.,None))
+        a=fit(rows,JFEATURES)
+        self.assertEqual(a['state'],'TRAINED_SHADOW')
+        drift=a['feature_support']
+        self.assertEqual(drift['outside_any'],a['holdout'])
+        self.assertTrue(drift['features']['global_risk']['development_constant'])
+        self.assertEqual(drift['features']['global_risk']['holdout_outside_4sigma'],a['holdout'])
+        self.assertEqual(drift['features']['technical']['holdout_outside_4sigma'],0)
+        c=a['technical_challenger']
+        self.assertEqual(c['state'],'TRAINED_SHADOW')
+        self.assertEqual(c['split_utc'],a['split_utc'])
+        self.assertEqual(c['holdout'],a['holdout'])
+        self.assertEqual(c['features'],list(TECHNICAL_FEATURES))
+        self.assertEqual(c['feature_support']['outside_any'],0)
+        self.assertFalse(c['order_authority'])
+        self.assertNotIn('model',c)
+    def test_candle_prefix_is_invariant_after_label_horizon(self):
+        bars=[{'t':BASE+i*60,'o':100.,'h':100.1,'l':99.9,'c':100.,'v':10.} for i in range(121)]
+        later=[{'t':BASE+i*60,'o':110.,'h':112.,'l':108.,'c':111.,'v':999.} for i in range(121,245)]
+        short,_=candle_examples(bars,12.)
+        long,_=candle_examples(bars+later,12.)
+        self.assertEqual(len(short),1)
+        self.assertEqual(short[0],long[0])
+    def test_read_only_drift_and_crypto_coverage_without_model_or_disk(self):
+        import json
+        from unittest.mock import patch
+        from trading_intelligence_v6 import supervise,MODEL_FILE,SUPERVISOR
+        now=BASE+2*86400
+        fields=('technical_score','mtf_score','relative_strength','news_score','regime_score','global_risk','intel_score','spread_bps','estimated_rt_cost_bps')
+        debug={**{k:0. for k in fields},'quote_age_sec':0.,'global_risk':20.}
+        def row(m,d): return {'market':m,'quote_time':now,'pos_qty':0,'signal':1,'debug':d}
+        symbols={f'S{i}':row('STOCK',debug) for i in range(10)}
+        symbols['BTCUSD']=row('CRYPTO',{**debug,'relative_strength':None})
+        symbols['ETHUSD']=row('CRYPTO',debug)
+        status={'paper':True,'auth_ok':True,'last_update':now,'symbols':symbols,'symbol_pnl':{'status':'OK'}}
+        ai={'version':'older','asof':'2024-01-01T00:00:00+00:00','trained_models':1,
+            'models':{'decision_stock':{'model':{'means':[0.]*9,'scales':[1.]*9,'weights':[0.]*9,'bias':0.}}}}
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);(root/'status.json').write_text(json.dumps(status));(root/MODEL_FILE).write_text(json.dumps(ai))
+            with patch('resource_policy.disk_budget',return_value={'telemetry_allowed':False,'small_research_allowed':False,'remaining_mb':23.9}),patch('memory_runtime.memory_snapshot',return_value={'cgroup_working_set_headroom_bytes':256*1048576}):
+                report=supervise(root,now)
+            self.assertFalse((root/SUPERVISOR).exists())
+            self.assertFalse(report['summary_storage_allowed'])
+            self.assertIn('FEATURE_SUPPORT_DRIFT',report['alerts'])
+            self.assertIn('MODEL_VERSION_BEHIND',report['alerts'])
+            self.assertIn('MODEL_TRAINING_STALE',report['alerts'])
+            self.assertEqual(report['predictions']['STOCK']['outside_by_feature']['global_risk'],10)
+            self.assertEqual(report['predictions']['CRYPTO']['eligible_for_features'],2)
+            self.assertEqual(report['predictions']['CRYPTO']['complete_features'],1)
+            self.assertEqual(report['predictions']['CRYPTO']['missing_by_feature']['relative'],1)
+            self.assertEqual(report['predictions']['CRYPTO']['scored'],0)
     def test_insufficient_evidence(self):
         a=fit([(BASE,[1.],10.,None)],['x'])
         self.assertIsNone(a['model'])

@@ -16,14 +16,15 @@ from pathlib import Path
 from ai_knowledge import metadata as knowledge_metadata, recommendations, library
 
 from ai_strategy_comparison import historic
-from ai_payoff_research import evaluate as payoff_evaluate, outside_support
+from ai_payoff_research import evaluate as payoff_evaluate, support_indices, feature_audit
 
-VERSION='trading-intelligence-v6.4'
+VERSION='trading-intelligence-v6.5'
 MODEL_FILE='trading_ai_models_v6.json'
 HORIZON=60
 EMBARGO=62*60
 SUPERVISOR='trading_ai_supervisor.json'
 JFEATURES=('technical','mtf','relative','news','regime','global_risk','composite','spread_bps','estimated_cost_bps')
+TECHNICAL_FEATURES=('technical','mtf','relative','spread_bps','estimated_cost_bps')
 CFEATURES=('return_5m_bps','return_15m_bps','return_60m_bps','volatility_bps','range_position','relative_volume','stop_bps','target_bps','cost_bps')
 STOCKS=('SPY','QQQ','IWM','AAPL','MSFT','NVDA','XLE','XLF')
 DOC=Path(__file__).resolve().parent/'docs'/'TRADING_KNOWLEDGE_AND_EVIDENCE.md'
@@ -309,8 +310,17 @@ def fit(rows,features,target='net_mark'):
                note='Exploratory rolling holdout; no prospective validation or execution-profit claim.')
     if target=='net_mark':
         out['payoff_validation']=payoff_evaluate(dev,hold,p,model)
+        out['feature_support']=feature_audit(dev,hold,model,features)
     if tuple(features)==JFEATURES and target=='net_mark':
         out['strategy_comparison']=historic(hold,p)
+        # One predeclared research challenger, same chronological split and
+        # outcome labels. Composite is excluded because it contains macro/news.
+        indices=[JFEATURES.index(k) for k in TECHNICAL_FEATURES]
+        reduced=[(t,[x[j] for j in indices],net,meta) for t,x,net,meta in rows]
+        c=fit(reduced,TECHNICAL_FEATURES,target)
+        out['technical_challenger']={k:c[k] for k in ('state','features','samples','development','holdout','split_utc','brier','baseline_brier','high_score_count','high_score_mean_net_mark_bps','high_score_cost_stress_bps','feature_support','payoff_validation') if k in c}
+        out['technical_challenger'].update(order_authority=False,auto_promotion=False,
+            note='Research-only fixed feature ablation; same later holdout. Not a new live model; do not select a winner using this holdout.')
     return out
 
 
@@ -371,7 +381,12 @@ def supervise(root,now=None):
     if not ai.get('trained_models'): alerts.append('NO_TRAINED_MODEL')
     if not any(m.get('beats_baseline') for m in ai.get('models',{}).values()): alerts.append('NO_MODEL_BEATS_BASELINE')
     if (status.get('symbol_pnl') or {}).get('status')!='OK': alerts.append('PNL_NOT_VERIFIED')
-    predictions={m:{'scored':0,'above_60pct':0,'outside_support':0,'payoff_buffer_candidates':0,'payoff_policy_scored':0} for m in ('STOCK','CRYPTO')}
+    fitted_at=epoch(ai.get('asof'))
+    age_hours=(now-fitted_at)/3600 if fitted_at is not None and fitted_at<=now else None
+    if ai.get('trained_models') and ai.get('version')!=VERSION: alerts.append('MODEL_VERSION_BEHIND')
+    if ai.get('trained_models') and (age_hours is None or age_hours>=24): alerts.append('MODEL_TRAINING_STALE')
+    predictions={m:{'eligible_for_features':0,'complete_features':0,'scored':0,'above_60pct':0,'outside_support':0,'payoff_buffer_candidates':0,'payoff_policy_scored':0,
+                    'missing_by_feature':{k:0 for k in JFEATURES},'outside_by_feature':{k:0 for k in JFEATURES}} for m in ('STOCK','CRYPTO')}
     debug_fields=('technical_score','mtf_score','relative_strength','news_score','regime_score','global_risk','intel_score','spread_bps','estimated_rt_cost_bps')
     for row in list((status.get('symbols') or {}).values())[:128]:
         if not isinstance(row,dict): continue
@@ -380,23 +395,35 @@ def supervise(root,now=None):
         entry=ai.get('models',{}).get('decision_'+m.lower()) or {}
         model=entry.get('model')
         dbg=row.get('debug') or {};qt=epoch(row.get('quote_time'));age=num(dbg.get('quote_age_sec'));qty=num(row.get('pos_qty'))
-        if (not model or qty is None or abs(qty)>1e-9 or (num(row.get('signal')) or 0)<=0 or
+        if (qty is None or abs(qty)>1e-9 or (num(row.get('signal')) or 0)<=0 or
                 qt is None or not -2<=now-qt<=20 or age is None or not 0<=age<=20): continue
+        predictions[m]['eligible_for_features']+=1
         x=[num(dbg.get(k)) for k in debug_fields]
-        if any(v is None or abs(v)>1e5 for v in x): continue
+        missing=[j for j,v in enumerate(x) if v is None or abs(v)>1e5]
+        if missing:
+            for j in missing: predictions[m]['missing_by_feature'][JFEATURES[j]]+=1
+            continue
+        predictions[m]['complete_features']+=1
+        if not model: continue
         p=predict(model,x);predictions[m]['scored']+=1
         predictions[m]['above_60pct']+=int(p>=.6)
-        ood=outside_support(model,x)
+        hits=support_indices(model,x)
+        ood=bool(hits)
         predictions[m]['outside_support']+=int(ood)
+        for j in hits: predictions[m]['outside_by_feature'][JFEATURES[j]]+=1
         policy=(entry.get('payoff_validation') or {}).get('development_policy') or {}
         threshold=num(policy.get('probability_threshold'))
         if threshold is not None:
             predictions[m]['payoff_policy_scored']+=1
             predictions[m]['payoff_buffer_candidates']+=int(p>=threshold and not ood)
+    if any(p['scored']>=10 and p['outside_support']*2>=p['scored'] for p in predictions.values()):
+        alerts.append('FEATURE_SUPPORT_DRIFT')
     signals={m:{k:((d.get('edge_admission') or {}).get(m) or {}).get(k)
                 for k in ('positive','planned','strict_pass','research_pass','total_pass')} for m in predictions}
     result={'version':VERSION,'mode':'READ_ONLY_ADVISOR','asof':iso(now),
             'model_id':ai.get('model_id'),'trained_models':ai.get('trained_models',0),
+            'fitted_model_version':ai.get('version'),'model_age_hours':round(age_hours,2) if age_hours is not None else None,
+            'summary_storage_allowed':small_research_allowed(disk),
             'signals':signals,'predictions':predictions,'alerts':alerts,
             'knowledge':knowledge_metadata(),'recommendations':recommendations(alerts),
             'disk_remaining_mb':disk.get('remaining_mb'),'order_authority':False,

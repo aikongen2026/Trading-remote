@@ -9,10 +9,33 @@ EXTRA_BPS=25.0
 P_MIN=.60
 MAX_Z=4.0
 
+def support_indices(model,x):
+    # Preserve the fixed 4-standard-deviation diagnostic; no test-time
+    # threshold fitting or suppression of constant-feature drift.
+    return [j for j,(v,m,s) in enumerate(zip(x,model['means'],model['scales']))
+            if abs(v-m)/s>MAX_Z]
+
 def outside_support(model,x):
-    # A cheap marginal standardized-distance warning, not FreqAI's
-    # multivariate dissimilarity index or a calibrated confidence probability.
-    return any(abs(v-m)/s>MAX_Z for v,m,s in zip(x,model['means'],model['scales']))
+    return bool(support_indices(model,x))
+
+def feature_audit(dev,hold,model,features):
+    """Aggregate diagnostics, not raw examples or a learned confidence score."""
+    counts=[0]*len(features)
+    affected=0
+    for row in hold:
+        hits=support_indices(model,row[1])
+        affected+=bool(hits)
+        for j in hits: counts[j]+=1
+    detail={}
+    for j,name in enumerate(features):
+        values=[r[1][j] for r in dev]
+        low,high=min(values),max(values)
+        detail[name]={'development_constant':low==high,
+                      'development_scale':round(model['scales'][j],8),
+                      'holdout_outside_4sigma':counts[j]}
+    return {'development':len(dev),'holdout':len(hold),'outside_any':affected,
+            'features':detail,'threshold_stddev':MAX_Z,
+            'note':'Marginal warnings can overlap. Constant variables are diagnosed, not ignored. No auto-promotion.'}
 
 def development_policy(dev):
     gains=[r[2] for r in dev if r[2]>0]

@@ -106,6 +106,13 @@ function renderResearch(data) {
     for (const [name,m] of Object.entries(ai.models || {})) {
       if (m.state !== 'TRAINED_SHADOW') continue;
       output.textContent += ' '+name+': '+m.development+'/'+m.holdout+' utvikling/test; Brier '+m.brier+' mot '+m.baseline_brier+' referanse.';
+      const drift=m.feature_support;
+      if (drift?.features) {
+        const top=Object.entries(drift.features).filter(([,v])=>v.holdout_outside_4sigma>0).sort((a,b)=>b[1].holdout_outside_4sigma-a[1].holdout_outside_4sigma).slice(0,3);
+        if (top.length) output.textContent += ' Modellavvik: '+top.map(([k,v])=>k+' '+v.holdout_outside_4sigma+'/'+drift.holdout+(v.development_constant?' (konstant under trening)':'')).join(', ')+'.';
+      }
+      const challenger=m.technical_challenger;
+      if (challenger?.state==='TRAINED_SHADOW') output.textContent += ' Teknisk utfordrer: Brier '+challenger.brier+' mot '+m.brier+' full modell, '+challenger.feature_support.outside_any+'/'+challenger.holdout+' utenfor treningsområdet. Samme historiske test, ingen automatisk aktivering.';
       const payoff=m.payoff_validation;
       if (payoff?.development_policy) output.textContent += ' Kostnadsrobust kandidat: '+payoff.policies.payoff_supported.selected+'/'+payoff.common_labeled+' testobservasjoner; '+payoff.outside_support_count+' utenfor vanlig treningsområde. Forskningsresultat, ikke utførte handler.';
       for (const [baseline,c] of Object.entries(m.strategy_comparison?.comparisons || {})) output.textContent += ' '+baseline+': '+c.common_labeled+' felles utfall, AI '+c.ai.selected+' mot '+c.baseline.selected+' valgt; '+c.state+'.';
@@ -118,8 +125,16 @@ function renderResearch(data) {
   if (sup?.asof) {
     output.textContent += ' AI-kontroll '+sup.asof+'. '+(sup.alerts || []).join(', ')+'.';
     if (sup.prospective) output.textContent += ' Forhåndsregistrert AI-test: '+(sup.prospective.rows || 0)+' vurderinger; '+(sup.prospective.outcomes?.MEASURED || 0)+' målte. '+sup.prospective.state+'.';
-    for (const [market,p] of Object.entries(sup.predictions || {})) if (p.payoff_policy_scored) output.textContent += ' '+market+': '+p.payoff_buffer_candidates+'/'+p.payoff_policy_scored+' kandidater etter ekstra kostnadsbuffer og modellområde.';
-    for (const rec of (sup.recommendations || []).slice(0,24)) output.textContent += ' '+rec.id+': '+rec.action;
+    if (sup.fitted_model_version) output.textContent += ' Trent modell '+sup.fitted_model_version+'; alder '+(sup.model_age_hours ?? 'ukjent')+' timer.';
+    for (const [market,p] of Object.entries(sup.predictions || {})) {
+      if (p.eligible_for_features) output.textContent += ' '+market+' komplette modellvariabler '+p.complete_features+'/'+p.eligible_for_features+'; modellvurdert '+p.scored+'.';
+      if (p.payoff_policy_scored) output.textContent += ' '+market+': '+p.payoff_buffer_candidates+'/'+p.payoff_policy_scored+' kandidater etter ekstra kostnadsbuffer og modellområde.';
+      const top=Object.entries(p.outside_by_feature || {}).filter(([,n])=>n>0).sort((a,b)=>b[1]-a[1]).slice(0,3);
+      if (top.length) output.textContent += ' '+market+' avvik per variabel: '+top.map(([k,n])=>k+' '+n+'/'+p.scored).join(', ')+'.';
+      const missing=Object.entries(p.missing_by_feature || {}).filter(([,n])=>n>0).sort((a,b)=>b[1]-a[1]).slice(0,3);
+      if (missing.length) output.textContent += ' Manglende variabler: '+missing.map(([k,n])=>k+' '+n).join(', ')+'.';
+    }
+    for (const rec of (sup.recommendations || []).slice(0,30)) output.textContent += ' '+rec.id+': '+rec.action;
   }
   const storage=data.storage_measurement;
   if (storage) output.textContent += ' Render-disk: '+(storage.state_used_bytes/1048576).toFixed(1)+' MiB brukt, '+storage.remaining_mb+' MiB innenfor sikkerhetsbudsjett; fysisk ledig '+storage.physical_free_mb+' MiB. Målt '+storage.measured_at_utc+'.';
