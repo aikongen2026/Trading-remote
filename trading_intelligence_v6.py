@@ -395,10 +395,7 @@ def supervise(root,now=None):
         from prospective_ai import update
         try:
             prospective=update(root,status,ai,now)
-            # Aggregate only the current model; the complete bounded journal
-            # keeps older model IDs and original observations on private disk.
-            by_model=prospective.pop('by_model',{})
-            prospective['current_model']=by_model.get(ai.get('model_id'),{})
+            # The trial has its own frozen models, independent of rolling fit.
             result['prospective']=prospective
         except (OSError,ValueError,TypeError,KeyError,OverflowError) as exc:
             result['prospective']={'state':'DEFERRED','error_type':type(exc).__name__}

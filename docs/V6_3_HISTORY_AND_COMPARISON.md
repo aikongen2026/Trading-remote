@@ -20,6 +20,7 @@ Additional 25bp stress. No automatic strategy promotion.
 Prospective collection freezes model ID, features, price, friction and current
 action before later 60-minute marks. One candidate per market per half hour,
 deterministic rotation, no overlapping same-symbol horizon. Fresh quotes only,
-missing marks counted, no overwrite/pruning, at most 384 KiB/750 observations;
-stop at capacity until archive. The scheduler and original risk/memory/disk
+missing marks counted, no overwrite/pruning, at most 384 KiB/640 observations;
+freeze the first available model per market for 14 days, without switching when
+rolling training updates. Stop at trial end or capacity until archive. The scheduler and original risk/memory/disk
 guards are unchanged. Existing 24 MiB small research admission remains.

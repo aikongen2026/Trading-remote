@@ -9,7 +9,8 @@ from resource_policy import disk_budget, small_research_allowed
 
 FILE='trading_ai_prospective.json'
 LIMIT=384*1024
-MAX_ROWS=750
+MAX_ROWS=640
+TRIAL_SECONDS=14*86400
 HORIZON=3600
 TOLERANCE=120
 FIELDS=('technical_score','mtf_score','relative_strength','news_score','regime_score','global_risk','intel_score','spread_bps','estimated_rt_cost_bps')
@@ -32,7 +33,18 @@ def update(root,status,ai,now):
         t=epoch(row.get('quote_time'));price=finite(row.get('price'))
         if t is None or not -2<=now-t<=20 or price is None or price<=0: continue
         quotes[(m,symbol)]=(t,price,row)
+    frozen=existing.get('frozen_models',{})
+    if not isinstance(frozen,dict): return {'state':'JOURNAL_INVALID_PRESERVED'}
+    # Freeze the first available model independently for each market. Rolling
+    # training can continue, but this prospective experiment must not change.
     dirty=False
+    modelid=ai.get('model_id')
+    if isinstance(modelid,str) and re.fullmatch(r'[0-9a-f]{16}',modelid):
+        for m in ('STOCK','CRYPTO'):
+            model=(ai.get('models',{}).get('decision_'+m.lower()) or {}).get('model')
+            if m not in frozen and model:
+                frozen[m]={'model_id':modelid,'model':model,'started_at':now}
+                dirty=True
     for r in rows:
         if r['outcome']!='PENDING': continue
         due=r['t']+HORIZON
@@ -42,7 +54,6 @@ def update(root,status,ai,now):
             r['marked_at']=q[0];r['outcome']='MEASURED';dirty=True
         elif now>due+TOLERANCE:
             r['outcome']='MISSING';dirty=True
-    modelid=ai.get('model_id')
     # One deterministic candidate per market per half hour; not chosen by
     # future returns or by the AI's own probability. No overlapping symbol.
     slot=int(now//1800)
@@ -50,11 +61,12 @@ def update(root,status,ai,now):
     last={}
     for r in rows:
         key=(r['market'],r['symbol']);last[key]=max(last.get(key,0),r['t'])
-    if isinstance(modelid,str) and re.fullmatch(r'[0-9a-f]{16}',modelid):
+    if frozen:
         for m in ('STOCK','CRYPTO'):
             if (m,slot) in occupied or len(rows)>=MAX_ROWS: continue
-            model=(ai.get('models',{}).get('decision_'+m.lower()) or {}).get('model')
-            if not model: continue
+            trial=frozen.get(m) or {}
+            model=trial.get('model');modelid=trial.get('model_id')
+            if not model or not 0<=now-trial['started_at']<TRIAL_SECONDS: continue
             eligible=[]
             for (market,s),(t,price,row) in sorted(quotes.items()):
                 if market!=m or t-last.get((m,s),-math.inf)<HORIZON+TOLERANCE: continue
@@ -70,9 +82,15 @@ def update(root,status,ai,now):
                     'recorded_buy':recorded_buy(row.get('action')),'positive_ev':ev>0 if ev is not None else None,
                     'outcome':'PENDING'})
             if eligible:
-                rows.append(eligible[slot%len(eligible)]);dirty=True
+                candidate=eligible[slot%len(eligible)]
+                # Reserve space for eventual outcomes and leave the existing
+                # evidence intact when the fixed-size file reaches its limit.
+                preview=json.dumps({'schema':2,'frozen_models':frozen,'rows':rows+[candidate]},allow_nan=False,separators=(',',':')).encode()
+                pending_count=sum(r['outcome']=='PENDING' for r in rows)+1
+                if len(preview)+pending_count*96<=LIMIT:
+                    rows.append(candidate);dirty=True
     if dirty:
-        raw=json.dumps({'schema':1,'rows':rows},allow_nan=False,separators=(',',':')).encode()
+        raw=json.dumps({'schema':2,'frozen_models':frozen,'rows':rows},allow_nan=False,separators=(',',':')).encode()
         if len(raw)>LIMIT:
             return {'state':'CAP_REACHED_OR_PENDING_UPDATES_DEFERRED','rows':len(existing.get('rows',[]))}
         if not small_research_allowed(disk_budget(root,refresh=True)):
@@ -82,10 +100,10 @@ def update(root,status,ai,now):
             pending.write_bytes(raw);pending.replace(path)
         finally: pending.unlink(missing_ok=True)
     counts=Counter(r['outcome'] for r in rows)
-    models=sorted({r['model_id'] for r in rows})[-12:]
-    # Separate frozen model versions; never merge different models to claim a win.
-    return {'state':'CAP_REACHED' if len(rows)>=MAX_ROWS else 'OBSERVING',
+    finished=bool(frozen) and all(now-v['started_at']>=TRIAL_SECONDS+HORIZON+TOLERANCE for v in frozen.values())
+    # Evaluate each frozen model separately, never pool rolling models.
+    return {'state':'CAP_REACHED' if len(rows)>=MAX_ROWS else 'TRIAL_WINDOW_COMPLETE' if finished else 'OBSERVING',
             'rows':len(rows),'capacity':MAX_ROWS,'outcomes':dict(counts),
-            'by_model':{mid:{m:compare([r for r in rows if r['model_id']==mid and r['market']==m and r['outcome']=='MEASURED'])
-                             for m in ('STOCK','CRYPTO')} for mid in models},
+            'frozen_models':{m:{'model_id':v['model_id'],'started_at':v['started_at'],'duration_days':14} for m,v in frozen.items()},
+            'frozen_results':{m:compare([r for r in rows if r['model_id']==v['model_id'] and r['market']==m and r['outcome']=='MEASURED']) for m,v in frozen.items()},
             'note':'Recorded forecasts are frozen before outcomes. Missing timely quotes remain missing; no retrospective price fills.'}

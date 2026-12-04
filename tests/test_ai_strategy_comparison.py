@@ -39,5 +39,13 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(new['outcome'],'MEASURED')
             self.assertAlmostEqual(new['net'],99)
             self.assertEqual(r['outcomes']['MEASURED'],1)
+            # The rolling model changes, but subsequent trial predictions use
+            # the original fixed model and ID throughout the trial.
+            ai['model_id']='aaaaaaaaaaaaaaaa'
+            status['symbols']['AAPL'].update(price=102,quote_time='2024-01-01T01:30:00+00:00')
+            r=update(root,status,ai,t+5400)
+            latest=json.loads((root/FILE).read_text())['rows'][-1]
+            self.assertEqual(latest['model_id'],'0123456789abcdef')
+            self.assertEqual(latest['p'],old['p'])
     def test_unknown_or_no_samples_not_a_win(self):
         self.assertEqual(compare([])['comparisons']['recorded_buy']['state'],'INSUFFICIENT_MATCHED_EVIDENCE')
