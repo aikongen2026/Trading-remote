@@ -8,7 +8,16 @@ from pathlib import Path
 
 MAGIC=b'TRBKENC1'
 CHUNK=1024*1024
-PUBLIC_KEY=Path(__file__).resolve().parent/'archive_recovery_public.pem'
+def configured_public_key():
+    # No bundled fallback: never encrypt real archives to a key whose owner
+    # has not confirmed possession of the matching private recovery key.
+    raw=os.getenv('TRADINGBOT_ARCHIVE_RECOVERY_PUBLIC_KEY','').strip()
+    if not raw or len(raw)>4096: raise ValueError('recovery_key_not_configured')
+    _,serialization,_,rsa,_,_,_=_primitives()
+    pub=serialization.load_pem_public_key(raw.encode())
+    if not isinstance(pub,rsa.RSAPublicKey) or pub.key_size!=3072:
+        raise ValueError('invalid_recovery_key')
+    return raw.encode()
 
 def _primitives():
     from cryptography.hazmat.primitives import hashes, serialization
@@ -18,7 +27,7 @@ def _primitives():
 
 def encrypt_stream(source, expected_sha, public_key=None):
     hashes,serialization,padding,rsa,Cipher,algorithms,modes=_primitives()
-    pub=serialization.load_pem_public_key(public_key or PUBLIC_KEY.read_bytes())
+    pub=serialization.load_pem_public_key(public_key or configured_public_key())
     if not isinstance(pub,rsa.RSAPublicKey) or pub.key_size<3072:
         raise ValueError('invalid_recovery_key')
     key=os.urandom(32);nonce=os.urandom(12)

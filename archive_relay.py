@@ -118,6 +118,10 @@ def register(app,state_dir):
             attempt=read_record(root,ATTEMPT)
             if time.time()-attempt.get('at',0)<6*3600:
                 return reply({'phase':'deferred','error':'archive_attempt_cooldown'},429)
+            from archive_crypto import configured_public_key
+            try: configured_public_key()
+            except (ValueError,TypeError):
+                return reply({'phase':'deferred','error':'owner_recovery_key_not_configured'},429)
             status,code=BACKUP_JOBS.start(root,profile=PROFILE)
             if status.get('phase') in ('building','ready'):
                 save_record(root,ATTEMPT,{'at':time.time(),'job_id':status['id'],'state':'STARTED'})
@@ -134,10 +138,14 @@ def register(app,state_dir):
         blocked=guard()
         if blocked is not None: return blocked
         if request.method!='GET': return reply({'error':'method'},405)
+        from archive_crypto import configured_public_key
+        try: public_key=configured_public_key()
+        except (ValueError,TypeError):
+            return reply({'error':'owner_recovery_key_not_configured'},429)
         job,error=BACKUP_JOBS.begin_download(root,profile=PROFILE)
         if error: return reply({'error':error},429 if 'budget' in error else 503)
         try:
-            stream=encrypt_stream(job['handle'],job['zip_sha256'])
+            stream=encrypt_stream(job['handle'],job['zip_sha256'],public_key)
             res=Response(stream,mimetype='application/octet-stream',direct_passthrough=True)
             res.headers['Cache-Control']='no-store, private'
             res.headers['X-Content-Type-Options']='nosniff'
