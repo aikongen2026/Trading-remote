@@ -83,15 +83,17 @@ def _slot_values(rows):
 
 def _learn(rows):
     slots=_slot_values(rows)
+    measured=sum(map(len,slots.values()))
+    coverage=100*measured/len(rows) if rows else 0.
     if not slots:
-        return {'slots':0,'days':0,'probabilities':None,'supported':False}
+        return {'slots':0,'days':0,'coverage_pct':0.,'probabilities':None,'supported':False}
     days=len({s//24 for s in slots})
     p={k:round(statistics.mean(sum(a['outcome']==k for a in v)/len(v) for v in slots.values()),6)
        for k in KINDS}
     mean=statistics.mean(statistics.mean(a['net_bps'] for a in v) for v in slots.values())
-    return {'slots':len(slots),'days':days,'probabilities':p,
+    return {'slots':len(slots),'days':days,'probabilities':p,'coverage_pct':round(coverage,2),
             'mean_net_bps':round(mean,3),'stress_mean_net_bps':round(mean-STRESS,3),
-            'supported':len(slots)>=30 and days>=5}
+            'supported':len(slots)>=30 and days>=5 and coverage>=80.}
 
 
 def empirical_review(data):
@@ -110,17 +112,21 @@ def empirical_review(data):
     for r in partitions['train']:
         groups[r['regime']].append(r)
     model={k:_learn(v) for k,v in sorted(groups.items())}
+    if 'UNKNOWN' in model:
+        model['UNKNOWN']['supported']=False
     prior=_learn(partitions['train'])
     out.update(split_utc_epoch=[cut1,cut2],trained_regimes=model,
                baseline=prior,embargoed=len(data)-sum(map(len,partitions.values())))
     for name,rows in partitions.items():
         errors=defaultdict(list);baseline_errors=defaultdict(list)
+        scored=0
         for r in rows:
             a=r['outcomes'].get('immediate_45m')
             group=model.get(r['regime'],{})
             if (a is None or a['outcome'] not in KINDS or not group.get('supported')
                     or not prior.get('supported')):
                 continue
+            scored+=1
             slot=int(r['t'])//3600
             errors[slot].append(sum((group['probabilities'][k]-int(a['outcome']==k))**2 for k in KINDS))
             baseline_errors[slot].append(sum((prior['probabilities'][k]-int(a['outcome']==k))**2 for k in KINDS))
@@ -128,9 +134,11 @@ def empirical_review(data):
         out['partitions'][name]={'opportunities':len(rows),
             'immediate_45m':_metric([r['outcomes'].get('immediate_45m') for r in rows]),
             'calibration_slots':len(errors),'calibration_days':len({s//24 for s in errors}),
+            'calibration_coverage_pct':round(100*scored/len(rows),2) if rows else 0.,
             'multiclass_brier':mean(errors),'baseline_brier':mean(baseline_errors)}
     val=out['partitions']['validation']
     out['validation_passed']=bool(val['calibration_slots']>=15 and val['calibration_days']>=3
+        and val['calibration_coverage_pct']>=80.
         and val['multiclass_brier'] is not None and val['baseline_brier'] is not None
         and val['multiclass_brier']<val['baseline_brier'])
     out['state']='DESCRIPTIVE_CHRONOLOGICAL' if any(g['supported'] for g in model.values()) else 'INSUFFICIENT_EVIDENCE'
