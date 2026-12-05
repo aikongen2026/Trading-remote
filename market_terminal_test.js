@@ -344,6 +344,25 @@ async function testHonestFailuresAndKeyboard() {
   assert.ok(!stale.elements.mtPosition.textContent.includes('987,00'));stale.api.close();
 }
 
+async function testClosedMarketAndFreshPosition() {
+  const h=harness();h.api.open('AAPL');await tick();
+  const old=new Date(Date.now()-60000).toISOString();
+  const s=sampleStatus();s.symbols.AAPL.pos_qty=0;
+  s.symbols.AAPL.pnl={...s.symbols.AAPL.pnl,open_state:'FLAT',open_asof:new Date().toISOString()};
+  h.api.updateStatus(s);
+  const data=payload('AAPL',{stale:true,market_session:'CLOSED',position:{state:'STALE',qty:null,asof:old},levels:[]});
+  data.markers[0]={...data.markers[0],side:'sell',pnl_basis:'FIFO_GROSS_USD',pnl_asof:s.last_update,realized_gross_usd:-.23};
+  await h.reply(h.chartRequests()[0],data);
+  assert.match(h.elements.mtWarnings.textContent,/Aksjemarkedet er stengt/);
+  assert.match(h.elements.mtPosition.textContent,/Ingen posisjon/);
+  assert.ok(!h.elements.mtPosition.textContent.includes('Posisjonssnapshot er utdatert'));
+  assert.ok(h.elements.mtPosition.textContent.includes('Ingen åpen beholdning'));
+  assert.match(h.elements.mtFills.textContent,/−0,23 USD/);
+  h.api.updateStatus({...s,symbol_pnl:{status:'PENDING',asof:s.last_update}});
+  assert.match(h.elements.mtFills.textContent,/Ikke avstemt/);
+  h.api.close();
+}
+
 async function testBoundedRetry() {
   const h=harness();h.api.open('AAPL');await tick();
   await h.reply(h.chartRequests()[0],{ok:false,error:'chart_api_budget',retry_after_sec:5},503);
@@ -427,6 +446,6 @@ function testOfficialVendorApi() {
 
 const watchdog=setTimeout(()=>{console.error('market_terminal_test: asynchronous test did not finish');process.exitCode=1;},5000);
 (async()=>{
-  testMath();testUniverse();testOfficialVendorApi();await testLifecycle();await testRacesAndVisibility();await testHonestFailuresAndKeyboard();await testBoundedRetry();
+  testMath();testUniverse();testOfficialVendorApi();await testLifecycle();await testRacesAndVisibility();await testHonestFailuresAndKeyboard();await testClosedMarketAndFreshPosition();await testBoundedRetry();
   console.log('market_terminal_test: passed (official LWC API, bounded data, indicators, freshness, safe rendering, visibility, cancellation, focus)');
 })().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>clearTimeout(watchdog));

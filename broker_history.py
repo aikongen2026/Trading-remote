@@ -232,6 +232,7 @@ class BrokerHistory:
                         and datetime.fromisoformat(sale['fill_time']).timestamp()==marker['fill_epoch']):
                     marker['realized_gross_usd']=sale['gross_usd']
                     marker['pnl_basis']='FIFO_GROSS_USD'
+                    marker['pnl_asof']=report['asof']
 
     def _log_symbol_pnl(self):
         with self.lock:

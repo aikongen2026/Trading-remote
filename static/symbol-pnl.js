@@ -89,7 +89,15 @@
     }
     else if(realizedState==='INCOMPLETE'){
       realized.text='Ufullstendig';
-      realized.detail='Samlet resultat kan ikke beregnes fra det verifiserte handelsgrunnlaget. Inngangskurs kan mangle, eller handler og beholdning kan kreve avklarte justeringer. Et delresultat vises ikke som samlet gevinst eller tap.';
+      realized.detail='Samlet resultat kan ikke beregnes fra det verifiserte handelsgrunnlaget.';
+      const reasons={UNALLOCATED_CRYPTO_FEE:'Ufordelt kryptogebyr eller manglende meglerklassifisering.',
+        MISSING_OPENING_COST_BASIS:'Inngangsgrunnlag mangler.',QUANTITY_OR_BASIS_ADJUSTMENT:'Beholdningsjustering må avklares.',
+        EXECUTION_CORRECTION_UNRESOLVED:'Handelskorreksjon må avklares.',AMBIGUOUS_FILL_ORDER:'Rekkefølgen er uklar.',
+        INVALID_FILL:'Ugyldig utførelse.',SHORT_BASIS_UNSUPPORTED:'Short-regnskap støttes ikke.',
+        CONFLICTING_FILL_ID:'Motstridende utførelser.',UNSUPPORTED_INSTRUMENT_OR_CURRENCY:'Instrument eller valuta støttes ikke.'};
+      const details=String(p.realized_reason||'').split(',').map(code=>Object.hasOwn(reasons,code)?reasons[code]:null).filter(Boolean);
+      if(details.length)realized.detail+=' '+details.join(' ');
+      realized.detail+=' Et delresultat vises ikke som samlet gevinst eller tap.';
     }else if(realizedAmount===null)realized.detail='Avventer verifisert handelshistorikk. Ingen gevinst eller tap er beregnet fra kjøps- og salgssignaler.';
     const realizedAt=timestamp(p.realized_asof);
     if(realizedAt)realized.detail+=' Historikk kontrollert '+realizedAt+' (norsk tid).';

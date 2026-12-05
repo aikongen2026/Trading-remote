@@ -120,7 +120,9 @@
       const id=String(item.id || '').slice(0,160);
       const identity=id || [time,at,item.side,price,qty].join(':');
       if (seen.has(identity)) continue;
-      seen.add(identity); result.push({id,time,fill_epoch:at,side:item.side,price,qty});
+      const gross=item.side==='sell' && item.pnl_basis==='FIFO_GROSS_USD'?number(item.realized_gross_usd):null;
+      seen.add(identity); result.push({id,time,fill_epoch:at,side:item.side,price,qty,
+        ...(gross!==null && typeof item.pnl_asof==='string'?{realized_gross_usd:gross,pnl_asof:item.pnl_asof}:{})});
     }
     return result.sort((a,b)=>a.time-b.time || a.fill_epoch-b.fill_epoch).slice(-MAX_MARKERS);
   }
@@ -317,7 +319,7 @@
     const add=(value,age)=>{const at=Date.parse(value||'')+age+1;if(Number.isFinite(at) && at>now)deadlines.push(at);};
     add(state.status?.last_update||state.status?.market_chart_universe?.asof,STATUS_MAX_AGE_MS);
     for(const item of rows){add(item.row.pnl?.open_asof,15000);add(item.row.pnl?.realized_asof,660000);}
-    if(deadlines.length)state.statusTimer=window.setTimeout(()=>{state.statusTimer=null;renderWatchlist();},Math.max(1,Math.min(...deadlines)-now));
+    if(deadlines.length)state.statusTimer=window.setTimeout(()=>{state.statusTimer=null;renderWatchlist();renderPosition();renderLevels();renderFills();},Math.max(1,Math.min(...deadlines)-now));
   }
   function renderUniverseSummary(all) {
     const summary=universeSummary(state.status,all),counts=[];
@@ -327,7 +329,14 @@
     add('i aktivt aksjeutvalg',summary.active,'Botens dynamiske utvalg. Åpne posisjoner kan komme i tillegg til grunnstørrelsen. Alle øvrige handelsvilkår gjelder fortsatt.');
     add('kryptopar i botens univers',summary.crypto,'Kryptopar i botens konfigurasjon. Markedsmodus og risikokontroller avgjør om de handles.');
     add('åpne posisjonssymboler',summary.positions,'Bekreftede åpne posisjoner i siste tilgjengelige kontosnapshot, også eventuelle manuelle handler.');
-    add('symboler avsluttet siste 7 d',summary.traded,'Symboler med bekreftede helt eller delvis avsluttede handler i kontoens siste syvdagersrapport.');
+    if(summary.traded===null){
+      const verified=all.filter(item=>item.row.pnl?.realized_state==='OK' && hasClosedTrades(item.row)).length;
+      if(verified){
+        const node=make('span','mtUniverseCount');
+        node.title='Verifisert minimum; andre symboler har ufullstendig regnskapsgrunnlag.';
+        node.append(make('strong','','Minst '+pretty(verified,0)),make('span','','symboler avsluttet siste 7 d'));counts.push(node);
+      }else add('symboler avsluttet siste 7 d',null,'Ufullstendig eller utdatert regnskapsgrunnlag.');
+    }else add('symboler avsluttet siste 7 d',summary.traded,'Symboler med bekreftede helt eller delvis avsluttede handler i kontoens siste syvdagersrapport.');
     replace($('mtUniverseCounts'),counts);
     const notes=['TradingView-treff er en separat markedsoversikt. Botens utvalg og kontoens handler vises her.'];
     if(summary.state==='MARKET_CLOSED')notes.push('Aksjemarkedet er stengt for botens nåværende sesjon.');
@@ -368,15 +377,24 @@
     const at=Date.parse(position.asof||''),age=Date.now()-at;
     return Number.isFinite(at) && age>=0 && age<=15000;
   }
+  function displayedPosition(row=currentRow()) {
+    const chart=state.data?.position,p=row?.pnl;
+    const rowAt=Date.parse(p?.open_asof||''),chartAt=Date.parse(chart?.asof||'');
+    // The main dashboard polls faster than the price chart. Prefer its
+    // newer authoritative snapshot, including an explicit unknown state.
+    const useRow=p && ((Number.isFinite(rowAt) && (!Number.isFinite(chartAt)||rowAt>=chartAt)) ||
+      (!['OK','FLAT'].includes(p.open_state) && Number.isFinite(Date.parse(state.status?.last_update||'')) &&
+        (!Number.isFinite(chartAt)||Date.parse(state.status.last_update)>=chartAt)));
+    return useRow?{state:p.open_state,asof:p.open_asof,qty:p.open_state==='FLAT'?0:row.pos_qty,
+      avg_entry:row.avg_entry,unrealized_usd:p.unrealized_usd,unrealized_pct:p.unrealized_pct}:chart;
+  }
   function renderPosition() {
     const node=$('mtPosition');if(!node)return;
-    const children=[make('h3','',state.symbol+' · PAPER')], row=currentRow();
-    let model=pnlModel(row);
-    const position=state.data?.position, fresh=freshSnapshot(position);
-    if(!row && position){
-      model=pnlModel({pnl:{open_state:position.state,open_asof:position.asof,
-        unrealized_usd:position.unrealized_usd,unrealized_pct:position.unrealized_pct}});
-    }
+    const children=[make('h3','',state.symbol+' · PAPER')], row=currentRow(),p=row?.pnl;
+    const position=displayedPosition(row),fresh=freshSnapshot(position);
+    const model=pnlModel({pnl:{...p,open_state:fresh?position.state:(position?.asof?'STALE':'UNAVAILABLE'),
+      open_asof:position?.asof,unrealized_usd:fresh?position.unrealized_usd:null,
+      unrealized_pct:fresh?position.unrealized_pct:null}});
     for(const part of [model.realized,model.open]){
       const line=make('p','mtPositionLine');line.title=part.detail;
       line.append(make('span','',part.label+': '),make('strong',part.className,part.text));children.push(line);
@@ -386,18 +404,27 @@
     else if(position && !fresh)children.push(make('p','mtMuted','Posisjonssnapshot er utdatert eller utilgjengelig.'));
     if(position?.asof)children.push(make('small','mtMuted','Meglersnapshot '+timeText(position.asof)+' · norsk tid'));
     const coverage=state.data?.coverage;
-    if(coverage)children.push(make('p','mtMuted',coverage.levels_snapshot_verified && fresh?
+    if(fresh && position.state==='FLAT')children.push(make('p','mtMuted','Ingen åpen beholdning å beskytte i siste meglersnapshot.'));
+    else if(coverage)children.push(make('p','mtMuted',currentLevels().length>1 && fresh?
       'Prislinjer viser verifiserte nivåer i siste meglersnapshot. Listen over åpne ordrer kan være ufullstendig.':
       'Stop- og limitordrer kan ikke bekreftes i dette utsnittet. Ingen linje betyr ikke at posisjonen mangler beskyttelse.'));
+    if(model.realized.text==='Ufullstendig')children.push(make('p','mtMuted',model.realized.detail));
     replace(node,children);
   }
   function renderFills() {
     const rows=[];
     for(const marker of state.markers.slice().sort((a,b)=>b.fill_epoch-a.fill_epoch)){
-      const tr=make('tr');
+      const tr=make('tr'),meta=state.status?.symbol_pnl;
+      const current=freshAt(marker.pnl_asof,600000) && (!meta ||
+        (meta.status==='OK' && Date.parse(meta.asof||'')<=Date.parse(marker.pnl_asof||'')));
+      const gross=current?number(marker.realized_gross_usd):null;
       [timeText(marker.fill_epoch),marker.side==='buy'?'Kjøp':'Salg',pretty(marker.qty,8),price(marker.price)].forEach((value,index)=>{
-        tr.append(make('td',index===1?(marker.side==='buy'?'pos':'neg'):'',value));
-      });rows.push(tr);
+        tr.append(make('td',index===1?'mtMuted':'',value));
+      });
+      const pnl=make('td',gross===null?'mtMuted':gross>0?'pos':gross<0?'neg':'',
+        marker.side==='buy'?'—':gross===null?'Ikke avstemt':(window.TradingSymbolPnl?.money(gross)||pretty(gross,6)));
+      pnl.title='Realisert brutto FIFO for denne utførelsen, når fullstendig grunnlag er bekreftet. Ikke netto etter gebyrer.';
+      tr.append(pnl);rows.push(tr);
     }
     const available=state.data?.coverage?.marker_history_available===true;
     const pending=['fill_archive_sync_pending','fill_archive_stale','fill_archive_unavailable','fill_correction_unresolved']
@@ -406,7 +433,7 @@
       const message=!state.data?'Utførelser vises når pris- og handelsgrunnlaget er hentet.':
         !available || pending?'Handelsgrunnlaget er utilgjengelig eller avventer synkronisering. Utførelser i dette utsnittet er ukjent.':
         'Ingen utførelser funnet i det innleste handelsarkivet for grafens tidsutsnitt. Arkivet kan være ufullstendig.';
-      const tr=make('tr'),cell=make('td','mtMuted',message);cell.colSpan=4;tr.append(cell);rows.push(tr);
+      const tr=make('tr'),cell=make('td','mtMuted',message);cell.colSpan=5;tr.append(cell);rows.push(tr);
     }
     replace($('mtFills'),rows);text('mtCount',!available && !state.markers.length?'(ukjent)':'('+state.markers.length+' viste · maks '+MAX_MARKERS+')');
   }
@@ -443,7 +470,9 @@
     text('mtSource',sourceLabel+(source.fallback?' · reservekilde':'')+' · '+state.interval+' · '+state.bars.length+'/'+MAX_BARS+' barer · tidssone Europe/Oslo');
     const notes=[];
     if(data.refresh_failed)notes.push('Oppdateringen av kursene er satt på pause. Forrige verifiserte prisutsnitt beholdes, og posisjonslinjene er skjult.');
-    else if(data.stale)notes.push('Siste prisbar er '+timeText(data.last_bar_at)+'. Kursene er eldre enn intervallet tilsier; børsstenging kan være årsaken.');
+    const closed=data.market==='STOCK' && session==='CLOSED';
+    if(!data.refresh_failed && closed)notes.push('Aksjemarkedet er stengt. Siste tilgjengelige prisbar: '+timeText(data.last_bar_at)+'.');
+    else if(!data.refresh_failed && data.stale)notes.push('Siste prisbar er '+timeText(data.last_bar_at)+'. Kursene er eldre enn intervallet tilsier.');
     if(coverage.history_complete===false)notes.push('Begrenset tidsutsnitt. Dette er ikke hele pris- eller handelshistorikken.');
     if(number(coverage.invalid_bars)>0)notes.push(pretty(coverage.invalid_bars,0)+' ugyldige prisbarer er utelatt.');
     if(number(coverage.invalid_fills)>0 || number(coverage.markers_omitted)>0)notes.push('Noen utførelser kan ikke plasseres sikkert og er utelatt fra grafen.');
@@ -453,8 +482,12 @@
     notes.push('Grafen viser opptil '+MAX_BARS+' prisbarer og de siste '+MAX_MARKERS+' plasserbare utførelsene i perioden. Markører er utførte handler, ikke signaler.');
     notes.push('Indikatorer beregnes fra det viste utsnittet og starter på nytt etter uventede hull i kursdataene.');
     if(state.bars.length)notes.push('Prisutsnitt: '+timeText(state.bars[0].time)+' – '+timeText(state.bars[state.bars.length-1].time)+' (Oslo).');
+    const alert=Boolean(data.refresh_failed || (data.stale && !closed) ||
+      number(coverage.invalid_bars)>0 || number(coverage.invalid_fills)>0 ||
+      (data.warnings||[]).some(code=>!['local_chart_aggregated','local_chart_partial_history','fill_markers_partial'].includes(code)));
+    if($('mtWarnings'))$('mtWarnings').className='mtWarnings'+(alert?' mtWarningsAlert':'');
     text('mtWarnings',notes.join(' '));
-    setStatus((data.stale?'Historiske/eldre kurser':'Kurser oppdatert')+' · siste bar '+timeText(data.last_bar_at)+' · marked '+session+' · '+state.markers.length+' utførelser'+(data.cached?' · mellomlagret':''));
+    setStatus((closed?'Aksjemarked stengt':data.stale?'Historiske/eldre kurser':'Kurser oppdatert')+' · siste bar '+timeText(data.last_bar_at)+' · marked '+session+' · '+state.markers.length+' utførelser'+(data.cached?' · mellomlagret':''));
   }
   function chartOptions(element,height) {
     return {
@@ -529,9 +562,17 @@
   function renderOhlc(bar) {
     text('mtOhlc',bar?timeText(bar.time)+' · O '+price(bar.open)+'  H '+price(bar.high)+'  L '+price(bar.low)+'  C '+price(bar.close)+' USD · volum '+pretty(bar.volume,4):'Ingen verifiserte prisbarer.');
   }
+  function currentLevels() {
+    const position=displayedPosition(),chart=state.data?.position;
+    if(!freshSnapshot(position) || position.state!=='OK' ||
+      number(position.qty)!==number(chart?.qty))return [];
+    const avg=number(position.avg_entry),prior=number(chart?.avg_entry);
+    if(avg!==null && prior!==null && avg!==prior)return [];
+    return visibleLevels(state.data);
+  }
   function renderLevels() {
     const series=state.series?.candles;if(!series)return;
-    const levels=visibleLevels(state.data);
+    const levels=currentLevels();
     const key=levels.length?JSON.stringify([state.symbol,state.data.position.asof,levels.map(level=>[level.kind,level.price,level.order_status,level.remaining_qty])]):'';
     if(key===state.levelKey)return;
     if(state.levelTimer!==null){window.clearTimeout(state.levelTimer);state.levelTimer=null;}
@@ -703,7 +744,7 @@
   function updateStatus(status) {
     if(!status || typeof status!=='object')return;
     state.status=status;
-    if(state.opened){renderWatchlist();renderPosition();renderLevels();}
+    if(state.opened){renderWatchlist();renderPosition();renderLevels();renderFills();}
   }
   function visibleFocusables() {
     const overlay=$('mtOverlay');if(!overlay)return [];
