@@ -222,3 +222,71 @@ def edge_admission_summary(symbols_state):
             m["other_gates_pass"] += int(other)
             m["other_gates_and_edge_pass"] += int(other and bool(t.get("edge_ok")))
     return result
+
+
+def submit_crypto_outcomes(worker,intelligence,cache,symbols,limit):
+    """Independent, paced caller for causal minute-bar outcome marking.
+
+    Only the proven crypto minute cache is used. The positive price argument
+    is an admission value for the existing journal, not the horizon label.
+    """
+    submitted=0
+    for symbol in list(dict.fromkeys(symbols))[:64]:
+        bars=cache.research_bars(symbol,max_rows=max(1,min(4096,int(limit))))
+        if not bars:
+            continue
+        try:
+            price=float(bars[-1].get('c'))
+        except (ValueError,TypeError,OverflowError):
+            continue
+        if not math.isfinite(price) or price<=0:
+            continue
+        submitted+=int(bool(worker.submit_periodic(("learning","CRYPTO",symbol),30,
+            intelligence.update_learning_outcomes,symbol,price,bars=bars)))
+    return submitted
+
+
+def crypto_entry_audit(symbols_state):
+    """Bounded public-symbol diagnostics; no gate or order side effects."""
+    def finite(v):
+        try:
+            n=float(v)
+            return round(n,4) if math.isfinite(n) else None
+        except (ValueError,TypeError,OverflowError):
+            return None
+    rows={}
+    for symbol,st in symbols_state.items():
+        if st.get("market")!="CRYPTO" or (finite(st.get("signal")) or 0)<=0:
+            continue
+        qty=finite(st.get("pos_qty"))
+        if qty is None or qty!=0:
+            continue
+        d=st.get("debug") or {}
+        limits=d.get("edge_thresholds") or {}
+        rows[str(symbol)[:32]]={
+            "action":str(st.get("action") or "NONE").split(":")[0][:80],
+            "strategy":str(d.get("effective_strategy") or "")[:20],
+            "tier":finite(d.get("crypto_tier")),
+            "score":finite(d.get("intel_score")),
+            "score_required":finite(d.get("tier_score_threshold")),
+            "net_ev_bps":finite(d.get("ev_bps")),
+            "cost_bps":finite(d.get("estimated_rt_cost_bps")),
+            "strict_ev_required_bps":finite(limits.get("minimum_net_edge_bps")),
+            "research_ev_required_bps":finite(d.get("research_minimum_ev_bps")),
+            "direction_probability_pct":finite(d.get("prob_up_pct")),
+            "target_probability_pct":finite(d.get("p_tp_before_sl_pct")),
+            "breakeven_probability":finite(limits.get("breakeven_target_probability")),
+            "target_probability_validated":d.get("target_probability_validated") is True,
+            "calibration_samples":finite(limits.get("calibration_samples")),
+            "quote_fresh":d.get("quote_fresh") is True,
+            "bar_fresh":d.get("bar_fresh") is True,
+            "spread_bps":finite(d.get("spread_bps")),
+            "target_pct":finite(d.get("dynamic_tp_pct")),
+            "stop_pct":finite(d.get("dynamic_sl_pct")),
+            "horizon_min":finite(d.get("forecast_horizon_min")),
+            "risk_veto":d.get("risk_veto") is True,
+            "event_blackout":d.get("event_blackout") is True,
+        }
+        if len(rows)>=64:
+            break
+    return {"order_authority":False,"basis":"existing_model_estimates_not_fills","candidates":rows}

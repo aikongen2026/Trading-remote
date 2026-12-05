@@ -1781,6 +1781,7 @@ def main() -> None:
     from market_learning import MarketLearning
     market_learning = MarketLearning(time.time(),state_dir=STATE_DIR)
     last_market_learning = -1e10
+    last_crypto_outcomes_submit = -1e10
     last_research_cache_submit = -1e10
 
     cached_clock: Dict[str, Any] = {"value": None, "ts": 0.0}
@@ -3574,10 +3575,18 @@ def main() -> None:
                                 st["action"] = "QUOTE_STALE" if quote_is_stale and st["pos_qty"] <= 0 else "HOLD"
                         except Exception as e:
                             st["error"] = str(e)
-                        if intelligence_enabled and st.get("price") and not quote_is_stale:
-                            research.submit_periodic(("learning", "CRYPTO", sym), 30, intelligence.update_learning_outcomes, sym, st.get("price"), bars=crypto_bars_cache.get_bars(sym))
                         symbols_state[sym] = st
 
+            # Labels are historical completed minute bars, not the current
+            # quote. Do not starve older outcomes when an entry/exit branch
+            # continues early or a quote is stale. Provenance remains strict.
+            # Pace before copying the bounded cache; no extra market requests.
+            if (intelligence_enabled and trade_crypto and state_disk['telemetry_allowed']
+                    and timeframe.strip().lower() in ('1min','1m','1t')
+                    and time.monotonic()-last_crypto_outcomes_submit>=30):
+                last_crypto_outcomes_submit=time.monotonic()
+                from trade_health import submit_crypto_outcomes
+                submit_crypto_outcomes(research,intelligence,crypto_bars_cache,crypto_symbols,limit)
             mark_phase("crypto_execution")
             # A bounded research companion has no broker or order interface.
             # Sample after execution, without changing the champion's inputs.
@@ -3806,6 +3815,9 @@ def main() -> None:
                     f"rank_audit={rank_audit} config={out['entry_diagnostics']['effective_config']} "
                     f"order_audit={out['order_audit']} notes={out['notes']}"
                 )
+                from trade_health import crypto_entry_audit
+                print("CRYPTO_ENTRY_AUDIT "+json.dumps(crypto_entry_audit(symbols_state),
+                    allow_nan=False,separators=(",",":")),flush=True)
                 print("PAPER_AI_STOCK_PILOT " + json.dumps(out["paper_ai_stock_pilot"]),flush=True)
                 print("SYMBOL_PNL_STATUS " + json.dumps(symbol_pnl_meta), flush=True)
                 _learning=out["independent_market_learning"]

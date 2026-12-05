@@ -29,6 +29,13 @@ JOURNAL_WINDOW_WIDTH=384
 SUPERVISOR='trading_ai_supervisor.json'
 JFEATURES=('technical','mtf','relative','news','regime','global_risk','composite','spread_bps','estimated_cost_bps')
 TECHNICAL_FEATURES=('technical','mtf','relative','spread_bps','estimated_cost_bps')
+# Crypto relative strength is currently a constant zero. Do not require that
+# field or unrelated external news features for a separate technical cohort.
+CRYPTO_TECHNICAL_FEATURES=('technical','mtf','spread_bps','estimated_cost_bps')
+CRYPTO_BUCKETS=64
+CRYPTO_ROWS_PER_BUCKET=8
+CRYPTO_BUCKET_SECONDS=7200
+CRYPTO_SAMPLE_MAX_ROWS=7*CRYPTO_BUCKETS*CRYPTO_ROWS_PER_BUCKET
 CFEATURES=('return_5m_bps','return_15m_bps','return_60m_bps','volatility_bps','range_position','relative_volume','stop_bps','target_bps','cost_bps')
 STOCKS=('SPY','QQQ','IWM','AAPL','MSFT','NVDA','XLE','XLF')
 DOC=Path(__file__).resolve().parent/'docs'/'TRADING_KNOWLEDGE_AND_EVIDENCE.md'
@@ -150,10 +157,91 @@ def readonly(path,deadline):
         raise
 
 
+JOURNAL_FIELDS="""id,substr(ts,1,80) AS ts,substr(symbol,1,40) AS symbol,
+    substr(market,1,10) AS market,signal,price,position_qty,
+    substr(event_type,1,20) AS event_type,quote_age_sec,
+    technical,mtf,relative,news,regime,global_risk,composite,
+    spread_bps,estimated_cost_bps,outcome_60m,outcome_15m,
+    substr(action,1,100) AS action,expected_value_bps"""
+
+
+def crypto_snapshot_rows(path,now,*,time_budget=4,memory_ok=lambda:True):
+    """Bounded, indexed extra coverage of the seven existing crypto symbols.
+
+    Fixed 2-hour calendar buckets, spread across the available 90-day span
+    and its most recent day. Select on ex-ante fields only, not outcomes.
+    No full table scan, schema changes, network, or execution authority.
+    """
+    from market_learning import UNIVERSE
+    meta={'state':'UNAVAILABLE','plan':'CRYPTO_FIXED_TIME_BUCKETS_V1',
+          'max_rows':CRYPTO_SAMPLE_MAX_ROWS,'rows':0,'symbols':{},'partial':False}
+    rows=[]
+    deadline=time.monotonic()+time_budget
+    if not memory_ok() or time_budget<=0:
+        return rows,{**meta,'state':'DEFERRED','partial':True}
+    try:
+        with closing(readonly(path,deadline)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_decisions_sym_ts'").fetchone():
+                return rows,{**meta,'state':'INDEX_UNAVAILABLE'}
+            mature=int(now-EMBARGO)
+            for symbol in UNIVERSE:
+                if time.monotonic()>deadline or not memory_ok():
+                    meta['partial']=True
+                    break
+                first=db.execute("""SELECT ts FROM decisions INDEXED BY idx_decisions_sym_ts
+                    WHERE symbol=? AND ts>=? AND ts<=? ORDER BY ts LIMIT 1""",
+                    (symbol,iso(now-90*86400),iso(mature))).fetchone()
+                if not first or epoch(first[0]) is None:
+                    meta['symbols'][symbol]={'buckets_planned':0,'buckets_read':0,'rows':0}
+                    continue
+                lo=max(int(now-90*86400),int(epoch(first[0])))
+                # Start a bucket at the first observed timestamp's UTC grid
+                # boundary; never use a partial final hour as a new cohort.
+                first_slot=lo//CRYPTO_BUCKET_SECONDS
+                last_slot=mature//CRYPTO_BUCKET_SECONDS
+                n=last_slot-first_slot+1
+                if n<=0:
+                    continue
+                recent=min(16,n)
+                older=n-recent
+                old_count=min(CRYPTO_BUCKETS-recent,older)
+                old_slots={first_slot+round(i*(older-1)/max(1,old_count-1))
+                           for i in range(old_count)}
+                slots=sorted(old_slots|set(range(last_slot-recent+1,last_slot+1)),reverse=True)
+                entry={'buckets_planned':len(slots),'buckets_read':0,'rows':0}
+                meta['symbols'][symbol]=entry
+                for slot in slots:
+                    if time.monotonic()>deadline or not memory_ok():
+                        meta['partial']=True
+                        break
+                    lower=max(lo,slot*CRYPTO_BUCKET_SECONDS)
+                    upper=min(mature+1,(slot+1)*CRYPTO_BUCKET_SECONDS)
+                    if lower>=upper:
+                        continue
+                    part=db.execute("SELECT "+JOURNAL_FIELDS+"""
+                        FROM decisions INDEXED BY idx_decisions_sym_ts
+                        WHERE symbol=? AND ts>=? AND ts<? AND market='CRYPTO'
+                        AND event_type='SNAPSHOT' AND signal>0
+                        AND abs(position_qty)<1e-9 AND quote_age_sec BETWEEN 0 AND 20
+                        AND estimated_cost_bps BETWEEN 0 AND 2000 AND price>0
+                        ORDER BY ts,id LIMIT ?""",
+                        (symbol,iso(lower),iso(upper),CRYPTO_ROWS_PER_BUCKET)).fetchall()
+                    rows.extend(part)
+                    entry['rows']+=len(part)
+                    entry['buckets_read']+=1
+                if meta['partial']:
+                    break
+        meta['state']='PARTIAL' if meta['partial'] else 'SAMPLED'
+    except (sqlite3.Error,OSError,ValueError) as exc:
+        meta.update(state='PARTIAL' if rows else 'UNAVAILABLE',partial=True,error_type=type(exc).__name__)
+    meta['rows']=len(rows)
+    return rows,meta
+
+
 def journal_samples(root,now,time_budget=12,memory_ok=lambda:True):
-    """Sample ID windows across the journal, independently of outcome."""
+    """Sample ID windows and a separate bounded crypto cohort, without outcome selection."""
     path=Path(root)/'learning_v3.sqlite'
-    groups={'STOCK':[],'CRYPTO':[],'STOCK_TECH':[],'STOCK_EXIT':[]}
+    groups={'STOCK':[],'CRYPTO':[],'CRYPTO_TECH':[],'STOCK_TECH':[],'STOCK_EXIT':[]}
     meta={'state':'UNAVAILABLE','source':'learning_v3.sqlite','rows':0,'windows_read':0,'windows_planned':0,'partial':False,
           'sampling_plan':'FIXED_ID_WINDOWS_64_V1','max_rows':JOURNAL_WINDOWS*JOURNAL_WINDOW_WIDTH,
           'exit_nonoverlap_seconds':EXIT_SAMPLE_EMBARGO}
@@ -175,20 +263,22 @@ def journal_samples(root,now,time_budget=12,memory_ok=lambda:True):
             for anchor in anchors:
                 if time.monotonic()>deadline or not memory_ok():
                     break
-                part=db.execute('''SELECT id,substr(ts,1,80) AS ts,substr(symbol,1,40) AS symbol,
-                    substr(market,1,10) AS market,signal,price,position_qty,
-                    substr(event_type,1,20) AS event_type,quote_age_sec,
-                    technical,mtf,relative,news,regime,global_risk,composite,
-                    spread_bps,estimated_cost_bps,outcome_60m,outcome_15m,
-                    substr(action,1,100) AS action,expected_value_bps
-                    FROM decisions WHERE id BETWEEN ? AND ? ORDER BY id''',
+                part=db.execute('SELECT '+JOURNAL_FIELDS+
+                    ' FROM decisions WHERE id BETWEEN ? AND ? ORDER BY id',
                     (max(lo,anchor-width+1),anchor)).fetchall()
                 rows.extend(part);meta['windows_read']+=1
             meta['state']='SAMPLED'
     except (sqlite3.Error,OSError,ValueError) as exc:
         meta.update(state='PARTIAL' if rows else 'UNAVAILABLE',partial=True,error_type=type(exc).__name__)
     meta['partial']=meta['partial'] or meta['windows_read']<meta['windows_planned']
+    # Reserve a separate small read budget so stock sampling is unchanged.
+    # Missing index or resource pressure cannot trigger an unbounded scan.
+    extra,meta['crypto_coverage']=crypto_snapshot_rows(path,now,
+        time_budget=min(4.,max(0.,time_budget)),memory_ok=memory_ok)
     unique={r['id']:r for r in rows}
+    meta['base_rows']=len(unique)
+    unique.update({r['id']:r for r in extra})
+    meta['crypto_additional_rows']=len(unique)-meta['base_rows']
     meta['rows']=len(unique)
     counts={m:Counter() for m in groups};ordered=[]
     for i,r in enumerate(unique.values()):
@@ -221,9 +311,21 @@ def journal_samples(root,now,time_budget=12,memory_ok=lambda:True):
                 ordered.append((t,r['id'],lane,symbol,tech,cost,r))
         if m=='STOCK_EXIT':
             continue
+        if m=='CRYPTO':
+            lane='CRYPTO_TECH'
+            counts[lane]['raw']+=1
+            tech=[num(r[k]) for k in CRYPTO_TECHNICAL_FEATURES]
+            if any(v is None or abs(v)>1e5 for v in tech) or tech[-2]<0:
+                counts[lane]['missing_features']+=1
+            else:
+                ordered.append((t,r['id'],lane,symbol,tech,cost,r))
         x=[num(r[k]) for k in JFEATURES]
-        if any(v is None or abs(v)>1e5 for v in x):
-            c['missing_features']+=1;continue
+        absent=[k for k,v in zip(JFEATURES,x) if v is None or abs(v)>1e5]
+        if absent:
+            c['missing_features']+=1
+            if m=='CRYPTO':
+                c.update('missing_'+k for k in absent)
+            continue
         ordered.append((t,r['id'],m,symbol,x,cost,r))
     last={}
     for t,_id,m,symbol,x,cost,r in sorted(ordered,key=lambda x:(x[0],x[1])):
@@ -246,7 +348,7 @@ def journal_samples(root,now,time_budget=12,memory_ok=lambda:True):
         else:
             groups[m].append((t,x,outcome*10000-cost,{'action':r['action'],'ev':num(r['expected_value_bps'])}))
     meta['markets']={m:dict(c) for m,c in counts.items()}
-    meta['note']='Sampled flat positive snapshots; independent technical-only stock cohort; separate held-stock 15m exit labels. Legacy session, ownership and feed provenance incomplete. No realized fill claim.'
+    meta['note']='Sampled flat positive snapshots; separate technical-only stock and crypto cohorts; separate held-stock 15m exit labels. Crypto coverage uses fixed indexed time buckets and no outcome selection. Legacy session, ownership and feed provenance incomplete. No realized fill claim.'
     return groups,meta
 
 
@@ -407,6 +509,16 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True):
         if not memory_ok(): raise RuntimeError('ai_memory_deferred')
         models['decision_'+market.lower()]=fit(journal[market],JFEATURES)
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
+    # A separate technical-only crypto challenger does not replace the
+    # full-feature model or participate in entry decisions. Preserve its
+    # original cost-adjusted 60m label and chronological embargo.
+    challenger=fit(journal['CRYPTO_TECH'],CRYPTO_TECHNICAL_FEATURES,'net_mark')
+    models['decision_crypto']['technical_challenger']={k:challenger[k] for k in (
+        'state','target','features','model','samples','development','holdout',
+        'development_days','holdout_days','split_utc','brier','baseline_brier',
+        'high_score_count','high_score_mean_net_mark_bps','high_score_cost_stress_bps') if k in challenger}
+    models['decision_crypto']['technical_challenger'].update(
+        cohort='PREDECLARED_CRYPTO_TECHNICAL_ONLY',order_authority=False,auto_promotion=False)
     models['pilot_stock']=fit(journal['STOCK_TECH'],TECHNICAL_FEATURES,'net_mark')
     models['pilot_stock']['cohort']='PREDECLARED_TECHNICAL_ONLY'
     models['exit_stock']=fit(journal['STOCK_EXIT'],TECHNICAL_FEATURES,'exit_mark')
