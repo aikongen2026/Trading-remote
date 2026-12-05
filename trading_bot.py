@@ -1782,6 +1782,7 @@ def main() -> None:
     market_learning = MarketLearning(time.time(),state_dir=STATE_DIR)
     last_market_learning = -1e10
     last_crypto_outcomes_submit = -1e10
+    last_crypto_context_update = -1e10
     last_research_cache_submit = -1e10
 
     cached_clock: Dict[str, Any] = {"value": None, "ts": 0.0}
@@ -3588,6 +3589,16 @@ def main() -> None:
                 from trade_health import submit_crypto_outcomes
                 submit_crypto_outcomes(research,intelligence,crypto_bars_cache,crypto_symbols,limit)
             mark_phase("crypto_execution")
+            # Reuse the existing provenance-checked minute cache for the
+            # world panel. No extra network requests or changes to trade gates.
+            if intelligence_enabled and time.monotonic()-last_crypto_context_update>=30:
+                last_crypto_context_update=time.monotonic()
+                try:
+                    context=intelligence.refresh_crypto_context(crypto_bars_cache.research_bars)
+                    print("CRYPTO_WORLD_COVERAGE "+json.dumps({k:context[k] for k in (
+                        "configured_count","displayed_count","fresh_quotes","complete_returns")},sort_keys=True),flush=True)
+                except Exception as exc:
+                    print("CRYPTO_WORLD_DEFERRED "+type(exc).__name__,flush=True)
             # A bounded research companion has no broker or order interface.
             # Sample after execution, without changing the champion's inputs.
             if time.monotonic()-last_market_learning>=5:

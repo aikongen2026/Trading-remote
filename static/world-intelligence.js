@@ -129,7 +129,19 @@
     }).join(''),true);
     set('worldSourceSummary','Kildestatus · '+m.sources.length+' datakilder · '+m.issues.length+' trenger oppfølging');
     set('worldProxies',Object.entries(w.proxies||{}).map(([symbol,p])=>'<div class="worldProxy"><strong>'+esc(symbol)+' · '+esc(p.underlying)+'</strong><b>'+esc(percent(p.return))+'</b><small>Fond som følger markedet (ETF) · '+esc(periodLabel(p))+' · '+esc(localTime(p.asof))+'</small><small>'+esc(p.data_label)+'</small></div>').join(''),true);
-    set('worldCrypto',Object.entries(w.crypto?.market||{}).map(([s,row])=>'<div class="worldProxy"><strong>'+esc(s)+'</strong><b>'+esc(percent(row.return_15m))+' / 15 min</b><small>'+(row.fresh?'Fersk kurs':'Utdatert eller ukjent kurs')+' · spread '+(numeric(row.spread_bps)?Number(row.spread_bps).toFixed(1):'ukjent')+' bp · '+esc(localTime(row.quote_asof))+'</small></div>').join('')||'<p>Venter på ferske kryptodata.</p>',true);
+    const crypto=w.crypto||{}, cryptoRows=Object.entries(crypto.market||{});
+    const configured=numeric(crypto.configured_count)?Number(crypto.configured_count):null;
+    const countLabel=configured===null?cryptoRows.length+' vist':cryptoRows.length+' av '+configured+' konfigurerte';
+    const cards=cryptoRows.map(([s,row])=>{
+      const quoteAge=elapsed(row.quote_asof,m.now), returnAge=elapsed(row.return_asof,m.now);
+      const quoteFresh=row.fresh===true && quoteAge!==null && quoteAge<=30 && Date.parse(row.quote_asof)<=m.now;
+      const returnFresh=row.return_state==='OK' && returnAge!==null && returnAge<=120 && Date.parse(row.return_asof)<=m.now;
+      const value=returnFresh?percent(row.return_15m):'Utilgjengelig';
+      const reason=returnFresh?'15 min sluttkurs · '+localTime(row.return_asof):
+        row.return_state==='OK'?'Utdatert 15-minuttersgrunnlag':'Mangler minuttbarer ('+(numeric(row.completed_bars)?Number(row.completed_bars):0)+'/16)';
+      return '<div class="worldProxy"><strong>'+esc(s)+'</strong><b>'+esc(value)+' / 15 min</b><small>'+esc(reason)+'</small><small>'+(quoteFresh?'Fersk kurs':'Utdatert eller ukjent kurs')+' · spread '+(quoteFresh&&numeric(row.spread_bps)?Number(row.spread_bps).toFixed(1):'ukjent')+' bp · '+esc(localTime(row.quote_asof))+'</small></div>';
+    }).join('');
+    set('worldCrypto','<p>'+esc(countLabel)+' kryptopar · kursanalyse, ikke kjøpssignal.</p>'+(cards||'<p>Venter på kryptodata.</p>'),true);
     const upcoming=(w.calendar||[]).filter(e=>/^\d{4}-\d{2}-\d{2}$/.test(e.at||'')?e.at>=new Date(m.now).toISOString().slice(0,10):new Date(e.at).getTime()>=m.now-3600000).slice(0,10);
     set('worldCalendar',upcoming.map(e=>'<li><time>'+esc(localTime(e.at))+'</time><span>'+esc(e.name)+'</span></li>').join('')||'<li>Ingen kommende kalenderhendelser er tilgjengelige.</li>',true);
     set('worldDatedContext',(w.dated_context||[]).slice(0,10).map(e=>'<article class="worldEvent"><div class="worldEventMeta">'+esc(sourceNames[e.source]||e.source||'Offisiell kilde')+' · '+esc(localTime(e.published_at))+'</div><h4>'+esc(e.title||e.headline)+'</h4>'+link(e.url,'Åpne kilden')+'</article>').join('')||'<p>Ingen slike meldinger er tilgjengelige fra siste vellykkede innhenting.</p>',true);

@@ -557,6 +557,8 @@ class IntelligenceEngine:
         self.live_quotes: Dict[str, Dict[str, Any]] = {}
         self.live_bars: Dict[str, Dict[str, Any]] = {}
         self.stream_bar_history = defaultdict(lambda: deque(maxlen=180))
+        # Read-only world context, separate from execution/stream caches.
+        self._crypto_context_bars = {}
         self.quote_history: Dict[str, Deque[Dict[str, Any]]] = defaultdict(lambda: deque(maxlen=30))
         self.journal = SignalJournal(os.path.join(state_dir, "learning_v3.sqlite"))
         self.sec_company_names: Dict[str, str] = {}
@@ -1419,33 +1421,87 @@ class IntelligenceEngine:
             self.source_health["gdelt"] = f"DEGRADED:{type(exc).__name__}{detail}:BACKOFF_{math.ceil(delay/60)}M"
 
     # -------------------- official sources --------------------
-    def _crypto_analysis(self):
+    def _crypto_context_symbols(self):
+        # Keep configured order; normalized aliases only for read-only lookup.
+        result={}
+        for raw in list(self.crypto_symbols):
+            symbol=normalize_symbol(raw)
+            if re.fullmatch(r'[A-Z0-9]{2,30}',symbol):
+                result.setdefault(symbol,raw)
+        return result
+
+    def _crypto_market_context(self, now):
         from outcome_marking import bar_marks
-        now = utc_now()
-        market = {}
+        configured=self._crypto_context_symbols()
+        market={}
+        # Fixed-size context only; never subscribe, trade or fetch here.
+        for symbol,raw in list(configured.items())[:64]:
+            q=self.live_quotes.get(symbol) or {}
+            ts=parse_ts(q.get("ts"))
+            bid,ask=safe_float(q.get("bid")),safe_float(q.get("ask"))
+            valid=bool(ts and 0<bid<=ask and math.isfinite(bid) and math.isfinite(ask)
+                       and 0<=(now-ts).total_seconds()<=30 and q.get("market")=="CRYPTO")
+            # REST-backed minute cache warms the display after restart. Stream
+            # revisions win for matching completed timestamps from the same feed.
+            marks=dict(bar_marks(self._crypto_context_bars.get(symbol,()),now))
+            marks.update(bar_marks(self.stream_bar_history.get(symbol,()),now))
+            end=int(now.timestamp()//60)*60
+            recent=[(t,p) for t,p in marks.items() if end-17*60<=t<=end and t%60==0]
+            latest=max((t for t,p in recent),default=None)
+            complete=(latest is not None and end-latest<=60
+                      and all(latest-i*60 in marks for i in range(16)))
+            # 16 consecutive closes represent exactly 15 minutes. Never
+            # substitute a shorter window or bridge a gap.
+            value=pct(marks[latest-900],marks[latest]) if complete else None
+            if value is not None and not math.isfinite(value):
+                complete=False;value=None
+            market[symbol]={"quote_asof":q.get("ts"),"fresh":valid,
+                "spread_bps":(ask-bid)/((ask+bid)/2)*10000 if valid else None,
+                "return_15m":value,"return_state":"OK" if complete else "MISSING_BARS",
+                "return_asof":datetime.fromtimestamp(latest,UTC).isoformat() if complete else None,
+                "completed_bars":min(16,len(recent)),
+                "feed":"Alpaca crypto US minute cache + stream"}
+        return {"asof":now.isoformat(),"market":market,"configured_count":len(configured),
+                "displayed_count":len(market),"fresh_quotes":sum(x["fresh"] for x in market.values()),
+                "complete_returns":sum(x["return_state"]=="OK" for x in market.values())}
+
+    def _set_crypto_health(self, crypto):
+        count=crypto["configured_count"]
+        fresh=crypto["fresh_quotes"];complete=crypto["complete_returns"]
+        if not count:
+            state="DEGRADED:NO_CONFIGURED_SYMBOLS"
+        elif fresh!=count:
+            state=f"DEGRADED:QUOTE_COVERAGE:{fresh}/{count}"
+        elif complete!=count:
+            state=f"DEGRADED:BAR_COVERAGE:{complete}/{count}"
+        else:
+            state="OK"
+        self.source_health["crypto_analysis"]=state
+
+    def refresh_crypto_context(self, bar_reader):
+        """Called by existing engine cadence; no API calls or order authority."""
+        configured=self._crypto_context_symbols()
+        snapshot={key:list(bar_reader(raw,20))[-20:] for key,raw in list(configured.items())[:64]}
         with self.lock:
-            for symbol in ("BTCUSD", "ETHUSD"):
-                q = dict(self.live_quotes.get(symbol) or {})
-                ts = parse_ts(q.get("ts"))
-                fresh = bool(ts and 0 <= (now-ts).total_seconds() <= 30)
-                bid, ask = safe_float(q.get("bid")), safe_float(q.get("ask"))
-                valid = fresh and 0 < bid <= ask
-                marks = bar_marks(list(self.stream_bar_history.get(symbol) or []), now)
-                recent = [m for m in marks if now.timestamp()-m[0] <= 900]
-                market[symbol] = {"quote_asof": q.get("ts"), "fresh": bool(valid),
-                                  "spread_bps": (ask-bid)/((ask+bid)/2)*10000 if valid else None,
-                                  "return_15m": pct(recent[0][1],recent[-1][1]) if len(recent)>=14 else None,
-                                  "completed_bars": len(recent), "feed": "existing Alpaca crypto stream"}
-            events = cluster_events([asdict(x) for x in self.items], now)
-        return {"asof": now.isoformat(), "market": market,
-                "events": [e for e in events if "CRYPTO" in e["impacts"]][:10],
-                "note": "Independent crypto quotes/spread/cost/risk gates; hypotheses never force orders"}
+            self._crypto_context_bars=snapshot
+            crypto=self._crypto_market_context(utc_now())
+            self.world={**self.world,"crypto":{**(self.world.get("crypto") or {}),**crypto}}
+            self._set_crypto_health(crypto)
+        return crypto
+
+    def _crypto_analysis(self):
+        now=utc_now()
+        with self.lock:
+            crypto=self._crypto_market_context(now)
+            events=cluster_events([asdict(x) for x in self.items],now)
+        return {**crypto,"events":[e for e in events if "CRYPTO" in e["impacts"]][:10],
+                "note":"Read-only price context; independent quote/spread/cost/risk gates remain required"}
 
     def _refresh_crypto_world(self):
-        crypto = self._crypto_analysis()
         with self.lock:
-            self.world = {**self.world, "crypto": crypto}
-        self.source_health["crypto_analysis"] = "OK" if all(x["fresh"] for x in crypto["market"].values()) else "DEGRADED:QUOTE_STALE"
+            crypto=self._crypto_analysis()
+            self.world={**self.world,"crypto":crypto}
+            self._set_crypto_health(crypto)
 
     def _poll_world(self):
         """One bounded background worker, ten-minute cadence, per-source backoff."""
@@ -1480,6 +1536,7 @@ class IntelligenceEngine:
             self.world["calendar_status"] = self.source_health.get("bls_calendar", "UNKNOWN")
             self.world["calendar_coverage"] = "BLS + official FOMC dates + EIA schedule; earnings unavailable"
             self.world["crypto"] = self._crypto_analysis()
+            self._set_crypto_health(self.world["crypto"])
         if self.journal._enabled:
             from resource_policy import telemetry_allowed
             if telemetry_allowed(self.state_dir):
