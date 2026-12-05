@@ -215,6 +215,29 @@ class NewsSourceReliabilityTests(unittest.TestCase):
         self.assertIsNone(self.engine.source_diagnostics['sec']['next_retry_at'])
         self.assertNotIn('sec', self.engine.news_source_last_success)
 
+    def test_usgs_listing_context_and_no_directional_score(self):
+        now=datetime(2026,12,5,12,tzinfo=UTC)
+        body='<article><time>December 4, 2026</time><h3><a href="/news/national-news-release/oil-resources-update">USGS oil resource update</a></h3></article>'
+        with patch('intelligence_engine.utc_now',return_value=now),patch('intelligence_engine.PUBLIC_FEEDS',{'usgs':'https://www.usgs.gov/news/news-releases/national-news-releases'}),patch.object(self.engine,'_provider_get',return_value=Response(body)):
+            self.engine._poll_world()
+        self.assertEqual(self.engine.source_health['usgs'],'OK_CONTEXT_DATE_ONLY:1')
+        self.assertEqual(self.engine.world['dated_context'][0]['source'],'USGS')
+        self.assertEqual(self.engine.world['dated_context'][0]['published_at'],'2026-12-04')
+        self.assertEqual(len(self.engine.items),0)
+        self.assertIsNone(self.engine._source_diagnostics_snapshot()['usgs']['latest_item_age_sec'])
+
+    def test_gdelt_bounded_json_and_retry_after(self):
+        response=Response(json.dumps({'articles':[]}))
+        with patch.object(self.engine,'_provider_get',return_value=response):
+            self.engine._poll_gdelt()
+        self.assertTrue(response.closed)
+        self.assertEqual(self.engine.source_health['gdelt'],'OK:0')
+        response=Response(status=429,headers={'Retry-After':'3600'})
+        with patch.object(self.engine,'_provider_get',return_value=response):
+            self.engine._poll_gdelt()
+        self.assertTrue(response.closed)
+        self.assertIn('BACKOFF_60M',self.engine.source_health['gdelt'])
+
     def test_gdelt_timeout_keeps_success_timestamp_and_sets_retry(self):
         previous = (self.now-timedelta(minutes=5)).isoformat()
         self.engine.source_diagnostics['gdelt'] = {'last_success_at': previous}

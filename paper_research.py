@@ -212,6 +212,13 @@ def setup(bars, hourly, strategy):
 
 def metrics(trades):
     values = [t['net_bps'] for t in trades]
+    # Equal-day summaries reveal when many trades come from one regime/day.
+    # These are descriptive, not independent confidence intervals.
+    day_values={}
+    for trade in trades:
+        if 'entry_at' in trade:
+            day_values.setdefault(int(trade['entry_at'])//86400,[]).append(trade['net_bps'])
+    day_means=[statistics.mean(v) for v in day_values.values()]
     gain, loss = sum(max(x, 0) for x in values), -sum(min(x, 0) for x in values)
     equity, peak, dd = 1.0, 1.0, 0.0
     for value in values:
@@ -225,7 +232,11 @@ def metrics(trades):
             'max_drawdown_pct': round(dd * 100, 3), 'total_net_bps': round(sum(values), 3),
             'median_net_bps':round(statistics.median(values),3) if values else None,
             'stress_expectancy_bps':round(statistics.mean(values)-25.,3) if values else None,
-            'stress_extra_cost_bps':25.}
+            'stress_extra_cost_bps':25.,
+            'distinct_utc_days':len(day_means),
+            'equal_day_mean_net_bps':round(statistics.mean(day_means),3) if day_means else None,
+            'worst_day_mean_net_bps':round(min(day_means),3) if day_means else None,
+            'positive_days':sum(x>0 for x in day_means)}
 
 
 def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, execution='market', exit_mode='fixed', split_at=None, timeframe_minutes=5, diagnostics=None, prepared=None, candidate_cache=None):
@@ -236,6 +247,13 @@ def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, executi
     else:
         five, hourly, hour_ends, by_time = prepared
     trades, busy_until, missed = [], 0, 0
+    def censor_entry(signal_time, reason):
+        if diagnostics is not None:
+            diagnostics[reason]=diagnostics.get(reason,0)+1
+            diagnostics['gap_censored']=diagnostics.get('gap_censored',0)+1
+            partition='development' if split_at is not None and signal_time<split_at else 'holdout'
+            key=partition+'_gap_censored'
+            diagnostics[key]=diagnostics.get(key,0)+1
     for i in range(31, len(five)):
         signal_time = five[i]['end']
         if signal_time < busy_until:
@@ -253,11 +271,23 @@ def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, executi
             candidate = setup(five[max(0, i-89):i + 1], hourly[max(0, n_hour-90):n_hour], strategy)
             if candidate_cache is not None:
                 candidate_cache[i] = candidate
-        if not candidate or signal_time not in by_time:
+        if not candidate:
+            continue
+        # Admission is decided from the completed signal bar, never the
+        # following open. Once committed, a missing/adverse execution path
+        # cannot disappear from the development or holdout denominator.
+        stop, target = candidate['stop'], candidate['target']
+        reference = candidate['price'] * (0.9995 if execution=='resting_limit' else 1.)
+        costs = 2*fee_bps + spread_bps + slippage_bps
+        planned_risk = reference-stop
+        if planned_risk<=0 or target<=reference or (target-reference-reference*costs/10000)/planned_risk<1.5:
+            continue
+        if signal_time not in by_time:
+            censor_entry(signal_time,'entry_missing_bar')
+            busy_until=signal_time+240*60
             continue
         n = by_time[signal_time]
         first = bars[n]
-        entry_fee = fee_bps
         entry = first['o']
         if execution == 'resting_limit':
             # Price is fixed at signal time, NOT selected from the future open.
@@ -268,17 +298,15 @@ def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, executi
                 missed += 1
                 continue
         elif first['v'] <= 0:
-            if diagnostics is not None:
-                diagnostics['entry_no_trade'] = diagnostics.get('entry_no_trade',0)+1
-                partition = 'development' if split_at is not None and signal_time < split_at else 'holdout'
-                name = partition+'_gap_censored'
-                diagnostics[name] = diagnostics.get(name,0)+1
+            censor_entry(signal_time,'entry_no_trade')
+            busy_until=signal_time+240*60
             continue
-        stop, target = candidate['stop'], candidate['target']
         risk = entry - stop
-        # Minimum 1.5:1 after cost. Do not improve EV by merely widening targets.
-        costs = entry_fee + fee_bps + spread_bps + slippage_bps
-        if risk <= 0 or target <= entry or (target - entry - entry * costs / 10000) / risk < 1.5:
+        if risk <= 0 or target <= entry or (target-entry-entry*costs/10000)/risk<1.5:
+            # A market execution may have occurred despite a price gap. We
+            # cannot invent its protective exit or retrospectively reject it.
+            censor_entry(signal_time,'entry_geometry_censored')
+            busy_until=signal_time+240*60
             continue
         exit_price, exit_time, reason = None, None, None
         peak = entry
@@ -290,6 +318,9 @@ def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, executi
             prior_time = b['t']
             # Stops use only the previous bar's peak. Stop first when both hit.
             if b['l'] <= stop:
+                if b['v']<=0:
+                    reason='DATA_GAP'
+                    break
                 exit_price, reason = min(b['o'], stop), 'STOP'
             elif (exit_mode == 'fixed' and b['v'] > 0 and b['h'] > target
                   and (execution == 'market' or b['t'] > signal_time)):
@@ -297,6 +328,9 @@ def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, executi
                 # from a gap above target or queue priority at a mere touch.
                 exit_price, reason = target, 'TARGET'
             elif b['t'] >= signal_time + 239 * 60:
+                if b['v']<=0:
+                    reason='DATA_GAP'
+                    break
                 exit_price, reason = b['c'], 'TIME'
             if exit_price is not None:
                 exit_time = b['t'] + 60
@@ -371,6 +405,8 @@ def comparison(bars, *, fee_bps=25, spread_bps=10, slippage_bps=4, now=None):
                     'completed_hour_bars':completed_hours,'required_hour_bars':51 if needs_hours else 0,
                     'missed_limits':missed,'sufficient_samples':len(holdout)>=30,
                     'entry_no_trade':diagnostics.get('entry_no_trade',0),
+                    'entry_missing_bar':diagnostics.get('entry_missing_bar',0),
+                    'entry_geometry_censored':diagnostics.get('entry_geometry_censored',0),
                     'gap_censored':diagnostics.get('gap_censored',0),'end_censored':diagnostics.get('end_censored',0),
                     'development_gap_censored':diagnostics.get('development_gap_censored',0),
                     'holdout_gap_censored':diagnostics.get('holdout_gap_censored',0),

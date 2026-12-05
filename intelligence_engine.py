@@ -1348,6 +1348,24 @@ class IntelligenceEngine:
             return self.session.get(url, **kwargs)
         return session.get(url, **kwargs)
 
+    @staticmethod
+    def _provider_backoff(exc,minimum=1800):
+        from email.utils import parsedate_to_datetime
+        response=getattr(exc,"response",None)
+        if response is None:
+            return minimum
+        raw=str(getattr(response,"headers",{}).get("Retry-After","")).strip()
+        try:
+            seconds=float(raw) if raw.isascii() and raw.isdecimal() else (
+                parsedate_to_datetime(raw).timestamp()-time.time())
+            # Honor normal server retry windows, never retry sooner than
+            # the existing 30-minute cooldown. Reject malformed values.
+            if math.isfinite(seconds) and 0<=seconds<=30*86400:
+                return max(minimum,math.ceil(seconds))
+        except (ValueError,TypeError,OverflowError,OSError):
+            pass
+        return minimum
+
     def _poll_gdelt(self) -> None:
         query = '("Federal Reserve" OR OPEC OR sanctions OR tariffs OR "Strait of Hormuz" OR airstrike OR ceasefire OR diesel OR "oil demand" OR bitcoin OR ethereum OR "crypto hack" OR "supply disruption")'
         params = {
@@ -1360,9 +1378,20 @@ class IntelligenceEngine:
         }
         self._source_attempt("gdelt")
         try:
-            r = self._provider_get("https://api.gdeltproject.org/api/v2/doc/doc", params=params, timeout=(5, 20))
-            r.raise_for_status()
-            data = r.json()
+            r = self._provider_get("https://api.gdeltproject.org/api/v2/doc/doc", params=params, timeout=(5, 20),stream=True)
+            try:
+                r.raise_for_status()
+                body=bytearray()
+                deadline=time.monotonic()+25
+                for chunk in r.iter_content(16384):
+                    if len(body)+len(chunk)>512*1024:
+                        raise ValueError("gdelt_response_budget")
+                    if time.monotonic()>deadline:
+                        raise TimeoutError("gdelt_elapsed_budget")
+                    body.extend(chunk)
+                data=json.loads(body)
+            finally:
+                r.close()
             if not isinstance(data, dict) or not isinstance(data.get("articles"), list):
                 raise ValueError("gdelt_invalid_article_response")
             arr = data["articles"]
@@ -1382,11 +1411,12 @@ class IntelligenceEngine:
             self.source_health["gdelt"] = f"OK:{n}"
             self._source_success("gdelt", rows, n)
         except Exception as exc:
-            self.external_retry_after["gdelt"] = time.time() + 30 * 60
+            delay=self._provider_backoff(exc,1800)
+            self.external_retry_after["gdelt"] = time.time() + delay
             self._source_failure("gdelt", exc, self.external_retry_after["gdelt"])
             status = getattr(getattr(exc, "response", None), "status_code", None)
             detail = f":{status}" if status is not None else ""
-            self.source_health["gdelt"] = f"DEGRADED:{type(exc).__name__}{detail}:BACKOFF_30M"
+            self.source_health["gdelt"] = f"DEGRADED:{type(exc).__name__}{detail}:BACKOFF_{math.ceil(delay/60)}M"
 
     # -------------------- official sources --------------------
     def _crypto_analysis(self):
@@ -1427,10 +1457,10 @@ class IntelligenceEngine:
             self._source_attempt(key)
             try:
                 count = self._poll_rss(key, url)
-                self.source_health[key] = ("OK_CONTEXT_DATE_ONLY:" if key == "treasury" else "OK_METADATA:") + str(count)
+                self.source_health[key] = ("OK_CONTEXT_DATE_ONLY:" if key in {"treasury","usgs"} else "OK_METADATA:") + str(count)
                 self.world_retry.pop(key, None)
             except Exception as exc:
-                self.world_retry[key] = time.time() + 1800
+                self.world_retry[key] = time.time() + self._provider_backoff(exc,1800)
                 status = getattr(getattr(exc, "response", None), "status_code", None)
                 self.source_health[key] = "DEGRADED:" + type(exc).__name__ + (":"+str(status) if status else "")
                 self._source_failure(key, exc, self.world_retry[key])
@@ -1441,7 +1471,9 @@ class IntelligenceEngine:
                                         self.source_health, market_times=dict(self.market_times),
                                         market_windows=dict(self.market_windows))
             self.world["source_diagnostics"] = self._source_diagnostics_snapshot()
-            self.world["dated_context"] = list(self.context_news.get("treasury", []))[:10]
+            self.world["dated_context"] = sorted(
+                list(self.context_news.get("treasury", []))[:5]+list(self.context_news.get("usgs", []))[:5],
+                key=lambda row:(row["published_at"],row["url"]),reverse=True)[:10]
             self.world["calendar"] = sorted(
                 [{"at": d.isoformat(), "name": n, "source": "BLS"} for d, n in self.macro_events[:20]]
                 + list(self.extra_calendar), key=lambda e: e["at"])[:30]
@@ -1470,7 +1502,7 @@ class IntelligenceEngine:
                                     if field in {"state", "fetched_items", "fresh_items", "accepted_items",
                                                  "last_success_at", "latest_published_at", "publication_precision"}}
                               for key, row in self.world["source_diagnostics"].items()
-                              if key in PUBLIC_METADATA_SOURCES or key == "treasury"},
+                              if key in PUBLIC_METADATA_SOURCES or key in {"treasury","usgs"}},
             "dated_context_items": len(self.world["dated_context"]),
             "dated_context_sample": [{field: row.get(field) for field in
                                       ("published_at", "title", "url", "publication_precision")}
@@ -1479,6 +1511,9 @@ class IntelligenceEngine:
     def _poll_rss(self, source: str, url: str) -> int:
         if source == "treasury":
             return self._poll_treasury_context(url)
+        if source == "usgs":
+            from treasury_source import parse_usgs_listing
+            return self._poll_dated_context("usgs",url,parse_usgs_listing)
         cache = self.world_http_cache
         headers = cache.get(source, {})
         r = self._provider_get(url, timeout=(4, 10), headers=headers, stream=True)
@@ -1536,7 +1571,10 @@ class IntelligenceEngine:
     def _poll_treasury_context(self, url: str) -> int:
         """Treasury listing dates have no verified time: context only, no scores."""
         from treasury_source import parse_treasury_listing
-        source = "treasury"
+        return self._poll_dated_context("treasury",url,parse_treasury_listing)
+
+    def _poll_dated_context(self,source,url,parser):
+        """Retain official calendar dates without scoring them as timed news."""
         headers = self.world_http_cache.get(source, {})
         response = self._provider_get(url, timeout=(4, 10), headers=headers, stream=True)
         try:
@@ -1555,7 +1593,7 @@ class IntelligenceEngine:
                 if time.monotonic() > deadline:
                     raise TimeoutError("treasury_elapsed_budget")
             now = utc_now()
-            rows = parse_treasury_listing(bytes(body), now=now, limit=20)
+            rows = parser(bytes(body), now=now, limit=20)
         finally:
             response.close()
         today = now.astimezone(ZoneInfo("America/New_York")).date()
