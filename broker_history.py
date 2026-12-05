@@ -139,7 +139,8 @@ class BrokerHistory:
         else:
             try:
                 report = build_realized_report(activities, after, asof=cutoff,
-                                               history_since=cutoff-timedelta(days=35))
+                                               history_since=cutoff-timedelta(days=35),
+                                               orders=orders)
                 with self.lock:
                     # Close the final handoff race after computing the report.
                     if self._fill_revision != revision_before:
@@ -190,6 +191,9 @@ class BrokerHistory:
                        'unscoped_activity_counts':report.get('unscoped_activity_counts', {}),
                        'excess_symbols':report.get('excess_symbols', False),
                        'window_days':7, 'basis':'FIFO_GROSS_USD', 'symbols':len(rows),
+                       # A subtotal of only verified symbol rows; not account
+                       # net P/L and never zero for a wholly unavailable report.
+                       'verified_gross_subtotal_usd':round(sum(amounts),6) if amounts else None,
                        'closed_symbols':len(amounts), 'profitable_symbols':sum(value>0 for value in amounts),
                        'losing_symbols':sum(value<0 for value in amounts),
                        'incomplete_symbols':sum(row.get('realized_state')=='INCOMPLETE' for row in rows)}
