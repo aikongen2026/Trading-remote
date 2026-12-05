@@ -99,6 +99,55 @@ class SymbolPnlTests(unittest.TestCase):
                 self.assertIsNone(row["realized_gross_usd"])
                 self.assertIn("QUANTITY_OR_BASIS_ADJUSTMENT", row["realized_reason"])
 
+    def test_unallocated_crypto_fee_isolated_to_crypto_and_unclassified(self):
+        equities = [dict(self.fill("b", "buy", 1, 100, 2), order_id="ob"),
+                    dict(self.fill("s", "sell", 1, 110, 1), order_id="os")]
+        crypto = [dict(self.fill("cb", "buy", 1, 100, 2, "ETH/USD"), asset_class="crypto"),
+                  dict(self.fill("cs", "sell", 1, 110, 1, "ETHUSD"), asset_class="crypto")]
+        unknown = [self.fill("ub", "buy", 1, 100, 2, "MSFT"),
+                   self.fill("us", "sell", 1, 110, 1, "MSFT")]
+        fee = {"id":"fee", "activity_type":"CFEE", "symbol":None,
+               "net_amount":"0", "qty":"-0.001", "date":"2026-11-30"}
+        orders = [{"id":"ob", "symbol":"AAPL", "asset_class":"us_equity",
+                   "legs":[{"id":"os", "symbol":"AAPL", "asset_class":"us_equity"}]}]
+        for rows in (equities+crypto+unknown+[fee], [fee]+unknown+crypto+equities):
+            result = self.report(rows, orders=orders)
+            self.assertEqual(result["state"], "OK")
+            self.assertEqual(result["reason"], "CRYPTO_FEE_SCOPE_INCOMPLETE")
+            self.assertEqual(result["unscoped_activity_counts"], {"CFEE":1})
+            self.assertEqual(result["symbols"]["AAPL"]["realized_gross_usd"], 10)
+            for symbol in ("ETHUSD", "MSFT"):
+                row = result["symbols"][symbol]
+                self.assertIsNone(row["realized_gross_usd"])
+                self.assertEqual(row["realized_state"], "INCOMPLETE")
+                self.assertIn("UNALLOCATED_CRYPTO_FEE", row["realized_reason"])
+
+    def test_unallocated_fee_never_infers_equity_from_name_or_conflicting_order(self):
+        fee = {"activity_type":"CFEE", "date":"2026-11-30"}
+        rows = [dict(self.fill("b", "buy", 1, 100, 2), order_id="ob"),
+                dict(self.fill("s", "sell", 1, 110, 1), order_id="os"), fee]
+        buy = {"id":"ob", "symbol":"AAPL", "asset_class":"us_equity"}
+        sell = {"id":"os", "symbol":"AAPL", "asset_class":"us_equity"}
+        for orders in ([], [buy], [buy, dict(sell, symbol="MSFT")],
+                       [buy, sell, dict(sell, asset_class="crypto")]):
+            row = self.report(rows, orders=orders)["symbols"]["AAPL"]
+            self.assertIsNone(row["realized_gross_usd"])
+            self.assertIn("UNALLOCATED_CRYPTO_FEE", row["realized_reason"])
+        explicit = [dict(r, asset_class="us_equity") for r in rows[:2]]
+        self.assertEqual(self.report(explicit+[fee])["symbols"]["AAPL"]["realized_gross_usd"],10)
+        mixed = [explicit[0], dict(explicit[1], asset_class="crypto"), fee]
+        self.assertIsNone(self.report(mixed, orders=[buy,sell])["symbols"]["AAPL"]["realized_gross_usd"])
+
+    def test_unscoped_noncrypto_adjustment_still_invalidates_account_report(self):
+        rows = [dict(self.fill("b","buy",1,100,2),asset_class="us_equity"),
+                dict(self.fill("s","sell",1,110,1),asset_class="us_equity")]
+        for event in ({"activity_type":"SPLIT"}, {"activity_type":"FUTURE_CODE"},
+                      {"activity_type":"CFEE","asset_class":"us_equity"},
+                      {"activity_type":"CFEE","activity_sub_type":"CORR"}):
+            report = self.report(rows+[dict(event,date="2026-11-30")])
+            self.assertEqual(report["state"],"UNAVAILABLE")
+            self.assertEqual(report["symbols"],{})
+
     def test_cash_dividends_and_fees_do_not_create_trade_profit(self):
         rows = [self.fill("b", "buy", 1, 100, 2), self.fill("s", "sell", 1, 110, 1),
                 {"activity_type": "DIV", "symbol": "AAPL", "net_amount": "500", "date": "2026-11-30"},
@@ -226,6 +275,24 @@ class BrokerPnlSnapshotTests(unittest.TestCase):
         self.assertEqual(api.positions.call_count, 2)
         result['by_symbol']['AAPL']['realized_gross_usd'] = 999
         self.assertEqual(self.history.symbol_pnl_snapshot(self.now)['by_symbol']['AAPL']['realized_gross_usd'], 10)
+
+    def test_backfill_preserves_equity_results_with_unallocated_crypto_fee(self):
+        from unittest.mock import Mock, patch
+        api = Mock()
+        api.positions.return_value = []
+        rows = [dict(row, order_id="order-"+row["id"]) for row in self.rows]
+        rows.append({"id":"fee","activity_type":"CFEE","date":"2026-11-30",
+                     "symbol":None,"qty":"-0.01","net_amount":"0"})
+        orders = [{"id":"order-"+row["id"],"symbol":"AAPL","asset_class":"us_equity"}
+                  for row in self.rows]
+        with patch("trade_export._fetch_orders", return_value=orders), patch(
+                "trade_export._fetch_activities", return_value=rows):
+            self.history.sync(api, self.now)
+        result = self.history.symbol_pnl_snapshot(self.now)
+        self.assertEqual(result["status"],"OK")
+        self.assertEqual(result["reason"],"CRYPTO_FEE_SCOPE_INCOMPLETE")
+        self.assertEqual(result["unscoped_activity_counts"],{"CFEE":1})
+        self.assertEqual(result["by_symbol"]["AAPL"]["realized_gross_usd"],10)
 
     def test_quantity_change_or_same_quantity_boundary_roundtrip_is_pending(self):
         self.sync([[], [{"symbol": "AAPL", "qty": "1"}]])

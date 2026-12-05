@@ -123,8 +123,54 @@ def position_quantities(positions):
     return result
 
 
+def _order_instruments(orders):
+    """Use already fetched broker metadata, including nested bracket legs.
+
+    A conflicting ID is not classification evidence. Limit work even for
+    malformed nested responses; an absent mapping never proves equity.
+    """
+    result = {}
+    if not isinstance(orders, list) or len(orders) >= MAX_ACTIVITY_ROWS:
+        return result
+    pending = deque(orders)
+    count = 0
+    while pending:
+        row = pending.popleft()
+        count += 1
+        if count >= MAX_ACTIVITY_ROWS:
+            return {}
+        if not isinstance(row, dict):
+            continue
+        identity = str(row.get("id") or "")
+        if identity:
+            evidence = (canonical_symbol(row.get("symbol")),
+                        str(row.get("asset_class") or "").lower())
+            if identity in result and result[identity] != evidence:
+                result[identity] = None
+            else:
+                result[identity] = evidence
+        legs = row.get("legs")
+        if isinstance(legs, list):
+            if count + len(pending) + len(legs) >= MAX_ACTIVITY_ROWS:
+                return {}
+            pending.extend(legs)
+    return result
+
+
+def _confirmed_equity_fill(row, symbol, instruments):
+    """Do not infer an asset class from a ticker spelling or watchlist."""
+    kind = str(row.get("asset_class") or "").lower()
+    identity = str(row.get("order_id") or "")
+    if "/" in str(row.get("symbol") or "") or kind not in {"", "us_equity"}:
+        return False
+    if identity and identity in instruments:
+        return instruments[identity] == (symbol, "us_equity")
+    return kind == "us_equity"
+
+
 def build_realized_report(activities, positions, *, asof, history_since,
-                          history_complete=True, positions_reconciled=True):
+                          history_complete=True, positions_reconciled=True,
+                          orders=None):
     """Freeze seven-day realized gross P/L with explicit missing-basis states.
 
     ``positions_reconciled`` means the caller verified that quantities describe
@@ -132,6 +178,9 @@ def build_realized_report(activities, positions, *, asof, history_since,
     snapshot must pass False. An empty, complete positions list means flat; None
     means unavailable. Fees, cash dividends and deposits are not trading gains.
     Shorts and corporate/quantity adjustments remain explicit unknowns.
+    An unallocated crypto fee cannot affect verified USD equity inventory,
+    but may affect any crypto or unclassified instrument. Do not infer its
+    amount, currency, symbol, timing or net P/L. The report is still gross.
     """
     asof, history_since = _date(asof), _date(history_since)
     if not asof or not history_since or history_since > asof - timedelta(days=HISTORY_DAYS):
@@ -151,14 +200,32 @@ def build_realized_report(activities, positions, *, asof, history_since,
     reasons = defaultdict(set)
     net = defaultdict(lambda: ZERO)
     symbols = set(quantities)
+    # Only needed to isolate a documented crypto-only event with no symbol.
+    # Source: https://docs.alpaca.markets/us/docs/crypto-trading
+    has_unscoped_crypto_fee = any(
+        isinstance(row, dict)
+        and str(row.get("activity_type") or row.get("type") or "").upper() == "CFEE"
+        and not canonical_symbol(row.get("symbol"))
+        for row in activities
+    )
+    instruments = _order_instruments(orders) if has_unscoped_crypto_fee else {}
+    confirmed_equities = set()
+    uncertain_instruments = set()
     for position in positions:
         symbol = canonical_symbol(position.get("symbol"))
+        if has_unscoped_crypto_fee:
+            if (str(position.get("asset_class") or "").lower() == "us_equity"
+                    and "/" not in str(position.get("symbol") or "")):
+                confirmed_equities.add(symbol)
+            else:
+                uncertain_instruments.add(symbol)
         if _unsupported_instrument(position, symbol):
             reasons[symbol].add("UNSUPPORTED_INSTRUMENT_OR_CURRENCY")
     seen = {}
     duplicates = 0
     unscoped_error = False
     unscoped_counts = defaultdict(int)
+    unallocated_crypto_fees = 0
     for row in activities:
         if not isinstance(row, dict):
             unscoped_error = True
@@ -185,6 +252,15 @@ def build_realized_report(activities, positions, *, asof, history_since,
             if symbol:
                 symbols.add(symbol)
                 reasons[symbol].add("QUANTITY_OR_BASIS_ADJUSTMENT")
+            elif (kind == "CFEE"
+                  and str(row.get("asset_class") or "").lower() in {"", "crypto"}
+                  and str(row.get("activity_sub_type") or "").strip().upper()
+                  not in (BASIS_EVENTS - {"CFEE"})):
+                # CFEE can reduce received crypto units, and is sometimes
+                # posted later. Without a symbol it cannot be matched safely.
+                # It is NOT a cash-only fee and must not be dropped globally.
+                unallocated_crypto_fees += 1
+                unscoped_counts["CFEE"] += 1
             else:
                 # Unknown activity codes must not silently hide an account-wide
                 # basis adjustment. New harmless cash codes can be added only
@@ -200,6 +276,11 @@ def build_realized_report(activities, positions, *, asof, history_since,
         qty, price = _number(row.get("qty")), _number(row.get("price"))
         if symbol:
             symbols.add(symbol)
+            if has_unscoped_crypto_fee:
+                if _confirmed_equity_fill(row, symbol, instruments):
+                    confirmed_equities.add(symbol)
+                else:
+                    uncertain_instruments.add(symbol)
             if _unsupported_instrument(row, symbol):
                 reasons[symbol].add("UNSUPPORTED_INSTRUMENT_OR_CURRENCY")
             execution_flags = {str(row.get(field) or "").strip().lower()
@@ -230,7 +311,13 @@ def build_realized_report(activities, positions, *, asof, history_since,
 
     result = _empty(asof, history_since, "")
     result.update(state="OK", reason=None, duplicate_fill_ids=duplicates)
+    if unallocated_crypto_fees:
+        result.update(reason="CRYPTO_FEE_SCOPE_INCOMPLETE",
+                      unscoped_activity_counts=dict(unscoped_counts))
     for symbol in sorted(symbols):
+        if unallocated_crypto_fees and (symbol not in confirmed_equities
+                                        or symbol in uncertain_instruments):
+            reasons[symbol].add("UNALLOCATED_CRYPTO_FEE")
         rows = sorted(valid[symbol], key=lambda r: (r[0], r[1]))
         # One timestamp with opposite sides has no trustworthy FIFO sequence.
         # IDs provide deterministic output but are not asserted to be sequence IDs.
