@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from local_backup_export import EVIDENCE_FILES, make_archive
+from local_backup_export import EVIDENCE_FILES, OPTIONAL_EVIDENCE_FILES, EXTENDED_EVIDENCE_FILES, make_archive
 
 # Reserve substantial bandwidth for normal trading and the rest of the user's
 # Render workspace. The cap is a user-provided protective budget, not an
@@ -113,11 +113,18 @@ class BackupJobManager:
             self.reservation_month = current_month
         try:
             raw_size = 0
-            for name in EVIDENCE_FILES:
+            optional=OPTIONAL_EVIDENCE_FILES + (EXTENDED_EVIDENCE_FILES if profile=='encrypted' else ())
+            names=EVIDENCE_FILES + tuple(name for name in optional if (root/name).is_file())
+            for name in names:
                 item = root / name
                 if not item.is_file():
                     return 0, "evidence_database_missing"
                 raw_size += item.stat().st_size
+                wal=root/(name+'-wal')
+                try:
+                    raw_size+=wal.stat().st_size
+                except FileNotFoundError:
+                    pass
             if profile=='encrypted':
                 from extended_evidence import supplemental_candidates
                 raw_size+=sum(p.stat().st_size for p in supplemental_candidates(root))

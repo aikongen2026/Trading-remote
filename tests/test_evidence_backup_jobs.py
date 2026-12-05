@@ -165,6 +165,20 @@ class BackupJobTests(unittest.TestCase):
         self.assertEqual(result["error"], "render_bandwidth_budget_low")
         self.assertEqual(self.manager.status()["phase"], "idle")
 
+    def test_optional_databases_and_wal_count_toward_bandwidth_guard(self):
+        from local_backup_export import EXTENDED_EVIDENCE_FILES
+        self.meter(1)
+        base,_=self.manager._size_and_budget(self.root,'encrypted')
+        (self.root/'market_discovery.sqlite').write_bytes(b'x'*101)
+        (self.root/EXTENDED_EVIDENCE_FILES[0]).write_bytes(b'x'*203)
+        (self.root/(EXTENDED_EVIDENCE_FILES[0]+'-wal')).write_bytes(b'x'*307)
+        extended,error=self.manager._size_and_budget(self.root,'encrypted')
+        self.assertEqual(error,'')
+        self.assertEqual(extended-base,611)
+        legacy,error=self.manager._size_and_budget(self.root,'legacy')
+        self.assertEqual(error,'')
+        self.assertEqual(legacy-base,101)
+
     def test_metering_stale_or_unverified_fails_closed(self):
         self.meter(2, source="render_api_stale")
         result, code = self.manager.start(self.root)

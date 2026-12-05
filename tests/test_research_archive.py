@@ -147,3 +147,11 @@ class PersistentResearchTests(unittest.TestCase):
         with sqlite3.connect(edge.path) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM events').fetchone()[0],2)
         self.assertNotIn('old',edge.summary()['event_counts'])
+
+    def test_extended_limit_requires_verified_expanded_mount(self):
+        from local_backup_export import evidence_db_limit,MAX_EVIDENCE_DB_BYTES,MAX_EXPANDED_DB_BYTES
+        with patch('resource_policy.disk_budget',return_value={'capacity_profile':'EXPANDED_VERIFIED'}):
+            self.assertEqual(evidence_db_limit(self.root,True),MAX_EXPANDED_DB_BYTES)
+            self.assertEqual(evidence_db_limit(self.root,False),MAX_EVIDENCE_DB_BYTES)
+        with patch('resource_policy.disk_budget',return_value={'capacity_profile':'LEGACY'}):
+            self.assertEqual(evidence_db_limit(self.root,True),MAX_EVIDENCE_DB_BYTES)

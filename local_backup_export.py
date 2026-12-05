@@ -28,7 +28,19 @@ OPTIONAL_EVIDENCE_FILES = ('market_discovery.sqlite',)
 # Keep compatibility with installed legacy ZIP validators.
 EXTENDED_EVIDENCE_FILES = ('research_archive.sqlite',)
 MAX_EVIDENCE_DB_BYTES = 768 * 1024 * 1024
-MAX_ARCHIVE_BYTES = (len(EVIDENCE_FILES) + len(OPTIONAL_EVIDENCE_FILES) + len(EXTENDED_EVIDENCE_FILES)) * MAX_EVIDENCE_DB_BYTES + 136 * 1024 * 1024
+MAX_EXPANDED_DB_BYTES = 2 * 1024**3
+# Keep the installed legacy ZIP contract; encrypted relay has a 2 GiB
+# envelope limit. Never assume an expanded disk from a path alone.
+MAX_ARCHIVE_BYTES = (len(EVIDENCE_FILES) + len(OPTIONAL_EVIDENCE_FILES)) * MAX_EVIDENCE_DB_BYTES + 8 * 1024 * 1024
+MAX_EXTENDED_ZIP_BYTES = 2 * 1024**3 - 454
+
+
+def evidence_db_limit(root, extended):
+    if extended:
+        from resource_policy import disk_budget
+        if disk_budget(root,refresh=True).get('capacity_profile')=='EXPANDED_VERIFIED':
+            return MAX_EXPANDED_DB_BYTES
+    return MAX_EVIDENCE_DB_BYTES
 
 
 class EvidenceArchiveError(Exception):
@@ -109,6 +121,8 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
     if os.getenv("ALPACA_PAPER", "true").lower() not in ("true", "1", "yes", "on"):
         raise EvidenceArchiveError("PAPER_ONLY_REQUIRED")
     root = Path(state_dir)
+    db_limit=evidence_db_limit(root,extended)
+    zip_limit=MAX_EXTENDED_ZIP_BYTES if extended else MAX_ARCHIVE_BYTES
     archive = tempfile.TemporaryFile(mode="w+b")
     try:
         with tempfile.TemporaryDirectory(prefix="tradingbot-evidence-") as work:
@@ -123,8 +137,14 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                     source = root / name
                     if not source.is_file():
                         raise EvidenceArchiveError("EVIDENCE_DATABASE_MISSING")
-                    if source.stat().st_size > MAX_EVIDENCE_DB_BYTES:
+                    source_size=source.stat().st_size
+                    if source_size > db_limit:
                         raise EvidenceArchiveError("EVIDENCE_DATABASE_TOO_LARGE")
+                    # Reserve actual temporary working space, including an
+                    # expanding online snapshot. No persistent source deletion.
+                    working_limit=min(db_limit,max(0,shutil.disk_usage(work).free-64*1024**2))
+                    if source_size > working_limit:
+                        raise EvidenceArchiveError("EVIDENCE_SNAPSHOT_DISK_LOW")
                     temp_db = Path(work) / name
                     try:
                         uri = "file:" + quote(source.resolve().as_posix(), safe="/") + "?mode=ro"
@@ -132,11 +152,14 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                             _bound_sqlite_cache(src)
                             with closing(sqlite3.connect(str(temp_db), timeout=15)) as dst:
                                 _bound_sqlite_cache(dst)
+                                page_size=src.execute("PRAGMA page_size").fetchone()[0]
                                 def on_pages(status, remaining, total):
+                                    if total*page_size>working_limit:
+                                        raise EvidenceArchiveError("EVIDENCE_SNAPSHOT_DISK_LOW")
                                     pulse("snapshot", name, max(0, total - remaining), total)
                                 src.backup(dst, pages=256, sleep=0.02, progress=on_pages)
                         pulse("integrity", name)
-                        if temp_db.stat().st_size > MAX_EVIDENCE_DB_BYTES:
+                        if temp_db.stat().st_size > db_limit:
                             raise EvidenceArchiveError("EVIDENCE_DATABASE_TOO_LARGE")
                         with closing(sqlite3.connect(str(temp_db), timeout=15)) as check:
                             _bound_sqlite_cache(check)
@@ -219,6 +242,8 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                         total = size
                         for chunk in iter(lambda: src.read(1024 * 1024), b""):
                             dst.write(chunk)
+                            if archive.tell()>zip_limit:
+                                raise EvidenceArchiveError("EVIDENCE_ARCHIVE_TOO_LARGE")
                             length = len(chunk)
                             _drop_read_cache(src, offset, length)
                             offset += length
@@ -247,7 +272,7 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                 output.writestr("manifest.json", json.dumps(
                     manifest, ensure_ascii=False, indent=2).encode("utf-8"))
         archive.seek(0, os.SEEK_END)
-        if archive.tell() > MAX_ARCHIVE_BYTES:
+        if archive.tell() > zip_limit:
             raise EvidenceArchiveError("EVIDENCE_ARCHIVE_TOO_LARGE")
         archive.seek(0)
         pulse("archive_hash")
