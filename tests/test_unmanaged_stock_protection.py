@@ -4,7 +4,7 @@ No broker order may be sent, cancelled or modified by these tests.
 """
 import unittest
 
-from runtime_audit import supervise_stocks
+from runtime_audit import manual_stop_coverage, supervise_stocks
 
 
 class ReadOnlyApi:
@@ -84,6 +84,30 @@ class UnmanagedStockTests(unittest.TestCase):
         data=self.run_case([{"id":"s1","symbol":"AEP","side":"sell",
                              "type":"stop","status":"accepted","qty":"NaN",
                              "filled_qty":"0"}])
+        self.assertEqual(data["protection_status"],"STOP_ORDER_UNCERTAIN")
+
+    def test_missing_or_capped_open_order_snapshot_is_unknown(self):
+        for snapshot in (None, [{}] * 500):
+            result=manual_stop_coverage("AEP", 2, snapshot)
+            self.assertEqual(result["protection_status"],"STOP_ORDER_UNCERTAIN")
+            self.assertIsNone(result["open_stop_qty"])
+
+    def test_conflicting_duplicate_order_is_uncertain(self):
+        order={"id":"s1","symbol":"AEP","side":"sell","type":"stop",
+               "status":"new","qty":"2","filled_qty":"0"}
+        data=self.run_case([order,{**order,"status":"canceled"}])
+        self.assertEqual(data["protection_status"],"STOP_ORDER_UNCERTAIN")
+
+    def test_partially_filled_stop_counts_only_remaining_quantity(self):
+        order={"id":"s1","symbol":"AEP","side":"sell","type":"stop",
+               "status":"partially_filled","qty":"3","filled_qty":"1"}
+        data=self.run_case([order])
+        self.assertEqual(data["protection_status"],"STOP_ORDER_PRESENT")
+        self.assertEqual(data["open_stop_qty"],2)
+
+    def test_oversized_stop_is_uncertain(self):
+        data=self.run_case([{"id":"s1","symbol":"AEP","side":"sell","type":"stop",
+                             "status":"new","qty":"3","filled_qty":"0"}])
         self.assertEqual(data["protection_status"],"STOP_ORDER_UNCERTAIN")
 
     def test_other_symbol_stop_does_not_protect_aep(self):
