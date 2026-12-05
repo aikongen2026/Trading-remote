@@ -2,7 +2,7 @@
 
 | Sak | Tidligere arbeid / rotårsaksspor | Ferdig når |
 |---|---|---|
-| Handelsaktivitet og lønnsomhet | PR 91/92/95 forbedrer utvalg, utfallsmerking, backtest og empirisk regimeanalyse. Produksjonsmodellens geometri-/kostnadsfilter er ikke erstattet av en uavhengig validert lønnsom modell. | Kronologisk sammenligning mot eksisterende strategi og referanse, netto etter friksjon, usikkerhet, reelle PAPER-utførelser og avstemming; ikke tvungen handel. |
+| Handelsaktivitet og lønnsomhet | PR 91/92/95/96 forbedrer utvalg, utfallsmerking, backtest, journalplaner og empirisk regimeanalyse. PR 96 krever målt dekning og kjent regime; første faktiske rapport, prospektiv validering og resultat må verifiseres. Produksjonsmodellens geometri-/kostnadsfilter er ikke erstattet av en uavhengig validert lønnsom modell. | Kronologisk sammenligning mot eksisterende strategi og referanse, netto etter friksjon, usikkerhet, reelle PAPER-utførelser og avstemming; ikke tvungen handel. |
 | Ufullstendig regnskap | PR 88/93/95 skiller kryptogebyr, bruker arkivert eksakt ordre-ID, resultat per avstemt salg og typespesifikke aktivitetslesinger. | Korrekt beholdnings-/basisrekonstruksjon, short/long-FIFO der støttet, dokumentert gebyrtilknytning og megleravstemming. Ingen gjetting. |
 | GDELT/USGS/Statistics Canada | Avgrenset kildebudsjett, retry og offisiell datert kontekst. | Faktisk vellykket innhenting, validert payload, tidsriktig proveniens og ferskhet; ellers synlig degradert. |
 | SEC | Kontakt godkjent og konfigurert; første innhenting bekreftet. | Fortsatt vellykkede innhentinger uten betaling. |
