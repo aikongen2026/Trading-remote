@@ -397,6 +397,26 @@ def research_worker():
             return
 
 
+def legacy_research_recovery_worker():
+    from legacy_research_recovery import run
+    import json
+    # Separate from trading and training; bounded retry only if recovery
+    # admission or the logs service is temporarily unavailable.
+    for delay in (5,300,900):
+        if STOP_EVENT.wait(delay):
+            return
+        try:
+            cfg=trading_bot.load_cfg()
+            if cfg.paper is not True or cfg.trading_base.rstrip('/')!='https://paper-api.alpaca.markets':
+                return
+            result=run(trading_bot.STATE_DIR)
+            print('LEGACY_RESEARCH_RECOVERY '+json.dumps(result,sort_keys=True),flush=True)
+            if result['state'] in ('ALREADY_RECORDED','COMPLETE','PARTIAL'):
+                return
+        except Exception as exc:
+            print('LEGACY_RESEARCH_RECOVERY_DEFERRED '+type(exc).__name__,flush=True)
+
+
 def ai_training_scheduler():
     from ai_training_worker import tick
     import json
@@ -465,6 +485,7 @@ def main() -> None:
     SAXO_SIM.start()
     start_engine()
     start_market_discovery()
+    threading.Thread(target=legacy_research_recovery_worker,name="legacy-paper-recovery",daemon=True).start()
     threading.Thread(target=half_hour_ai_trial, name="paper-ai-half-hour-trial", daemon=True).start()
     threading.Thread(target=ai_training_scheduler, name="paper-ai-training", daemon=True).start()
     threading.Thread(target=research_worker, name="paper-research-scheduler", daemon=True).start()
