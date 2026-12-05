@@ -1,0 +1,18 @@
+# Teknisk endringshistorikk
+
+Utfyllende historikk: [sammenflettede PR-er](https://github.com/aikongen2026/Trading-remote/pulls?q=is%3Apr+is%3Amerged). Disse milepælene beskriver kodeendringer, ikke lønnsomhetsbevis.
+
+| Dato | PR | Endring |
+|---|---|---|
+| 2026-12-05 | [88](https://github.com/aikongen2026/Trading-remote/pull/88) | Avgrens kryptogebyr; skill avstemt FIFO-brutto fra ufullstendige resultater. |
+| 2026-12-05 | [89](https://github.com/aikongen2026/Trading-remote/pull/89) | Permanent forskningsarkiv, kursrevisjoner og modell-/rapportsnapshots. |
+| 2026-12-05 | [90](https://github.com/aikongen2026/Trading-remote/pull/90) | Gjenopprett observerte forskningsvinduer fra loggpar; behold uparrede hendelser separat. |
+| 2026-12-05 | [91](https://github.com/aikongen2026/Trading-remote/pull/91) | Tidsfordelt kryptoutvalg, teknisk sammenligning, filterdiagnostikk. |
+| 2026-12-05 | [92](https://github.com/aikongen2026/Trading-remote/pull/92) | Opptil 90 dager arkivhistorikk, empiriske utfall, konservativ limitreplay. |
+| 2026-12-05 | [93](https://github.com/aikongen2026/Trading-remote/pull/93) | Posisjonsferskhet, børsstenging, avstemt brutto per salg, ordre-/avslutningskobling. |
+| 2026-12-05 | [94](https://github.com/aikongen2026/Trading-remote/pull/94) | Robust AI-visning, delvis journalinnlesing, diagnostikk og lagringsstatus. |
+| 2026-12-05 | [95](https://github.com/aikongen2026/Trading-remote/pull/95) | Ugunstige/manglende utførelsesbaner i backtest, kildevern, eksakt-ID aktivitetssupplering, offline arkivverifisering. |
+| 2026-12-05 | Konfigurasjon | SEC-kontakt konfigurert uten kodeendring; vellykket innhenting observert. |
+| 2026-12-05 | Dokumentasjon | Opprettet vedlikeholdt overleveringsområde på egen branch; ikke deployet. |
+
+Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og verifisert resultat. Ikke erstatt historikken. Ingen private logger eller telemetri.

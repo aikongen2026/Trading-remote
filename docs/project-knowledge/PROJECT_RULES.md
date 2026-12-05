@@ -1,0 +1,10 @@
+# Faste utviklingskrav
+
+- Kun PAPER/SIM. Verifiser faktiske endepunkter, kontotype og ordreklient. Ved uklarhet skal ordreutsending blokkeres. Aldri LIVE, økt risiko, økt posisjonsstørrelse, svekket risikovern eller nye handelsprodukter uten uttrykkelig tillatelse.
+- Ingen ekstra kjøp, abonnement, betalte datakilder, tjenester eller kapasitetsøkning. Gjenbruk eksisterende tilkoblinger.
+- Bevar eksisterende arbeid, ordre-/posisjonshistorikk, læringsdata, modellversjoner og uferdig forskning. Ingen sletting eller nullstilling for å skjule feil. Aktiv SQLite skal ikke flyttes til sky-synkmappe. Prioriter verifisert kryptert OneDrive-arkiv. Ingen nye Windows/PowerShell-, SSH-nøkkel- eller Entra-krav som standardløsning.
+- Finn main, faktisk deploy og relevante konfigurasjonsnavn. Undersøk reell kode og tidsstemplede logger. Skill drift, data, strategi, risiko, utførelse og regnskap. Finn rotårsak og reproduser før endring. Bruk separat branch/PR, regresjonstester, diff-kontroll og verifisert deploy. Dokumentasjon alene krever ikke omstart.
+- Bruk tilgjengelige Skills: Alpaca research og Superpowers for rotårsaksanalyse, testdrevet utvikling og verifisering; Context7 for aktuelle bibliotekskontrakter; Codex når faktisk kjørefunksjon er tilgjengelig. Påstå aldri at en agent er aktiv eller en test er kjørt uten bevis.
+- Skill kursobservasjon, signalkandidat, ordreforsøk, megleraksept, delutførelse, utførelse og avstemt resultat. Sjekk eierskap, idempotens, timeout, gjenoppkobling, åpne ordre og beholdning. Ingen prøveordre bare for å teste.
+- Forskningskrav: tidsriktig informasjon, adskilt utvikling/validering/test, embargo, kostnader, spread, slippage, manglende data, referanse og overtilpasningskontroll. Flere handler er ikke bevis på forbedring. Ingen automatisk oppheving av valideringskrav.
+- Morgen-/kveldskontroll: UI/API, markeder, kilder, kode/test, AI, historikk, ordre, regnskap, ressurser, arkiv og gjenoppretting. Rett dokumenterte reversible tekniske feil innen rammen. Ikke omgå autentisering, ressursvern eller autorisasjon. Marker UKJENT når bevis mangler. Ikke påstå kontinuerlig overvåkning.

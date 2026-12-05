@@ -1,0 +1,20 @@
+# Tradingbot — fast prosjektkunnskap
+
+Start her ved hver utviklings- og kontrolloppgave. Dette er et vedlikeholdt overleveringspunkt, ikke en erstatning for faktisk kode, logger eller megleropplysninger.
+
+1. [PROJECT_RULES.md](PROJECT_RULES.md) — arbeidsramme.
+2. [PROJECT_STATUS.md](PROJECT_STATUS.md) — siste dokumenterte tekniske utgangspunkt.
+3. [KNOWN_ISSUES.md](KNOWN_ISSUES.md) — åpne feil, tidligere forsøk og ferdigkriterier.
+4. [CHANGELOG.md](CHANGELOG.md) — rettelser og beslutninger.
+5. [AI_LEARNING_HISTORY.md](AI_LEARNING_HISTORY.md) — læring og evalueringskrav.
+6. [SYSTEM_ARCHITECTURE.md](SYSTEM_ARCHITECTURE.md) — kodekart.
+7. [RECOVERY_GUIDE.md](RECOVERY_GUIDE.md) — sikker gjenoppretting.
+
+Branchen project-knowledge er kun dokumentasjon. Ikke merge eller deploy denne branchen, og ikke bruk den som kilde til oppdatert programkode. Les kode fra main og bekreft kjørende revisjon. Eldre dokumenter kan være foreldet.
+
+## Fast overlevering
+Les dokumentene før arbeid. Etter verifisert endring: oppdater status og kjente feil; legg til dato, PR/commit, testbevis, faktisk deploy og uavklarte punkter i endringshistorikken. Behold tidligere beslutninger. Bruk forventet branch-SHA ved oppdatering, ingen force-push. Ikke lag unødvendige commits ved uendret status. Ikke be om informasjon som allerede er tilgjengelig; undersøk eksisterende dokumentasjon, autoriserte tilkoblinger og prosjektkontekst først.
+
+Dette repoet er offentlig. Bare ikke-sensitive tekniske opplysninger. Ingen kontaktopplysninger, konto-/ordredata, privat telemetri, rå logger, personlige resultater, nøkler, tokens, hemmelige URL-er eller private konfigurasjonsverdier. Private resultater forblir i autorisert prosjektkontekst.
+
+Opprettet 2026-12-05. Dokumentasjonsoppdateringer endrer ikke handelsmotor, risiko, abonnement eller originalhistorikk.

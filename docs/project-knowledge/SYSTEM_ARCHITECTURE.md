@@ -1,0 +1,17 @@
+# Systemkart
+
+Repository: [Trading-remote / main](https://github.com/aikongen2026/Trading-remote/tree/main). Bruk eksisterende Render-tjeneste, bekreft kjørende commit. Denne dokumentasjonsbranchen er aldri deploy-kilde.
+
+| Område | Relevante moduler (kontroller gjeldende kode) |
+|---|---|
+| Handel | trading_bot.py, execution_guard.py, trade_health.py, profit_engine.py |
+| Kontroll/app | cloud_app.py, control_server.py, static/, templates/ |
+| Marked/graf | market_discovery.py, market_chart.py, static/market-terminal.js |
+| Nyheter | intelligence_engine.py, global_intelligence.py, treasury_source.py |
+| AI/forskning | trading_intelligence_v6.py, ai_training_worker.py, paper_research.py, market_learning.py, decision_evidence.py, crypto_archive_evidence.py |
+| Data | research_archive.py, legacy_research_recovery.py, state_storage.py, runtime_audit.py |
+| Megler/regnskap | broker_history.py, symbol_pnl.py, pnl_activity_recovery.py, exit_trade_audit.py, trade_export.py |
+| Arkiv | archive_crypto.py, local_backup_export.py, archive_relay.py, archive_restore_verify.py, scripts/restore_encrypted_archive.py |
+| Kontroller | tests/, .github/workflows/, JavaScript-regresjonstester |
+
+Eksakt PAPER/SIM-endpoint og kontokontroll. Ekstern Alpaca-kobling kan være begrenset til markedsdata, ikke bevis på samme konto. Valgfrie kilders status skal være synlig. Se [Alpaca review](https://github.com/aikongen2026/Trading-remote/blob/main/docs/ALPACA_DATA_REVIEW.md), [markedsterminal](https://github.com/aikongen2026/Trading-remote/blob/main/docs/MARKET_TERMINAL.md), [lagringskapasitet](https://github.com/aikongen2026/Trading-remote/blob/main/docs/EXPANDED_STATE_CAPACITY.md). Ingen autentiseringsverdier, konto-ID eller private driftsopplysninger.

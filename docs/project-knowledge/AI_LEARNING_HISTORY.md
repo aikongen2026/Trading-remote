@@ -1,0 +1,10 @@
+# AI og læring
+
+Behold integrert V6.8 og tidligere modellversjoner. Ikke bygg ny separat handelsmotor bare for å endre versjonsnavn. Nye forskningsberegninger må tilføre dokumentert verdi, ikke få automatisk ordreautoritet.
+
+- Aktiv journal learning_v3.sqlite. Permanent research_archive.sqlite med observerte vinduer, kursrevisjoner, modell-/rapportversjoner. Tidligere RAM-historikk er delvis gjenopprettet fra frosne/oppgjorte loggpar; ikke oppdiktede utfall for uparrede hendelser.
+- Kryptoutvalg: indekserte tidsbøtter, avgrensede rader, utfallsuavhengig seleksjon. Teknisk challenger er forskning.
+- Arkivbasert regimeanalyse kan lese opptil 90 dager faktisk tilgjengelig historikk. Rapporter reell 14/30/60/90-dagers dekning. Dette betyr ikke at alle 90 dager er tilgjengelige eller at hele arkivet brukes direkte i V6.8-fit.
+- Skill prospektive bid/ask-utfall, historiske kurslysscenarioer, modellestimater og meglerutført P/L. Historiske data er ikke nødvendigvis tidsriktige tilbud. Manglende data er ikke nullresultat.
+- Adskilte tidsperioder med embargo, kalibrering, robusthet per dag, kostnader, drawdown, eksponering, usikkerhet og referanser. Behold negative og ufullstendige resultater. Ikke tving frem handler for å produsere treningsdata.
+- Les [integrert forskningsreview](https://github.com/aikongen2026/Trading-remote/blob/main/docs/INTEGRATED_RESEARCH_REVIEW_20261205.md) og [kunnskapsreview](https://github.com/aikongen2026/Trading-remote/blob/main/docs/TRADING_KNOWLEDGE_AND_EVIDENCE.md). Eldre RAM-only/14-dagers beskrivelser kan være supersedert av PR 89–92. Verifiser aktuell kode.
