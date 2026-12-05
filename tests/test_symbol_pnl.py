@@ -27,6 +27,14 @@ class SymbolPnlTests(unittest.TestCase):
         self.assertEqual(row["realized_gross_usd"], 5)
         self.assertEqual(row["closed_count"], 2)
 
+    def test_per_sale_gross_only_when_entire_symbol_verified(self):
+        rows=[self.fill("b","buy",2,100,3),self.fill("s1","sell",1,110,2),self.fill("s2","sell",1,95,1)]
+        report=self.report(rows,include_sales=True)
+        self.assertEqual(report["sales"]["s1"]["gross_usd"],10)
+        self.assertEqual(report["sales"]["s2"]["gross_usd"],-5)
+        self.assertNotIn("sales",self.report(rows))
+        self.assertEqual(self.report(rows,positions=[{"symbol":"AAPL","qty":"2"}],include_sales=True)["sales"],{})
+
     def test_fifo_partial_lots_and_fractional_quantities(self):
         rows = [self.fill("b1", "buy", "1.2", 100, 5), self.fill("b2", "buy", ".8", 110, 4),
                 self.fill("s", "sell", "1.5", 120, 1)]
@@ -293,6 +301,44 @@ class BrokerPnlSnapshotTests(unittest.TestCase):
         self.assertEqual(result["reason"],"CRYPTO_FEE_SCOPE_INCOMPLETE")
         self.assertEqual(result["unscoped_activity_counts"],{"CFEE":1})
         self.assertEqual(result["by_symbol"]["AAPL"]["realized_gross_usd"],10)
+
+    def test_archived_order_ids_recover_equity_class_without_guessing(self):
+        import sqlite3,json
+        from unittest.mock import Mock,patch
+        api=Mock()
+        api.positions.return_value=[]
+        rows=[dict(row,order_id="order-"+row["id"]) for row in self.rows]
+        with sqlite3.connect(self.history.path) as db,db:
+            for row in rows:
+                order={"id":row["order_id"],"symbol":"AAPL","asset_class":"us_equity"}
+                db.execute("INSERT INTO orders VALUES(?,?)",(order["id"],json.dumps(order)))
+        rows.append({"id":"fee","activity_type":"CFEE","date":"2026-11-30"})
+        with patch("trade_export._fetch_orders",return_value=[]),patch("trade_export._fetch_activities",return_value=rows):
+            self.history.sync(api,self.now)
+        self.assertEqual(self.history.symbol_pnl_snapshot(self.now)["by_symbol"]["AAPL"]["realized_gross_usd"],10)
+        self.assertEqual(self.history._sale_pnl["s"]["gross_usd"],10)
+
+    def test_exit_audit_exact_order_identity_and_invalidation(self):
+        import sqlite3
+        from pathlib import Path
+        from unittest.mock import Mock,patch
+        from broker_history import BrokerHistory
+        rows=[dict(row,order_id="order-"+row["id"]) for row in self.rows]
+        with sqlite3.connect(Path(self.temp.name)/"learning_v3.sqlite") as db,db:
+            db.execute("CREATE TABLE decisions(symbol,ts,order_id,event_type,exit_reason,held_sec)")
+            db.execute("CREATE INDEX idx_decisions_sym_ts ON decisions(symbol,ts)")
+            db.execute("INSERT INTO decisions VALUES(?,?,?,?,?,?)",("AAPL",rows[1]["transaction_time"],"order-s","EXIT_REQUEST","MAX_HOLD",1801))
+        self.sync([[],[]],rows)
+        self.assertEqual(self.history._exit_audit["by_symbol"]["AAPL"]["MAX_HOLD"]["gross_usd"],10)
+        marker={"id":"s","side":"sell","price":110,"qty":1,"fill_epoch":datetime.fromisoformat(rows[1]["transaction_time"]).timestamp()}
+        with patch.dict(BrokerHistory._instances,{self.history.path:self.history}):
+            BrokerHistory.chart_sales(self.temp.name,"AAPL",[marker],self.now.timestamp())
+            self.assertEqual(marker["realized_gross_usd"],10)
+            self.history.ingest({"stream":"trade_updates","data":{"event":"fill","execution_id":"new","order":{"id":"new-order","symbol":"AAPL"}}})
+            self.assertEqual(self.history.symbol_pnl_snapshot(self.now)["status"],"PENDING")
+            marker.pop("realized_gross_usd")
+            BrokerHistory.chart_sales(self.temp.name,"AAPL",[marker],self.now.timestamp())
+            self.assertNotIn("realized_gross_usd",marker)
 
     def test_quantity_change_or_same_quantity_boundary_roundtrip_is_pending(self):
         self.sync([[], [{"symbol": "AAPL", "qty": "1"}]])

@@ -33,6 +33,8 @@ class BrokerHistory:
         self.health = {'stream':'STARTING', 'last_event_utc':None, 'last_sync_utc':None,
                        'sync_complete':False, 'last_error':'', 'backfill_days':35}
         self._fill_revision = 0
+        self._sale_pnl = {}
+        self._exit_audit = {}
         self._symbol_pnl = {'status':'PENDING', 'asof':None, 'last_success_at':None,
                             'window_days':7, 'history_since':None, 'currency':'USD',
                             'basis':'FIFO_GROSS_USD', 'reason':'HISTORY_PENDING', 'by_symbol':{}}
@@ -77,6 +79,7 @@ class BrokerHistory:
                 db.execute('INSERT OR REPLACE INTO orders VALUES(?,?)',(order['id'],json.dumps(order)))
             if row.get('event') in {'fill', 'partial_fill', 'trade_bust', 'trade_correct'}:
                 self._fill_revision += 1
+                self._pnl_unavailable('POSITIONS_NOT_RECONCILED',status='PENDING')
         self.health['last_event_utc']=ts
         self.reconcile_needed.set()  # REST positions/orders remain execution authority.
 
@@ -113,6 +116,24 @@ class BrokerHistory:
         except Exception:
             pnl_error = 'POSITIONS_UNAVAILABLE'
         with self.lock, closing(sqlite3.connect(self.path,timeout=5)) as db, db:
+            # A filled order may have been submitted before the history
+            # query, or omitted as a nested leg. Exact archived IDs only.
+            from symbol_pnl import _order_instruments
+            current=_order_instruments(orders)
+            needed=sorted({str(a.get('order_id')) for a in activities
+                           if isinstance(a,dict) and str(a.get('activity_type')).upper()=='FILL'
+                           and a.get('order_id') and str(a['order_id']) not in current})[:2000]
+            archived=[]
+            for i in range(0,len(needed),200):
+                batch=needed[i:i+200]
+                for identity,raw in db.execute('SELECT id,payload FROM orders WHERE id IN ('+
+                        ','.join('?' for _ in batch)+')',batch):
+                    try:
+                        item=json.loads(raw)
+                        if isinstance(item,dict) and str(item.get('id'))==identity:
+                            archived.append(item)
+                    except (ValueError,TypeError):
+                        pass
             db.executemany('INSERT OR REPLACE INTO orders VALUES(?,?)',
                            [(o['id'],json.dumps(clean_order(o))) for o in orders if o.get('id')])
             db.executemany('INSERT OR REPLACE INTO activities VALUES(?,?)',
@@ -140,13 +161,17 @@ class BrokerHistory:
             try:
                 report = build_realized_report(activities, after, asof=cutoff,
                                                history_since=cutoff-timedelta(days=35),
-                                               orders=orders)
+                                               orders=orders+archived,include_sales=True)
+                from exit_trade_audit import audit_recent_exits
+                audit=audit_recent_exits(Path(self.path).parent,activities,report.get('sales',{}),cutoff)
                 with self.lock:
                     # Close the final handoff race after computing the report.
                     if self._fill_revision != revision_before:
                         self._pnl_unavailable('POSITIONS_NOT_RECONCILED', status='PENDING')
                     else:
                         previous_success = self._symbol_pnl.get('last_success_at')
+                        self._sale_pnl=report.get('sales',{}) if report['state']=='OK' else {}
+                        self._exit_audit=audit
                         self._symbol_pnl = {
                             'status':report['state'], 'asof':report['realized_asof'],
                             'last_success_at':report['realized_asof'] if report['state']=='OK' else previous_success,
@@ -164,6 +189,8 @@ class BrokerHistory:
 
     def _pnl_unavailable(self, reason, status='UNAVAILABLE'):
         with self.lock:
+            self._sale_pnl={}
+            self._exit_audit={}
             self._symbol_pnl = {**self._symbol_pnl, 'status':status, 'reason':reason, 'by_symbol':{},
                                 'unscoped_activity_counts':{}, 'excess_symbols':False}
 
@@ -182,6 +209,30 @@ class BrokerHistory:
                 result.update(status='STALE', reason='HISTORY_STALE', by_symbol={})
         return result
 
+    @classmethod
+    def chart_sales(cls,root,symbol,markers,now):
+        """Fresh reconciled execution results only; no network or DB read."""
+        from symbol_pnl import canonical_symbol
+        with cls._instances_lock:
+            instance=cls._instances.get(str(Path(root)/'broker_history.sqlite'))
+        if instance is None:
+            return
+        with instance.lock:
+            report=instance._symbol_pnl
+            try:
+                age=now-datetime.fromisoformat(str(report['asof'])).timestamp()
+            except (KeyError,TypeError,ValueError):
+                return
+            if report.get('status')!='OK' or not 0<=age<=600:
+                return
+            for marker in markers:
+                sale=instance._sale_pnl.get(marker['id'])
+                if (sale and marker['side']=='sell' and sale['symbol']==canonical_symbol(symbol)
+                        and sale['price']==marker['price'] and sale['qty']==marker['qty']
+                        and datetime.fromisoformat(sale['fill_time']).timestamp()==marker['fill_epoch']):
+                    marker['realized_gross_usd']=sale['gross_usd']
+                    marker['pnl_basis']='FIFO_GROSS_USD'
+
     def _log_symbol_pnl(self):
         with self.lock:
             report = self._symbol_pnl
@@ -196,8 +247,15 @@ class BrokerHistory:
                        'verified_gross_subtotal_usd':round(sum(amounts),6) if amounts else None,
                        'closed_symbols':len(amounts), 'profitable_symbols':sum(value>0 for value in amounts),
                        'losing_symbols':sum(value<0 for value in amounts),
-                       'incomplete_symbols':sum(row.get('realized_state')=='INCOMPLETE' for row in rows)}
+                       'incomplete_symbols':sum(row.get('realized_state')=='INCOMPLETE' for row in rows),
+                       'incomplete_reasons':{s:r.get('realized_reason') for s,r in report['by_symbol'].items()
+                                             if r.get('realized_state')=='INCOMPLETE'},
+                       'xlp':{k:report['by_symbol'].get('XLP',{}).get(k) for k in
+                              ('realized_state','realized_reason','realized_gross_usd','closed_count')}}
+            audit=copy.deepcopy(self._exit_audit)
         print('SYMBOL_PNL_REFRESH '+json.dumps(summary), flush=True)
+        if audit:
+            print('FILLED_EXIT_AUDIT '+json.dumps(audit,sort_keys=True),flush=True)
 
     def snapshot(self, since, until):
         start=datetime.fromisoformat(str(since).replace('Z','+00:00'))
