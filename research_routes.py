@@ -190,7 +190,11 @@ def register_research(app, state_dir, read_json, same_origin):
                 reports[symbol]['spread_assumption_bps'] = spread
             evidence = (decision_evidence_review(root) if export_memory_status(reserve_mb=128)['allowed']
                         else {'state':'MEMORY_DEFERRED','auto_promotion':False})
+            from crypto_archive_evidence import history_report_from_archive
+            archive_history=history_report_from_archive(root,time.time(),
+                memory_ok=lambda:export_memory_status(reserve_mb=128)['allowed'])
             data = {'paper': True, 'mode': 'RESEARCH_ONLY', 'auto_promotion': False,
+                    'independent_market_archive':archive_history,
                     'decision_evidence': evidence,
                     'updated_at': datetime.now(timezone.utc).isoformat(), 'symbols': reports,
                     'storage_mode': 'full_history' if history_persisted else 'bounded_existing_history',
@@ -219,6 +223,9 @@ def register_research(app, state_dir, read_json, same_origin):
             finally:
                 tmp.unlink(missing_ok=True)
             state['error'] = ''
+            print('PAPER_ARCHIVE_EVIDENCE '+json.dumps({k:archive_history.get(k) for k in
+                ('state','source','requested_days','span_days','coverage_days','common_slots',
+                 'dataset_sha256','validation_passed','error_type')},sort_keys=True),flush=True)
             print('PAPER_RESEARCH_STORAGE_MODE ' + data['storage_mode'], flush=True)
             print('PAPER_DECISION_EVIDENCE ' + json.dumps({
                 'state':evidence.get('state'), 'recorded_rows':evidence.get('recorded_rows'),

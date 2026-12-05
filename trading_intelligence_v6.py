@@ -539,7 +539,17 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True):
     models['price_crypto']=fit(crypto,CFEATURES)
     models['target_crypto']=fit(crypto,CFEATURES,'target_first')
     from market_learning import history_report
-    independent=history_report(history,now,memory_ok=memory_ok)
+    # Reuse the same integrated archive regime evaluation, not a parallel
+    # trading model. Retain the ordinary bounded history fallback when absent.
+    archive=prior.get('independent_market_archive') or {}
+    archive_at=num(archive.get('asof_epoch'))
+    if (archive.get('state')=='EVALUATED_RESEARCH_ONLY'
+            and archive.get('evidence_schema')=='archive_regime_evidence_v1'
+            and archive.get('order_authority') is False and archive.get('auto_promotion') is False
+            and archive_at is not None and 0<=now-archive_at<=21600):
+        independent=archive
+    else:
+        independent=history_report(history,now,memory_ok=memory_ok)
     result={'version':VERSION,'mode':'PAPER_SHADOW_ONLY','asof':iso(now),
             'independent_market_history':independent,
             'models':models,'sources':sources,'knowledge':knowledge(reports,prior),
