@@ -39,3 +39,10 @@ assert.match(nodes.get('worldSources').innerHTML,/20 lest \/ 1 innen 2 kalenderd
 assert.match(nodes.get('worldExplanation').textContent,/manglende retningsgrunnlag/);
 assert.match(nodes.get('worldSectors').innerHTML,/Utilgjengelig/);
 console.log('World panel: source states, freshness, zero counts, periods, provenance and injection checks passed.');
+
+data.world.crypto={configured_count:7,market:Object.fromEntries(['BTCUSD','ETHUSD','SOLUSD','XRPUSD','DOGEUSD','LINKUSD','AVAXUSD'].map(s=>[s,{fresh:true,quote_asof:stamp,spread_bps:2,return_15m:null,return_state:'MISSING_BARS',completed_bars:3}]))};
+panel.render(data,doc,now);
+assert.match(nodes.get('worldCrypto').innerHTML,/7 av 7/);
+assert.match(nodes.get('worldCrypto').innerHTML,/AVAXUSD/);
+assert.match(nodes.get('worldCrypto').innerHTML,/Mangler minuttbarer/);
+assert.match(nodes.get('worldCrypto').innerHTML,/Utdatert eller ukjent kurs/);
