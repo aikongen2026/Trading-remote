@@ -25,8 +25,10 @@ from state_storage import FILES
 # small PostgreSQL checkpoints. Keep this export independent of that limit.
 EVIDENCE_FILES = tuple(dict.fromkeys((*FILES, "alpaca_edge_v49.sqlite")))
 OPTIONAL_EVIDENCE_FILES = ('market_discovery.sqlite',)
+# Keep compatibility with installed legacy ZIP validators.
+EXTENDED_EVIDENCE_FILES = ('research_archive.sqlite',)
 MAX_EVIDENCE_DB_BYTES = 768 * 1024 * 1024
-MAX_ARCHIVE_BYTES = (len(EVIDENCE_FILES) + len(OPTIONAL_EVIDENCE_FILES)) * MAX_EVIDENCE_DB_BYTES + 8 * 1024 * 1024
+MAX_ARCHIVE_BYTES = (len(EVIDENCE_FILES) + len(OPTIONAL_EVIDENCE_FILES) + len(EXTENDED_EVIDENCE_FILES)) * MAX_EVIDENCE_DB_BYTES + 136 * 1024 * 1024
 
 
 class EvidenceArchiveError(Exception):
@@ -114,7 +116,8 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                                  compresslevel=2, allowZip64=True) as output:
                 items = []
                 redaction_summary = {}
-                names = EVIDENCE_FILES + tuple(name for name in OPTIONAL_EVIDENCE_FILES if (root / name).is_file())
+                optional = OPTIONAL_EVIDENCE_FILES + (EXTENDED_EVIDENCE_FILES if extended else ())
+                names = EVIDENCE_FILES + tuple(name for name in optional if (root / name).is_file())
                 for name in names:
                     pulse("snapshot", name, 0, 0)
                     source = root / name

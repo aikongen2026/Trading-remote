@@ -7,6 +7,7 @@ except in explicitly named comparison/learning cohorts.
 """
 from collections import defaultdict, deque
 import math
+import sqlite3
 import statistics
 from trade_health import stamp
 
@@ -292,10 +293,13 @@ class MarketLearning:
 
     First complete seven-symbol input snapshot within the fixed grace period.
     Freeze choices before outcomes. No retrospective reconstruction of a
-    missing quote. No order/risk effects, no extra network/disk writes.
+    missing quote. No order/risk effects. Optional append-only PAPER archive.
     """
-    def __init__(self, started_at):
+    def __init__(self, started_at, state_dir=None):
         self.started_at=started_at
+        self.state_dir=state_dir
+        self.archive_ready=state_dir is None
+        self.archived_completed=0
         self.windows=deque(maxlen=CAPACITY)
         self.pending=None
         self.last_slot=None
@@ -303,11 +307,34 @@ class MarketLearning:
         self.missing_input=0
         self.last_attempt=None
         self._report={'version':VERSION,'state':'WAIT_BOUNDARY','order_authority':False,
-                      'auto_promotion':False,'storage':'VOLATILE_RAM_ONLY','started_at':started_at,
+                      'auto_promotion':False,'storage':'VOLATILE_RAM_ONLY' if state_dir is None else 'ARCHIVE_PENDING','started_at':started_at,
                       'universe':list(UNIVERSE)}
 
     def report(self):
         return self._report
+
+    def restore(self, now):
+        from research_archive import restore_windows
+        completed,pending,total=restore_windows(self.state_dir,VERSION,CAPACITY,now)
+        self.windows.extend(completed)
+        self.pending=pending
+        self.last_slot=pending['slot'] if pending else completed[-1]['slot'] if completed else None
+        self.archived_completed=total
+        self.archive_ready=True
+        self._report={**self._report,'storage':'PERSISTENT_SQLITE'}
+        self.refresh('OBSERVING' if pending or completed else 'WAIT_BOUNDARY')
+
+    def save(self, phase, window, now):
+        if self.state_dir is None:
+            return True
+        from research_archive import save_window
+        try:
+            save_window(self.state_dir,VERSION,phase,window,now)
+            self._report={**self._report,'archive_error':None,'storage':'PERSISTENT_SQLITE'}
+            return True
+        except (OSError,ValueError,TypeError,sqlite3.Error) as exc:
+            self._report={**self._report,'state':'ARCHIVE_DEFERRED','archive_error':type(exc).__name__}
+            return False
 
     def refresh(self, state):
         rejected=defaultdict(list)
@@ -318,25 +345,37 @@ class MarketLearning:
         self._report={**self._report,'state':state,'completed_windows':len(self.windows),
             'pending_slot':self.pending['slot'] if self.pending else None,
             'skipped_windows':self.skipped,'missing_input_symbols':self.missing_input,
-            'capacity_windows':CAPACITY,'results':compare(self.windows,LIVE_POLICIES),
+            'capacity_windows':CAPACITY,'archived_completed_windows':self.archived_completed,
+            'results':compare(self.windows,LIVE_POLICIES),
             'rejected_signal_scenarios':{k:{'observations':len(v),'measured':sum(x is not None for x in v),
                 'missing':sum(x is None for x in v),'positive':sum(x is not None and x>0 for x in v),
                 'mean_net_bps':round(statistics.mean(x for x in v if x is not None),3) if any(x is not None for x in v) else None}
                 for k,v in sorted(rejected.items())},
             'learned_regimes':learn(self.windows),
             'last_window':self.windows[-1]['slot'] if self.windows else None,
-            'note':'Bid/ask marks with two 25bp fees and 4bp extra slippage; displayed quote size not verified. One virtual position per policy per common window. Bot-positive is a hypothetical signal comparator, not actual fills. RAM evidence resets on restart; window logs are separate.'}
+            'note':'Bid/ask marks with two 25bp fees and 4bp extra slippage; displayed quote size not verified. One virtual position per policy per common window. Bot-positive is a hypothetical signal comparator, not actual fills. The bounded working set is restored from SQLite when an archive is configured.'}
 
-    def tick(self, now, rows, bar_reader, *, paper, enabled):
+    def tick(self, now, rows, bar_reader, *, paper, enabled, storage_allowed=True):
         if not paper:
             self.pending=None
             self.refresh('PAPER_REQUIRED')
             return []
         events=[]
+        if self.state_dir is not None:
+            if not storage_allowed:
+                self._report={**self._report,'state':'ARCHIVE_STORAGE_DEFERRED'}
+                return events
+            if not self.archive_ready:
+                try:
+                    self.restore(now)
+                except (OSError,ValueError,TypeError,KeyError,sqlite3.Error) as exc:
+                    self._report={**self._report,'state':'ARCHIVE_DEFERRED','archive_error':type(exc).__name__}
+                    return events
         # An existing window is settled before any new decisions are frozen.
         p=self.pending
         if p is not None and now>=p['slot']+PERIOD:
             boundary=p['slot']+PERIOD
+            changed=False
             for r in p['rows']:
                 if 'net' in r:
                     continue
@@ -344,13 +383,22 @@ class MarketLearning:
                 if q:
                     r['exit_quote']=q
                     r['net']=quote_net(r['entry_quote']['ask'],q['bid'])
+                    changed=True
                 elif now>boundary+GRACE:
                     r['net']=None
+                    changed=True
             if all('net' in r for r in p['rows']):
+                if not self.save('settled',p,now):
+                    return events
                 self.windows.append(p)
+                if self.state_dir is not None:
+                    self.archived_completed+=1
                 self.pending=None
                 events.append({'event':'SETTLED','window':p})
                 self.refresh('OBSERVING')
+            elif changed or self._report.get('archive_error'):
+                if not self.save('progress',p,now):
+                    return events
         slot=int(now//PERIOD)*PERIOD
         if self.pending is not None or slot==self.last_slot:
             return events
@@ -397,7 +445,10 @@ class MarketLearning:
         model=learn(self.windows)
         picks={k:select(inputs if k in ('cash','always_long','bot_positive') else candidates,k,model)
                for k in LIVE_POLICIES}
-        self.pending={'slot':slot,'observed_at':now,'rows':inputs,'picks':picks}
+        pending={'slot':slot,'observed_at':now,'rows':inputs,'picks':picks}
+        if not self.save('frozen',pending,now):
+            return events
+        self.pending=pending
         self.last_slot=slot
         events.append({'event':'FROZEN','window':self.pending})
         self.refresh('OBSERVING')

@@ -202,7 +202,7 @@ class BackupJobManager:
                     "snapshot", "integrity", "credential_check", "compact", "hashing",
                     "compressing", "completed", "archive_hash"
                 } else "building"
-                filename = filename if filename in EVIDENCE_FILES or filename == "market_discovery.sqlite" else ""
+                filename = filename if filename in EVIDENCE_FILES or filename in ("market_discovery.sqlite","research_archive.sqlite") else ""
                 percent = min(100, max(0, int(done * 100 / total))) if total > 0 else None
                 with self.lock:
                     if self.job and self.job["id"] == job_id:
