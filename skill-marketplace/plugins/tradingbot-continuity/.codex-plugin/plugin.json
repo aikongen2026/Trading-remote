@@ -1,0 +1,11 @@
+{
+  "name": "tradingbot-continuity",
+  "version": "1.0.0",
+  "description": "Resume Tradingbot PAPER/SIM work from current verified GitHub project knowledge.",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Tradingbot kontinuitet",
+    "shortDescription": "Oppdatert prosjektkunnskap og dokumentert kontroll.",
+    "category": "Productivity"
+  }
+}

@@ -20,3 +20,6 @@ Les dokumentene før arbeid. Etter verifisert endring: oppdater status og kjente
 Dette repoet er offentlig. Bare ikke-sensitive tekniske opplysninger. Ingen kontaktopplysninger, konto-/ordredata, privat telemetri, rå logger, personlige resultater, nøkler, tokens, hemmelige URL-er eller private konfigurasjonsverdier. Private resultater forblir i autorisert prosjektkontekst.
 
 Opprettet 2026-12-05. Dokumentasjonsoppdateringer endrer ikke handelsmotor, risiko, abonnement eller originalhistorikk.
+
+## Gjenbrukbar Skill og GitHub-synkronisering
+Kilde: [Tradingbot marketplace](../../skill-marketplace/README.md). En liten Skill henter alltid oppdatert kunnskapsindeks fra denne branchen, fremfor å inneholde foreldet status. Admin kan importere den støttede GitHub-marketplace-kilden; faktisk installasjon/synk må bekreftes i ChatGPT. Kildebranchen er fortsatt aldri produksjonskode eller deploy-kilde. Endre ikke tredjeparts-Skills. Hold revisjoner av arbeidsmetoden små og gjennomgåtte.

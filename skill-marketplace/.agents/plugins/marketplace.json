@@ -1,0 +1,20 @@
+{
+  "name": "tradingbot-project",
+  "interface": {
+    "displayName": "Tradingbot project"
+  },
+  "plugins": [
+    {
+      "name": "tradingbot-continuity",
+      "source": {
+        "source": "local",
+        "path": "./plugins/tradingbot-continuity"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

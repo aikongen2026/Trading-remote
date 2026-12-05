@@ -17,3 +17,5 @@ Utfyllende historikk: [sammenflettede PR-er](https://github.com/aikongen2026/Tra
 | 2026-12-05 | Dokumentasjon | Opprettet vedlikeholdt overleveringsområde på egen branch; ikke deployet. |
 
 Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og verifisert resultat. Ikke erstatt historikken. Ingen private logger eller telemetri.
+
+2026-12-05/06: Added a stable continuity skill and a GitHub marketplace source on the documentation branch. Source created only; actual workspace import, installation and synchronization must be confirmed separately. No runtime or strategy change.
