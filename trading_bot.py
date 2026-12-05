@@ -3810,7 +3810,7 @@ def main() -> None:
                 print("SYMBOL_PNL_STATUS " + json.dumps(symbol_pnl_meta), flush=True)
                 _learning=out["independent_market_learning"]
                 print("INDEPENDENT_MARKET_STATUS " + json.dumps({k:_learning.get(k) for k in (
-                    'version','state','storage','started_at','completed_windows','archived_completed_windows','archive_error','pending_slot',
+                    'version','state','storage','started_at','completed_windows','archived_completed_windows','legacy_recovered_windows','legacy_unpaired_slots','archive_error','pending_slot',
                     'skipped_windows','missing_input_symbols','last_window','order_authority')},
                     allow_nan=False,separators=(",",":")),flush=True)
 

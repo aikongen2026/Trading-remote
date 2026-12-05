@@ -300,6 +300,7 @@ class MarketLearning:
         self.state_dir=state_dir
         self.archive_ready=state_dir is None
         self.archived_completed=0
+        self.legacy_recovery_loaded=False
         self.windows=deque(maxlen=CAPACITY)
         self.pending=None
         self.last_slot=None
@@ -371,6 +372,25 @@ class MarketLearning:
                 except (OSError,ValueError,TypeError,KeyError,sqlite3.Error) as exc:
                     self._report={**self._report,'state':'ARCHIVE_DEFERRED','archive_error':type(exc).__name__}
                     return events
+        # Import may finish after the trading engine has started. Reload only
+        # historical completed windows; do not overwrite today's frozen pick
+        # or pending partial observations. No historical selections are rerun.
+        if self.state_dir is not None and not self.legacy_recovery_loaded:
+            from pathlib import Path
+            from research_archive import restore_windows,read_file
+            from legacy_research_recovery import MARKER
+            if (Path(self.state_dir)/MARKER).is_file():
+                try:
+                    receipt=read_file(self.state_dir,MARKER)
+                    completed,_,total=restore_windows(self.state_dir,VERSION,CAPACITY,now)
+                    self.windows=deque(completed,maxlen=CAPACITY)
+                    self.archived_completed=total
+                    self.legacy_recovery_loaded=True
+                    self._report={**self._report,'legacy_recovered_windows':receipt['paired_windows'],
+                                  'legacy_unpaired_slots':receipt['unpaired_slots']}
+                    self.refresh('OBSERVING' if self.pending or completed else 'WAIT_BOUNDARY')
+                except (OSError,ValueError,TypeError,KeyError,sqlite3.Error):
+                    self._report={**self._report,'legacy_recovery_state':'RELOAD_DEFERRED'}
         # An existing window is settled before any new decisions are frozen.
         p=self.pending
         if p is not None and now>=p['slot']+PERIOD:
