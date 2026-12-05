@@ -11,5 +11,8 @@ Dokumentasjonsgrunnlag: main 07cbc5a41a03f59bf19a8cb58acedc55c0779945 ([PR 97](h
 | Regnskap | FIFO-brutto og avstemming per salg implementert; manglende basis, shorthistorikk og gebyrtilknytning kan hindre fullstendig regnskap. |
 | Gjenoppretting | Autentisert dekrypterings-/integritetsverktøy testet med prøvearkiv. Faktisk ekstern tilbake-lesing og full gjenoppretting ikke bekreftet. |
 | UI | PR 97 fjerner hardkodet BTC/ETH-visning, bruker eksisterende minuttcache og viser nøyaktig 15-minuttersintervall, manglende barer og quote-ferskhet. Regresjonstester for posisjonsferskhet, resultatkolonne, AI-rapport og datakvalitet. Full innlogget nettlesertest krever autorisert tilgang. |
+| Manuelle posisjoner | PR 98 bruker kun fersk komplett åpen ordreliste for stopdekning, avviser usikre eller motstridende ordretilstander og viser dekket antall separat fra eierskap. Ingen automatisk overtakelse eller ordreendring. |
+
+Nyere kodegrunnlag: main `25733d9606fc817666bc7294f6ccd51af8199d0d` ([PR 98](https://github.com/aikongen2026/Trading-remote/pull/98)). 14 av 14 målrettede tester og 588 enhetstester bestått. 3 push-, 7 PR- og 3 main-arbeidsflyter bestått. Render startet automatisk utrulling av 25733d9; live-bekreftelse og fersk oppstarts-/meglerlogg gjenstår.
 
 Ikke en aktuell helserapport. Les ferske logger, deploy, CI og meglerstatus ved hver kontroll. Private kontoopplysninger og løpende resultatmetrikker skal ikke stå her.

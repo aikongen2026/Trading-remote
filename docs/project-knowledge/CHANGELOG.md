@@ -17,6 +17,8 @@ Utfyllende historikk: [sammenflettede PR-er](https://github.com/aikongen2026/Tra
 | 2026-12-05 | Konfigurasjon | SEC-kontakt konfigurert uten kodeendring; vellykket innhenting observert. |
 | 2026-12-05 | Dokumentasjon | Opprettet vedlikeholdt overleveringsområde på egen branch; ikke deployet. |
 
+| 2026-12-06 | [98](https://github.com/aikongen2026/Trading-remote/pull/98) | Autoritativ åpen ordreliste, konservativ stopdekning og nøytral informasjonsvisning for registrerte manuelle stopordrer. Fire reproduserte feil før rettelse; 14 målrettede og 588 ordinære tester bestått, 13 CI-arbeidsflyter bestått. Main 25733d9. Render startet automatisk utrulling av 25733d9; live-bekreftelse og fersk oppstarts-/meglerlogg gjenstår. Ingen ordre-, eierskaps- eller risikoendring. |
+
 Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og verifisert resultat. Ikke erstatt historikken. Ingen private logger eller telemetri.
 
 2026-12-05/06: Added a stable continuity skill and a GitHub marketplace source on the documentation branch. Source created only; actual workspace import, installation and synchronization must be confirmed separately. No runtime or strategy change.
