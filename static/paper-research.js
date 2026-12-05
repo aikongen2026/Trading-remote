@@ -102,6 +102,17 @@ function renderResearch(data) {
       if (evidence.last_eligible_utc) output.textContent += ' Siste egnet registrering: ' + evidence.last_eligible_utc + '.';
     }
   }
+  const paths=evidence?.recorded_plan_paths;
+  if (paths?.state) {
+    output.textContent += ' | Registrerte handelsplaner: '+paths.state+'; '+(paths.opportunities ?? 'ukjent')+' muligheter. Historiske prisscenarioer, ikke utførte handler.';
+    const names={immediate_45m:'Neste minutt / 45m',immediate_15m:'Neste minutt / 15m',confirm_5m_45m:'5m bekreftelse / 45m'};
+    for (const [key,m] of Object.entries(paths.variants || {})) {
+      const tr=document.createElement('tr');
+      for (const value of ['Krypto / journal',names[key] || key,(m.measured ?? 0)+' målt / '+(m.missing ?? 0)+' mangler / '+(m.skipped ?? 0)+' avstått',m.mean_net_bps==null?'—':(m.mean_net_bps/100).toFixed(3)+'%','—','—']) researchCell(tr,value);
+      body.appendChild(tr);
+    }
+    if (paths.empirical) output.textContent += ' Empirisk gevinstmål/stopp/tidsavslutning: '+paths.empirical.state+'; validering '+(paths.empirical.validation_passed?'bestått for kalibrering':'ikke dokumentert')+'. Ingen automatisk aktivering.';
+  }
   const ai=results.trading_ai_v6;
   if (ai && ai.version) {
     output.textContent += ' | Trading Intelligence V6: '+(ai.trained_models || 0)+' trenede skyggemodeller. '+(ai.asof || '')+'.';
