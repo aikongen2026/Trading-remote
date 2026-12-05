@@ -121,8 +121,14 @@ class GlobalIntelligenceTests(unittest.TestCase):
         with patch.object(IntelligenceEngine,'_start_news_stream'), patch.object(IntelligenceEngine,'_start_market_streams'):
             engine=IntelligenceEngine(SimpleNamespace(),SimpleNamespace(stock_feed='iex'),self.temp.name,['XOM'],[])
         self.addCleanup(engine.close)
-        with patch.object(engine,'_poll_rss',side_effect=ValueError('invalid XML')):
+        old=(self.now-timedelta(days=90)).isoformat()
+        with closing(sqlite3.connect(engine.journal.path)) as db,db:
+            db.execute('INSERT INTO world_analysis VALUES(?,?)',(old,'{"fixture":true}'))
+        with patch.object(engine,'_poll_rss',side_effect=ValueError('invalid XML')),patch('resource_policy.telemetry_allowed',return_value=True):
             engine._poll_world()
+        with closing(sqlite3.connect(engine.journal.path)) as db:
+            self.assertEqual(db.execute('SELECT snapshot_json FROM world_analysis WHERE ts=?',(old,)).fetchone()[0],'{"fixture":true}')
+            self.assertGreaterEqual(db.execute('SELECT count(*) FROM world_analysis').fetchone()[0],2)
         self.assertEqual(engine.world['mode'],'PAPER/SIM')
         self.assertTrue(all(v.startswith('DEGRADED') for k,v in engine.source_health.items() if k in __import__('global_intelligence').PUBLIC_FEEDS))
 

@@ -414,8 +414,8 @@ class MarketDiscovery:
                     db.execute("INSERT OR IGNORE INTO pending(symbol,opened_at,price,horizon,due_at) VALUES(?,?,?,?,?)",
                                (row[0], row[2], row[3], horizon, row[2] + horizon))
                 break
-        cutoff = datetime.fromtimestamp(now - 60 * 86400, UTC).date().isoformat()
-        db.execute("DELETE FROM shadow WHERE day<?", (cutoff,))
+        # Retain the daily shadow-study aggregates. Reporting keeps its
+        # original 60-day window; active catalog/selection caches stay bounded.
 
     def _core(self):
         return {str(symbol).upper() for symbol in list(self.core_symbols_provider() or [])[:500] if SYMBOL.fullmatch(str(symbol).upper())}
@@ -632,7 +632,8 @@ class MarketDiscovery:
         shadow = {"pending": db.execute("SELECT count(*) FROM pending").fetchone()[0], "missed": 0,
                   "measured_15m": 0, "measured_60m": 0, "mean_return_15m_pct": None, "mean_return_60m_pct": None,
                   "basis": "observed_iex_midpoint_gross_return", "max_measurement_lag_sec": OUTCOME_LAG}
-        for row in db.execute("SELECT horizon,sum(measured),sum(missed),sum(sum_return) FROM shadow GROUP BY horizon"):
+        cutoff=datetime.fromtimestamp(now-60*86400,UTC).date().isoformat()
+        for row in db.execute("SELECT horizon,sum(measured),sum(missed),sum(sum_return) FROM shadow WHERE day>=? GROUP BY horizon",(cutoff,)):
             label = "15m" if row[0] == 900 else "60m"
             shadow["measured_" + label] = row[1]
             shadow["mean_return_" + label + "_pct"] = row[3] / row[1] if row[1] else None

@@ -204,8 +204,8 @@ class EventRecorder:
                     "INSERT INTO events(ts,kind,symbol,payload) VALUES(?,?,?,?)",
                     (iso_now(), str(kind), str(symbol or ""), raw),
                 )
-                cutoff = (utc_now() - timedelta(days=45)).isoformat()
-                db.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+                # Keep historic execution and research evidence; do not prune
+                # the journal when writing a new event.
             self.last_write_utc = iso_now()
             self.last_error = ""
         except Exception as exc:
@@ -319,7 +319,8 @@ class EventRecorder:
         counts: Dict[str, int] = {}
         try:
             with closing(sqlite3.connect(self.path, timeout=3)) as db:
-                for kind, n in db.execute("SELECT kind,COUNT(*) FROM events GROUP BY kind"):
+                cutoff=(utc_now()-timedelta(days=45)).isoformat()
+                for kind, n in db.execute("SELECT kind,COUNT(*) FROM events WHERE ts>=? GROUP BY kind",(cutoff,)):
                     counts[str(kind)] = int(n)
                 news_n = int(db.execute("SELECT COUNT(*) FROM news").fetchone()[0])
                 overnight_n = int(db.execute("SELECT COUNT(*) FROM overnight_shadow").fetchone()[0])

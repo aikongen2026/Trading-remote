@@ -1,5 +1,6 @@
 """Isolated bounded training on existing local PAPER evidence."""
 import json
+import sqlite3
 import time
 from pathlib import Path
 
@@ -31,14 +32,23 @@ def tick(state_dir, now=None):
     now=time.time() if now is None else now
     old=read_current_model(root)
     age=epoch(old.get('asof'))
-    if old.get('version')==VERSION and age is not None and 0<=now-age<21600:
-        return {'state':'CURRENT'}
+    current=old.get('version')==VERSION and age is not None and 0<=now-age<21600
     status=read_json(root/'status.json',2*1024*1024)
     updated=epoch(status.get('last_update'))
     if (status.get('paper') is not True or status.get('auth_ok') is not True
             or updated is None or not -2<=now-updated<=90):
         return {'state':'PAPER_STATUS_UNAVAILABLE'}
     budget=disk_budget(root,refresh=True)
+    if current:
+        if budget.get('telemetry_allowed') is True:
+            try:
+                from research_archive import archive_json
+                added=archive_json(root,'model',MODEL_FILE)
+                if added:
+                    print('RESEARCH_ARCHIVE_MODEL '+json.dumps({'new_versions':added}),flush=True)
+            except (OSError,ValueError,TypeError,sqlite3.Error) as exc:
+                return {'state':'ARCHIVE_DEFERRED','error_type':type(exc).__name__}
+        return {'state':'CURRENT'}
     if not (small_research_allowed(budget) or runtime_training_allowed(budget)):
         return {'state':'STORAGE_DEFERRED'}
     if not HEAVY_WORK_LOCK.acquire(blocking=False):
@@ -68,10 +78,16 @@ def tick(state_dir, now=None):
         # Never overwrite the previous usable on-disk model with an empty fit.
         if old.get('trained_models',0)>0 and result['trained_models']==0:
             return {'state':'NO_NEW_USABLE_MODELS','attempt':summary(result)}
-        if not small_research_allowed(budget):
+        path=root/MODEL_FILE
+        if not small_research_allowed(budget) or (path.exists() and budget.get('telemetry_allowed') is not True):
+            # Never replace the previous persistent fit if history cannot grow.
             publish_runtime_model(root,raw)
             return {'state':'COMPLETED_RAM_ONLY','result':summary(result)}
-        path=root/MODEL_FILE
+        if budget.get('telemetry_allowed') is True:
+            from research_archive import archive_json
+            added=archive_json(root,'model',MODEL_FILE,result)
+            if added:
+                print('RESEARCH_ARCHIVE_MODEL '+json.dumps({'new_versions':added}),flush=True)
         pending=path.with_suffix('.tmp')
         try:
             pending.write_bytes(raw)

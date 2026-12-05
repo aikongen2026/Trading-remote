@@ -369,7 +369,7 @@ def comparison(bars, *, fee_bps=25, spread_bps=10, slippage_bps=4, now=None):
 
 
 def persist_candles(state_dir, by_symbol, *, now=None):
-    """Small bounded cache, no new data subscriptions or growing SQLite table."""
+    """Bounded working cache; append observations before replacing it."""
     root = Path(state_dir)
     at = time.time() if now is None else now
     if at - _LAST_SAVE.get(str(root), 0) < 300:
@@ -391,6 +391,14 @@ def persist_candles(state_dir, by_symbol, *, now=None):
     if not small_research_allowed(disk_budget(root, refresh=True)):
         return 'skipped_budget'
     path = root / 'paper_research_candles.json.gz'
+    if disk_budget(root,refresh=True)['telemetry_allowed']:
+        from research_archive import archive_bars
+        added=archive_bars(root,previous,'crypto_research_cache',now=at)
+        added+=archive_bars(root,by_symbol,'crypto_research_cache',now=at)
+        if added:
+            print('RESEARCH_ARCHIVE_CANDLES '+json.dumps({'new_revisions':added}),flush=True)
+    elif path.exists():
+        return 'skipped_archive_budget'
     pending = path.with_suffix('.tmp')
     try:
         pending.write_bytes(packed)
@@ -476,6 +484,13 @@ def save_long_history(state_dir, data):
     packed = gzip.compress(raw, compresslevel=1, mtime=0)
     if len(raw) > 24 * 1024 * 1024 or len(packed) > 8 * 1024 * 1024:
         raise ValueError('research_history_budget')
+    from resource_policy import disk_budget
+    if not disk_budget(state_dir,refresh=True)['telemetry_allowed']:
+        raise ValueError('research_archive_budget')
+    from research_archive import archive_bars
+    added=archive_bars(state_dir,load_long_history(state_dir),'crypto_rolling_history')
+    added+=archive_bars(state_dir,data,'crypto_rolling_history')
+    print('RESEARCH_ARCHIVE_HISTORY '+json.dumps({'new_revisions':added}),flush=True)
     tmp = path.with_suffix('.tmp')
     tmp.write_bytes(packed)
     os.replace(tmp, path)

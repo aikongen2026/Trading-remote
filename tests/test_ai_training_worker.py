@@ -53,6 +53,24 @@ class TrainingWorkerTests(unittest.TestCase):
             self.assertEqual(before,{p.name:p.read_bytes() for p in root.iterdir()})
             self.assertFalse(HEAVY_WORK_LOCK.locked())
 
+    def test_existing_model_and_new_fit_are_archived_before_replacement(self):
+        from research_archive import inventory
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            iso=lambda t: datetime.fromtimestamp(t,timezone.utc).isoformat()
+            (root/'status.json').write_text(json.dumps({'paper':True,'auth_ok':True,'last_update':iso(NOW)}))
+            old={'version':VERSION,'asof':iso(NOW-21601),'mode':'PAPER_SHADOW_ONLY',
+                 'order_authority':False,'auto_promotion':False,'model_id':'0123456789abcdef',
+                 'trained_models':1,'models':{'pilot_stock':{'state':'TRAINED_SHADOW'}}}
+            new={**old,'model_id':'1123456789abcdef','asof':iso(NOW)}
+            (root/MODEL_FILE).write_text(json.dumps(old))
+            budget={'telemetry_allowed':True,'small_research_allowed':True}
+            with patch('ai_training_worker.disk_budget',return_value=budget),patch('ai_training_worker.admission',return_value=True),patch('ai_training_worker.train',return_value=new):
+                self.assertEqual(tick(root,NOW)['state'],'COMPLETED')
+                self.assertEqual(tick(root,NOW+1)['state'],'CURRENT')
+            self.assertEqual(json.loads((root/MODEL_FILE).read_text()),new)
+            self.assertEqual(inventory(root)['records']['model'],2)
+
     def test_runtime_never_uses_blocked_budget_or_other_state_root(self):
         from ai_training_worker import runtime_training_allowed
         from trading_intelligence_v6 import read_current_model

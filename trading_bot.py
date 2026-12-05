@@ -1779,7 +1779,7 @@ def main() -> None:
     bars_cache = BarsCache()
     crypto_bars_cache = BarsCache()
     from market_learning import MarketLearning
-    market_learning = MarketLearning(time.time())
+    market_learning = MarketLearning(time.time(),state_dir=STATE_DIR)
     last_market_learning = -1e10
     last_research_cache_submit = -1e10
 
@@ -3586,7 +3586,8 @@ def main() -> None:
                 try:
                     if cfg.paper is True and cfg.trading_base.rstrip('/')=='https://paper-api.alpaca.markets':
                         events=market_learning.tick(time.time(),symbols_state,crypto_bars_cache.research_bars,
-                            paper=True,enabled=bool(trade_crypto and timeframe.strip().lower() in ('1min','1m','1t')))
+                            paper=True,enabled=bool(trade_crypto and timeframe.strip().lower() in ('1min','1m','1t')),
+                            storage_allowed=state_disk['telemetry_allowed'])
                         for event in events:
                             print('INDEPENDENT_MARKET_WINDOW '+json.dumps(event,allow_nan=False,separators=(',',':')),flush=True)
                 except Exception as exc:
@@ -3809,7 +3810,7 @@ def main() -> None:
                 print("SYMBOL_PNL_STATUS " + json.dumps(symbol_pnl_meta), flush=True)
                 _learning=out["independent_market_learning"]
                 print("INDEPENDENT_MARKET_STATUS " + json.dumps({k:_learning.get(k) for k in (
-                    'version','state','storage','started_at','completed_windows','pending_slot',
+                    'version','state','storage','started_at','completed_windows','archived_completed_windows','archive_error','pending_slot',
                     'skipped_windows','missing_input_symbols','last_window','order_authority')},
                     allow_nan=False,separators=(",",":")),flush=True)
 

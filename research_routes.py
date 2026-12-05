@@ -162,6 +162,8 @@ def register_research(app, state_dir, read_json, same_origin):
                 marker.write_text(json.dumps({'at': time.time()}), encoding='utf-8')
                 try:
                     received = backfill()
+                    from research_archive import archive_bars
+                    archive_bars(root,received,'crypto_rest_backfill')
                     for symbol in SYMBOLS:
                         history[symbol] = clean_bars(history.get(symbol, []) + received.get(symbol, []), limit=RESEARCH_BARS)
                 except Exception as exc:
@@ -201,6 +203,14 @@ def register_research(app, state_dir, read_json, same_origin):
             if not small_research_allowed(disk_budget(root, refresh=True)):
                 with lock:
                     state.update(last_started=0, error='storage_budget')
+                return
+            # Preserve the previous report before replacing the display cache.
+            if disk_budget(root,refresh=True).get('telemetry_allowed') is True:
+                from research_archive import archive_json
+                archive_json(root,'research_report',cache_path.name,data)
+            elif cache_path.exists():
+                with lock:
+                    state.update(last_started=0,error='research_archive_budget')
                 return
             tmp = cache_path.with_suffix('.tmp')
             try:

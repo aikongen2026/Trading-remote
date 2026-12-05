@@ -522,5 +522,10 @@ def supervise(root,now=None):
             result['prospective']=prospective
         except (OSError,ValueError,TypeError,KeyError,OverflowError) as exc:
             result['prospective']={'state':'DEFERRED','error_type':type(exc).__name__}
-        write_summary(root/SUPERVISOR,result)
+        if disk.get('telemetry_allowed') is True:
+            from research_archive import archive_json
+            archive_json(root,'supervisor',SUPERVISOR,result)
+            write_summary(root/SUPERVISOR,result)
+        elif not (root/SUPERVISOR).exists():
+            write_summary(root/SUPERVISOR,result)
     return result
