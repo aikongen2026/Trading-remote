@@ -123,15 +123,28 @@ def learn(windows):
         returns=[statistics.mean(r['net'] for r in rows) for _,rows in slots]
         days=len({t//86400 for t,_ in slots})
         measured=[r for _,rows in slots for r in rows if r.get('barrier') is not None]
+        # Correlated simultaneous symbols are one time slot, not independent
+        # evidence. Distinguish outcome frequencies from expected net payoff.
+        barrier_slots=[(t,[r for r in rows if r.get('barrier') in ('TARGET','STOP','TIMEOUT')])
+                       for t,rows in slots]
+        barrier_slots=[(t,rows) for t,rows in barrier_slots if rows]
+        barrier_days=len({t//86400 for t,_ in barrier_slots})
+        barrier_mean=(statistics.mean(statistics.mean(r['barrier_net'] for r in rows)
+                       for _,rows in barrier_slots) if barrier_slots else None)
+        def fraction(kind):
+            return round(statistics.mean(sum(r['barrier']==kind for r in rows)/len(rows)
+                         for _,rows in barrier_slots),6) if barrier_slots else None
         mean=statistics.mean(returns)
         # Empirical per-slot payoff estimate, no iid significance claim.
         out[regime]={'slots':len(slots),'days':days,'mean_net_bps':round(mean,3),
             'stress_mean_bps':round(mean-STRESS,3),
-            'barrier_samples':len(measured),
-            'target_first_fraction':round(sum(r['barrier']=='TARGET' for r in measured)/len(measured),4) if measured else None,
-            'stop_first_fraction':round(sum(r['barrier']=='STOP' for r in measured)/len(measured),4) if measured else None,
-            'timeout_fraction':round(sum(r['barrier']=='TIMEOUT' for r in measured)/len(measured),4) if measured else None,
-            'barrier_mean_net_bps':round(statistics.mean(r['barrier_net'] for r in measured),3) if measured else None,
+            'barrier_samples':len(measured),'barrier_slots':len(barrier_slots),'barrier_days':barrier_days,
+            'target_first_fraction':fraction('TARGET'),'stop_first_fraction':fraction('STOP'),
+            'timeout_fraction':fraction('TIMEOUT'),
+            'barrier_mean_net_bps':round(barrier_mean,3) if barrier_mean is not None else None,
+            'barrier_stress_mean_bps':round(barrier_mean-STRESS,3) if barrier_mean is not None else None,
+            'barrier_supported':bool(regime!='ILLIQUID' and len(barrier_slots)>=MIN_GROUP_SLOTS
+                and barrier_days>=MIN_GROUP_DAYS and barrier_mean is not None and barrier_mean>STRESS),
             'supported':bool(regime!='ILLIQUID' and len(slots)>=MIN_GROUP_SLOTS and days>=MIN_GROUP_DAYS and mean>STRESS)}
     return out
 
@@ -214,6 +227,11 @@ def history_report(history, now, memory_ok=lambda:True):
             label=barrier_outcome(bars[i+1:i+31],at,f)
             by.setdefault(at,[]).append({'symbol':symbol,'f':f,**(label or {'net':None})})
         del bars
+    return evaluate_history(by,result,now)
+
+
+def evaluate_history(by,result,now,*,days=14,actual_span=False):
+    """Shared existing regime evaluator; no second model or order pathway."""
     all_times=sorted(by)
     windows=[{'slot':t,'rows':sorted(by[t],key=lambda r:r['symbol'])} for t in all_times
              if len(by[t])==len(HISTORY_UNIVERSE)]
@@ -223,9 +241,16 @@ def history_report(history, now, memory_ok=lambda:True):
         return result
     # Predeclared calendar span, not the availability of later labels/inputs.
     hi=int(now//PERIOD)*PERIOD
-    lo=hi-14*86400
+    lo=hi-days*86400
+    if actual_span and windows:
+        # Coverage, never returns or labels, determines the available span.
+        lo=max(lo,(windows[0]['slot']//86400)*86400)
     windows=[w for w in windows if lo<=w['slot']<hi]
     result['common_slots_in_calendar']=len(windows)
+    if actual_span:
+        result['coverage_days']={str(n):sum(w['slot']>=hi-n*86400 for w in windows)
+                                 for n in (14,30,60,90)}
+        result['span_days']=round((hi-lo)/86400,3)
     if len(windows)<40:
         return result
     cut1=lo+(hi-lo)*.6;cut2=lo+(hi-lo)*.8
@@ -254,6 +279,9 @@ def history_report(history, now, memory_ok=lambda:True):
     val=result['partitions']['validation']['learned']
     val_days=len({w['slot']//86400 for w in partitions['validation'] if w['picks']['learned']})
     passed=val['measured']>=15 and val_days>=3 and not val['missing'] and (val['stress_bps_sum'] or 0)>0
+    if actual_span:
+        from crypto_archive_evidence import evaluate_barriers
+        result['barrier_evaluation']=evaluate_barriers(partitions,model)
     result.update(state='EVALUATED_RESEARCH_ONLY',validation_passed=bool(passed),
         validation_selected_days=val_days,
         note='Training regime means use historical price scenarios. Validation cannot change parameters; later test is reporting only. Equal notional, one position per window. Always-long is a fixed alphabetical-symbol reference, not production bot. No prospective or fill-profit claim.')

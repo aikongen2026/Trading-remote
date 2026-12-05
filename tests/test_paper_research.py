@@ -111,6 +111,37 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(trades[0]['cost_bps'], 57)
         self.assertAlmostEqual(trades[0]['net_bps'], 343)
 
+    def test_resting_limit_is_precommitted_and_no_touch_fill(self):
+        bars = candles(450)
+        trigger=BASE+160*60
+        def signal(rows,hourly,strategy):
+            if rows[-1]['end']==trigger:
+                return {'price':100,'stop':95,'target':110,'atr':.5}
+        bars[160].update(o=97,h=100,l=96,c=99,v=10)
+        bars[161].update(o=112,h=113,l=111,c=112,v=10)
+        with patch('paper_research.setup',side_effect=signal):
+            trades,missed=replay(bars,'sma_reference',execution='resting_limit',fee_bps=0,spread_bps=0,slippage_bps=0)
+            self.assertEqual(missed,0)
+            self.assertAlmostEqual(trades[0]['entry'],99.95)
+            self.assertEqual(trades[0]['exit'],110)
+        bars[160].update(o=100,h=101,l=99.95,c=100)
+        with patch('paper_research.setup',side_effect=signal):
+            trades,missed=replay(bars,'sma_reference',execution='resting_limit')
+            self.assertEqual(trades,[])
+            self.assertEqual(missed,1)
+
+    def test_zero_volume_next_open_does_not_make_a_market_fill(self):
+        bars=candles(450)
+        def signal(rows,hourly,strategy):
+            if rows[-1]['end']==BASE+160*60:
+                return {'price':100,'stop':95,'target':110,'atr':.5}
+        bars[160]['v']=0
+        d={}
+        with patch('paper_research.setup',side_effect=signal):
+            trades,_=replay(bars,'sma_reference',diagnostics=d)
+        self.assertEqual(trades,[])
+        self.assertEqual(d['entry_no_trade'],1)
+
     def test_future_hour_candles_are_never_visible_to_signal(self):
         seen = []
         def inspect(rows, hourly, strategy):

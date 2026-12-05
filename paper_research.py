@@ -222,7 +222,10 @@ def metrics(trades):
             'net_expectancy_bps': round(statistics.mean(values), 3) if values else None,
             'profit_factor': round(gain / loss, 3) if loss else None,
             'profit_factor_note': 'no_losses' if values and not loss else 'no_trades' if not values else '',
-            'max_drawdown_pct': round(dd * 100, 3), 'total_net_bps': round(sum(values), 3)}
+            'max_drawdown_pct': round(dd * 100, 3), 'total_net_bps': round(sum(values), 3),
+            'median_net_bps':round(statistics.median(values),3) if values else None,
+            'stress_expectancy_bps':round(statistics.mean(values)-25.,3) if values else None,
+            'stress_extra_cost_bps':25.}
 
 
 def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, execution='market', exit_mode='fixed', split_at=None, timeframe_minutes=5, diagnostics=None, prepared=None, candidate_cache=None):
@@ -257,12 +260,20 @@ def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, executi
         entry_fee = fee_bps
         entry = first['o']
         if execution == 'resting_limit':
-            entry = min(first['o'], candidate['price'] * 0.9995)
-            # Rest for one minute at a nonmarketable price. No optimistic
-            # maker claim; fee remains taker unless confirmed by a broker fill.
-            if first['l'] > entry:
+            # Price is fixed at signal time, NOT selected from the future open.
+            # A mere touch does not establish queue priority. No assumed price
+            # improvement or maker fee without actual broker evidence.
+            entry = candidate['price'] * 0.9995
+            if first['v'] <= 0 or first['l'] >= entry:
                 missed += 1
                 continue
+        elif first['v'] <= 0:
+            if diagnostics is not None:
+                diagnostics['entry_no_trade'] = diagnostics.get('entry_no_trade',0)+1
+                partition = 'development' if split_at is not None and signal_time < split_at else 'holdout'
+                name = partition+'_gap_censored'
+                diagnostics[name] = diagnostics.get(name,0)+1
+            continue
         stop, target = candidate['stop'], candidate['target']
         risk = entry - stop
         # Minimum 1.5:1 after cost. Do not improve EV by merely widening targets.
@@ -280,8 +291,11 @@ def replay(bars, strategy, *, fee_bps=25, spread_bps=10, slippage_bps=4, executi
             # Stops use only the previous bar's peak. Stop first when both hit.
             if b['l'] <= stop:
                 exit_price, reason = min(b['o'], stop), 'STOP'
-            elif exit_mode == 'fixed' and b['h'] >= target and (execution == 'market' or b['t'] > signal_time):
-                exit_price, reason = max(b['o'], target), 'TARGET'
+            elif (exit_mode == 'fixed' and b['v'] > 0 and b['h'] > target
+                  and (execution == 'market' or b['t'] > signal_time)):
+                # Conservative execution scenario; no presumed improvement
+                # from a gap above target or queue priority at a mere touch.
+                exit_price, reason = target, 'TARGET'
             elif b['t'] >= signal_time + 239 * 60:
                 exit_price, reason = b['c'], 'TIME'
             if exit_price is not None:
@@ -356,6 +370,7 @@ def comparison(bars, *, fee_bps=25, spread_bps=10, slippage_bps=4, now=None):
                     'development_data_ready':development_bars>=32 and (not needs_hours or development_hours>=51),
                     'completed_hour_bars':completed_hours,'required_hour_bars':51 if needs_hours else 0,
                     'missed_limits':missed,'sufficient_samples':len(holdout)>=30,
+                    'entry_no_trade':diagnostics.get('entry_no_trade',0),
                     'gap_censored':diagnostics.get('gap_censored',0),'end_censored':diagnostics.get('end_censored',0),
                     'development_gap_censored':diagnostics.get('development_gap_censored',0),
                     'holdout_gap_censored':diagnostics.get('holdout_gap_censored',0),
@@ -442,7 +457,8 @@ def select_research_candidate(models):
         lower=model.get('development_lower_mean_bps')
         if (model.get('development_data_ready') and not model.get('development_gap_censored')
                 and dev['trades']>=30 and (dev['net_expectancy_bps'] or 0)>0
-                and (dev['profit_factor'] or 0)>=1.2 and lower is not None and lower>0):
+                and (dev['profit_factor'] or 0)>=1.2 and lower is not None and lower>0
+                and dev.get('stress_expectancy_bps',dev['net_expectancy_bps'])>0):
             eligible.append(model)
     if not eligible:
         return {'state':'NO_VALIDATED_CANDIDATE','candidate':None,'eligible_count':0,
@@ -456,7 +472,8 @@ def select_research_candidate(models):
     tested['development_lower_mean_bps']=best['development_lower_mean_bps']
     passed=(best['data_ready'] and not best.get('holdout_gap_censored',best.get('gap_censored'))
             and holdout['trades']>=30 and (holdout['net_expectancy_bps'] or 0)>0
-            and (holdout['profit_factor'] or 0)>=1.2 and lower is not None and lower>0)
+            and (holdout['profit_factor'] or 0)>=1.2 and lower is not None and lower>0
+            and holdout.get('stress_expectancy_bps',holdout['net_expectancy_bps'])>0)
     return {'state':'SHADOW_SHORTLIST_ONLY' if passed else 'NO_VALIDATED_CANDIDATE',
             'eligible_count':len(eligible),'candidate':tested if passed else None,
             'tested_development_candidate':tested,'selection_basis':'development_only',
