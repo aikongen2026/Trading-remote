@@ -29,6 +29,47 @@ class RelayTests(unittest.TestCase):
             self.assertEqual(decrypt_file(enc,root/'restored',private,password=password),digest)
             self.assertEqual((root/'restored').read_bytes(),data)
             with self.assertRaises(FileExistsError):create(root,password)
+    def test_encrypted_database_archive_offline_integrity_and_manifest(self):
+        import sqlite3,zipfile
+        from archive_restore_verify import verify_evidence_zip,REQUIRED
+        from local_backup_export import make_archive
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.hazmat.primitives import serialization
+        key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+        pub=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
+        secret=key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption())
+        with tempfile.TemporaryDirectory() as d,patch.dict('os.environ',{'ALPACA_PAPER':'true'}):
+            root=Path(d);state=root/'state';state.mkdir()
+            for name in REQUIRED:
+                with sqlite3.connect(state/name) as db,db:
+                    db.execute('CREATE TABLE evidence(x INTEGER)')
+                    db.execute('INSERT INTO evidence VALUES(42)')
+            stream,sha,_=make_archive(state,extended=True)
+            enc=root/'encrypted'
+            try:enc.write_bytes(b''.join(encrypt_stream(stream,sha,pub)))
+            finally:stream.close()
+            private=root/'private';private.write_bytes(secret)
+            restored=root/'restored.zip'
+            self.assertEqual(decrypt_file(enc,restored,private),sha)
+            before=restored.read_bytes()
+            result=verify_evidence_zip(restored)
+            self.assertEqual(result['database_count'],len(REQUIRED))
+            self.assertEqual(result['state'],'EVIDENCE_ZIP_VERIFIED')
+            self.assertFalse(result['remote_readback_verified'])
+            self.assertFalse(result['retention_deletion_authorized'])
+            self.assertEqual(restored.read_bytes(),before)
+            bad=root/'bad.zip'
+            with zipfile.ZipFile(restored) as original,zipfile.ZipFile(bad,'w') as altered:
+                for name in original.namelist():
+                    payload=original.read(name)
+                    if name=='manifest.json':
+                        manifest=json.loads(payload)
+                        manifest['files'][0]['sha256']='0'*64
+                        payload=json.dumps(manifest).encode()
+                    altered.writestr(name,payload)
+            with self.assertRaisesRegex(ValueError,'member_hash'):
+                verify_evidence_zip(bad)
+
     def test_claim_scope(self):
         c={'repository':REPO,'repository_id':REPO_ID,'repository_owner_id':OWNER_ID,'ref':'refs/heads/main','workflow_ref':WORKFLOW,
            'event_name':'schedule','runner_environment':'github-hosted','sub':IMMUTABLE_SUB}

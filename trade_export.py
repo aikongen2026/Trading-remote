@@ -175,7 +175,7 @@ def _fetch_orders(api: Any, since: datetime, max_records: int = 50000, until: da
 
 def _fetch_activities(api: Any, since: datetime, until: datetime, max_records: int = 50000, *, _store=None) -> List[Dict[str, Any]]:
     out = _store.rows("activities") if _store else []
-    seen = set()
+    seen = {}
     record_count = 0
     token: str | None = None
     for _ in range(600):
@@ -193,10 +193,16 @@ def _fetch_activities(api: Any, since: datetime, until: datetime, max_records: i
             if not isinstance(row, dict):
                 continue
             rid = str(row.get("id") or "")
-            if not _store and rid and rid in seen:
-                continue
             if not _store and rid:
-                seen.add(rid)
+                # A duplicate page can contain a conflicting correction.
+                # Never discard it and pronounce the history complete.
+                import hashlib
+                fingerprint=hashlib.sha256(json.dumps(row,sort_keys=True,separators=(',',':')).encode()).digest()
+                if rid in seen:
+                    if seen[rid]!=fingerprint:
+                        raise RuntimeError("Activity history incomplete: conflicting duplicate ID")
+                    continue
+                seen[rid]=fingerprint
             dt = _parse_ts(row.get("transaction_time") or row.get("created_at") or row.get("date"))
             if dt is not None and not (since <= dt <= until):
                 continue

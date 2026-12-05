@@ -41,9 +41,26 @@ def _release_url(href):
         return ""
 
 
+USGS_LISTING_URL = "https://www.usgs.gov/news/news-releases/national-news-releases"
+
+def _usgs_release_url(href):
+    try:
+        parsed=urlsplit(urljoin(USGS_LISTING_URL,str(href or "")))
+        if (parsed.scheme!="https" or parsed.hostname!="www.usgs.gov" or
+            parsed.username or parsed.password or parsed.port not in {None,443} or
+            parsed.query or parsed.fragment or not re.fullmatch(
+                r"/news/national-news-release/[a-z0-9][a-z0-9-]{1,220}/?",parsed.path)):
+            return ""
+        return "https://www.usgs.gov"+parsed.path.rstrip("/")
+    except (ValueError,TypeError):
+        return ""
+
+
 class _ListingParser(HTMLParser):
-    def __init__(self, today, limit):
+    def __init__(self, today, limit, release_url=_release_url, source_name="US Treasury"):
         super().__init__(convert_charrefs=True)
+        self.release_url=release_url
+        self.source_name=source_name
         self.today = today
         self.limit = limit
         self.stack = []
@@ -94,7 +111,7 @@ class _ListingParser(HTMLParser):
                 # Nested anchors are malformed; don't guess which title belongs.
                 self.pending = None
             href = attributes.get("href", "")
-            self.anchor = {"url": _release_url(href), "text": "", "path": self._path(),
+            self.anchor = {"url": self.release_url(href), "text": "", "path": self._path(),
                            "date": dict(self.pending) if self.pending else None}
 
     def handle_startendtag(self, tag, attrs):
@@ -138,7 +155,7 @@ class _ListingParser(HTMLParser):
         if not any(tag in _CONTAINERS for _, tag in shared):
             return
         row = {"title": title, "url": anchor["url"], "published_at": publication["date"],
-               "publication_precision": "DATE", "source": "US Treasury", "role": "CONTEXT_ONLY"}
+               "publication_precision": "DATE", "source": self.source_name, "role": "CONTEXT_ONLY"}
         self.candidates += 1
         if self.candidates > 200:
             raise ValueError("TREASURY_RECORD_BUDGET")
@@ -167,7 +184,7 @@ class _ListingParser(HTMLParser):
         del self.stack[index:]
 
 
-def parse_treasury_listing(body, now=None, limit=20):
+def _parse_listing(body, now=None, limit=20, *, release_url, source_name):
     """Return dated title/link metadata or raise when the listing is unverified.
 
     Only a nearby, complete visible English date preceding a canonical Treasury
@@ -184,10 +201,19 @@ def parse_treasury_listing(body, now=None, limit=20):
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
     today = now.astimezone(ZoneInfo("America/New_York")).date()
-    parser = _ListingParser(today, max(1, min(MAX_RECORDS, int(limit))))
+    parser = _ListingParser(today, max(1, min(MAX_RECORDS, int(limit))),release_url,source_name)
     parser.feed(body)
     parser.close()
     rows = sorted(parser.rows.values(), key=lambda row: (row["published_at"], row["url"]), reverse=True)
     if not rows:
         raise ValueError("TREASURY_LISTING_UNVERIFIED")
     return rows[:parser.limit]
+
+
+def parse_treasury_listing(body,now=None,limit=20):
+    return _parse_listing(body,now,limit,release_url=_release_url,source_name="US Treasury")
+
+
+def parse_usgs_listing(body,now=None,limit=20):
+    """Official USGS listing metadata only. No synthesized publication time."""
+    return _parse_listing(body,now,limit,release_url=_usgs_release_url,source_name="USGS")

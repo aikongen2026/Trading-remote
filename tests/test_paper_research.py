@@ -142,6 +142,34 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(trades,[])
         self.assertEqual(d['entry_no_trade'],1)
 
+    def test_adverse_next_open_and_missing_entry_are_not_silently_filtered(self):
+        bars=candles(450)
+        trigger=BASE+160*60
+        def signal(rows,hourly,strategy):
+            if rows[-1]['end']==trigger:
+                return {'price':100,'stop':98,'target':104,'atr':.5}
+        bars[160].update(o=104,h=105,l=103,c=104,v=10)
+        with patch('paper_research.setup',side_effect=signal):
+            diagnostics={}
+            trades,_=replay(bars,'sma_reference',fee_bps=0,spread_bps=0,slippage_bps=0,
+                            split_at=BASE+420*60,diagnostics=diagnostics)
+            self.assertEqual(trades,[])
+            self.assertEqual(diagnostics['entry_geometry_censored'],1)
+            self.assertEqual(diagnostics['development_gap_censored'],1)
+            diagnostics={}
+            trades,_=replay(bars[:160]+bars[161:],'sma_reference',fee_bps=0,spread_bps=0,
+                            slippage_bps=0,diagnostics=diagnostics)
+            self.assertEqual(trades,[])
+            self.assertEqual(diagnostics['entry_missing_bar'],1)
+            self.assertEqual(diagnostics['holdout_gap_censored'],1)
+
+    def test_equal_day_metrics_do_not_count_many_same_day_trades_as_days(self):
+        r=metrics([{'entry_at':BASE+i*60,'net_bps':100} for i in range(10)]+
+                  [{'entry_at':BASE+86400,'net_bps':-100}])
+        self.assertEqual(r['distinct_utc_days'],2)
+        self.assertEqual(r['equal_day_mean_net_bps'],0)
+        self.assertEqual(r['worst_day_mean_net_bps'],-100)
+
     def test_future_hour_candles_are_never_visible_to_signal(self):
         seen = []
         def inspect(rows, hourly, strategy):

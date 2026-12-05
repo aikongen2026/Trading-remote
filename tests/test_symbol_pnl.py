@@ -274,6 +274,50 @@ class BrokerPnlSnapshotTests(unittest.TestCase):
             self.history.sync(api, self.now)
         return api
 
+    def test_specific_activity_endpoint_only_enriches_exact_missing_fields(self):
+        from unittest.mock import Mock,patch
+        from types import SimpleNamespace
+        from pnl_activity_recovery import ActivityRecovery
+        api=Mock()
+        api.cfg=SimpleNamespace(paper=True,trading_base='https://paper-api.alpaca.markets')
+        missing={**self.rows[1],'price':None}
+        api._req.return_value=[self.rows[1],{**self.rows[0],'id':'other'}]
+        rows=[self.rows[0],missing]
+        repair=ActivityRecovery()
+        effective,diag=repair.enrich(api,rows,self.now,clock=lambda:1)
+        self.assertEqual(effective,self.rows)
+        self.assertEqual(diag['enriched_rows'],1)
+        self.assertIsNone(missing['price'])
+        self.assertEqual(api._req.call_args.args[:2],('GET','https://paper-api.alpaca.markets/v2/account/activities/FILL'))
+        api._req.reset_mock()
+        self.assertEqual(repair.enrich(api,rows,self.now,clock=lambda:2)[0],self.rows)
+        api._req.assert_not_called()
+        changed=[self.rows[0],{**missing,'qty':'2'}]
+        effective,diag=repair.enrich(api,changed,self.now,clock=lambda:3)
+        self.assertEqual(effective,changed)
+        self.assertEqual(diag['conflicts'],1)
+        api.cfg.paper=False
+        effective,diag=repair.enrich(api,rows,self.now,clock=lambda:4)
+        self.assertEqual(effective,rows)
+        self.assertEqual(diag['state'],'PAPER_ENDPOINT_UNVERIFIED')
+
+    def test_missing_fee_never_invents_scope_and_conflicting_duplicates_fail(self):
+        from unittest.mock import Mock
+        from types import SimpleNamespace
+        from pnl_activity_recovery import ActivityRecovery,input_diagnostics
+        from trade_export import _fetch_activities
+        api=Mock()
+        api.cfg=SimpleNamespace(paper=True,trading_base='https://paper-api.alpaca.markets')
+        fee={'id':'fee','activity_type':'CFEE','qty':'-.01','symbol':None,'net_amount':'0'}
+        api._req.return_value=[{**fee,'symbol':'BTCUSD','qty':'-.02'}]
+        effective,diag=ActivityRecovery().enrich(api,[fee],self.now)
+        self.assertEqual(effective,[fee])
+        self.assertEqual(diag['conflicts'],1)
+        self.assertEqual(input_diagnostics(effective)['crypto_fee_field_coverage']['with_symbol'],0)
+        api._req.return_value=[self.rows[0],{**self.rows[0],'price':'999'}]
+        with self.assertRaisesRegex(RuntimeError,'conflicting duplicate ID'):
+            _fetch_activities(api,self.now-timedelta(days=35),self.now)
+
     def test_cached_read_is_network_free_and_snapshot_matches_stable_positions(self):
         api = self.sync([[], []])
         result = self.history.symbol_pnl_snapshot(self.now)

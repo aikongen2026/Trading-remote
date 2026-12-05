@@ -25,7 +25,9 @@ PUBLIC_FEEDS = {
     "ecb_world": "https://www.ecb.europa.eu/rss/press.html",
     "treasury": "https://home.treasury.gov/news/press-releases",
     "noaa": "https://www.noaa.gov/rss.xml",
-    "usgs": "https://www.usgs.gov/news/national-news-release/feed",
+    # The RSS endpoint returned non-XML in production. Use the official
+    # dated listing as context only until exact-time RSS is available.
+    "usgs": "https://www.usgs.gov/news/news-releases/national-news-releases",
     "boe": "https://www.bankofengland.co.uk/rss/news",
     "rba": "https://www.rba.gov.au/rss/rss-cb-media-releases.xml",
     "statcan": "https://www150.statcan.gc.ca/n1/rss/dai-quo/0-eng.atom",
