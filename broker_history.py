@@ -33,6 +33,8 @@ class BrokerHistory:
         self.health = {'stream':'STARTING', 'last_event_utc':None, 'last_sync_utc':None,
                        'sync_complete':False, 'last_error':'', 'backfill_days':35}
         self._fill_revision = 0
+        from pnl_activity_recovery import ActivityRecovery
+        self._activity_recovery=ActivityRecovery()
         self._sale_pnl = {}
         self._exit_audit = {}
         self._symbol_pnl = {'status':'PENDING', 'asof':None, 'last_success_at':None,
@@ -111,6 +113,12 @@ class BrokerHistory:
         except Exception:
             self._pnl_unavailable('HISTORY_UNAVAILABLE')
             raise
+        # Supplemental exact-ID metadata is optional and read-only. The
+        # original provider rows are archived below, not overwritten by guesses.
+        from pnl_activity_recovery import input_diagnostics
+        effective,recovery=self._activity_recovery.enrich(api,activities,cutoff)
+        recovery['remaining']=input_diagnostics(effective)
+        print('PNL_INPUT_AUDIT '+json.dumps(recovery,sort_keys=True),flush=True)
         try:
             after = api.positions()
         except Exception:
@@ -120,7 +128,7 @@ class BrokerHistory:
             # query, or omitted as a nested leg. Exact archived IDs only.
             from symbol_pnl import _order_instruments
             current=_order_instruments(orders)
-            needed=sorted({str(a.get('order_id')) for a in activities
+            needed=sorted({str(a.get('order_id')) for a in effective
                            if isinstance(a,dict) and str(a.get('activity_type')).upper()=='FILL'
                            and a.get('order_id') and str(a['order_id']) not in current})[:2000]
             archived=[]
@@ -142,7 +150,7 @@ class BrokerHistory:
         # A round trip can leave the same final quantity. Reject any fill at
         # the first-position boundary, as well as observable fills during reads.
         boundary_fill = False
-        for row in activities:
+        for row in effective:
             if str(row.get('activity_type') or row.get('type') or '').upper() != 'FILL':
                 continue
             try:
@@ -159,11 +167,11 @@ class BrokerHistory:
             self._pnl_unavailable('POSITIONS_NOT_RECONCILED', status='PENDING')
         else:
             try:
-                report = build_realized_report(activities, after, asof=cutoff,
+                report = build_realized_report(effective, after, asof=cutoff,
                                                history_since=cutoff-timedelta(days=35),
                                                orders=orders+archived,include_sales=True)
                 from exit_trade_audit import audit_recent_exits
-                audit=audit_recent_exits(Path(self.path).parent,activities,report.get('sales',{}),cutoff)
+                audit=audit_recent_exits(Path(self.path).parent,effective,report.get('sales',{}),cutoff)
                 with self.lock:
                     # Close the final handoff race after computing the report.
                     if self._fill_revision != revision_before:
@@ -180,6 +188,7 @@ class BrokerHistory:
                             'reason':report['reason'], 'by_symbol':report['symbols'],
                             'unscoped_activity_counts':report.get('unscoped_activity_counts', {}),
                             'excess_symbols':report.get('excess_symbols', False),
+                            'input_recovery':recovery,
                         }
             except Exception:
                 # Display accounting never interrupts the broker archive or
@@ -192,7 +201,7 @@ class BrokerHistory:
             self._sale_pnl={}
             self._exit_audit={}
             self._symbol_pnl = {**self._symbol_pnl, 'status':status, 'reason':reason, 'by_symbol':{},
-                                'unscoped_activity_counts':{}, 'excess_symbols':False}
+                                'unscoped_activity_counts':{}, 'excess_symbols':False,'input_recovery':{}}
 
     def symbol_pnl_snapshot(self, now=None):
         """Cheap in-memory copy; no network or database read on dashboard poll."""
