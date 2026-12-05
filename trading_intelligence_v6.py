@@ -550,6 +550,13 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True):
         independent=archive
     else:
         independent=history_report(history,now,memory_ok=memory_ok)
+    paths=(prior.get('decision_evidence') or {}).get('recorded_plan_paths') or {}
+    if paths.get('schema')=='recorded_plan_paths_v1' and paths.get('order_authority') is False:
+        empirical=paths.get('empirical') or {}
+        sources['recorded_plan_paths']={'state':paths.get('state'),'opportunities':paths.get('opportunities'),
+            'paired_opportunities':paths.get('paired_opportunities'),'calibration_state':empirical.get('state'),
+            'calibration_validation_passed':empirical.get('validation_passed') is True,
+            'order_authority':False,'purpose':'research_evidence_not_fitted_features'}
     result={'version':VERSION,'mode':'PAPER_SHADOW_ONLY','asof':iso(now),
             'independent_market_history':independent,
             'models':models,'sources':sources,'knowledge':knowledge(reports,prior),

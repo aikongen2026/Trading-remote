@@ -108,6 +108,73 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(decision_evidence_review(folder,asof=NOW)['state'],'JOURNAL_UNAVAILABLE')
 
 
+    def test_recorded_plan_stop_first_and_costs(self):
+        from decision_plan_evidence import path_outcome
+        start=1800000000//60*60
+        bars=[{'t':start+i*60,'o':100.,'h':100.2,'l':99.8,'c':100.,'v':1.} for i in range(45)]
+        bars[0].update(h=102.,l=98.)
+        result=path_outcome(bars,start,.01,.005,60.)
+        self.assertEqual(result['outcome'],'STOP')
+        self.assertAlmostEqual(result['net_bps'],-110.)
+        self.assertIsNone(path_outcome(bars[1:],start,.01,.005,60.))
+        bars[0]['v']=0
+        self.assertIsNone(path_outcome(bars,start,.01,.005,60.))
+
+    def test_recorded_plan_variants_use_same_frozen_opportunity(self):
+        at=int((NOW-timedelta(hours=3)).timestamp())//60*60
+        history={'BTC/USD':[{'t':at+i*60,'o':100.,'h':100.1,'l':99.9,'c':100.,'v':1.} for i in range(-61,70)]}
+        candidate=row(1,180,market='CRYPTO',symbol='BTC/USD',estimated_cost_bps=60.,
+                      take_profit_pct=.01,stop_loss_pct=.005)
+        overlap=row(2,179,market='CRYPTO',symbol='BTC/USD',estimated_cost_bps=60.,
+                    take_profit_pct=.01,stop_loss_pct=.005)
+        report=review_rows([candidate,overlap],asof=NOW,history=history)['recorded_plan_paths']
+        self.assertEqual(report['opportunities'],1)
+        self.assertEqual(report['variants']['immediate_45m']['outcomes']['TIMEOUT'],1)
+        self.assertEqual(report['variants']['immediate_45m']['mean_net_bps'],-60.)
+        self.assertEqual(report['variants']['immediate_15m']['stress_mean_net_bps'],-85.)
+        self.assertEqual(report['variants']['confirm_5m_45m']['skipped'],1)
+        self.assertEqual(report['by_cohort']['edge_blocked']['measured'],1)
+        self.assertFalse(report['order_authority'])
+        # Missing first path is not replaced by a later overlapping winner.
+        history['BTC/USD']=[b for b in history['BTC/USD'] if b['t']!=at+60]
+        again=review_rows([candidate,overlap],asof=NOW,history=history)['recorded_plan_paths']
+        self.assertEqual(again['opportunities'],1)
+        self.assertEqual(again['variants']['immediate_45m']['missing'],1)
+        self.assertIsNone(again['variants']['immediate_45m']['mean_net_bps'])
+
+    def test_recorded_plan_calibration_does_not_fit_later_outcomes(self):
+        from decision_plan_evidence import empirical_review
+        data=[]
+        for i in range(60):
+            t=1800000000//86400*86400+i*4*3600
+            data.append({'t':t,'regime':'UP','cohort':'edge_blocked',
+                         'outcomes':{'immediate_45m':{'outcome':'TARGET','net_bps':50.}}})
+        first=empirical_review(data)
+        self.assertEqual(first['trained_regimes']['UP']['probabilities']['TARGET'],1.)
+        changed=[{**r,'outcomes':{'immediate_45m':{'outcome':'STOP','net_bps':-100.}}}
+                 if r['t']>=first['split_utc_epoch'][1] else r for r in data]
+        second=empirical_review(changed)
+        self.assertEqual(first['trained_regimes'],second['trained_regimes'])
+        self.assertEqual(first['partitions']['validation'],second['partitions']['validation'])
+        self.assertNotEqual(first['partitions']['test'],second['partitions']['test'])
+
+
+    def test_missing_outcomes_or_unknown_regime_cannot_validate_calibration(self):
+        from decision_plan_evidence import empirical_review
+        start=1800000000//86400*86400
+        data=[{'t':start+i*3600,'regime':'UP','cohort':'edge_blocked',
+               'outcomes':{'immediate_45m':{'outcome':'TARGET','net_bps':50.} if i%3==0 else None}}
+              for i in range(240)]
+        report=empirical_review(data)
+        self.assertFalse(report['trained_regimes']['UP']['supported'])
+        self.assertLess(report['trained_regimes']['UP']['coverage_pct'],80)
+        self.assertFalse(report['validation_passed'])
+        unknown=empirical_review([{**r,'regime':'UNKNOWN','outcomes':{'immediate_45m':{'outcome':'TARGET','net_bps':50.}}}
+                                  for r in data])
+        self.assertFalse(unknown['trained_regimes']['UNKNOWN']['supported'])
+        self.assertEqual(unknown['partitions']['test']['calibration_slots'],0)
+
+
 def variant(strategy,dev,hold):
     def metrics(x):return {'trades':60,'net_expectancy_bps':x,'profit_factor':1.5}
     return {'strategy':strategy,'timeframe_minutes':5,'execution':'market','exit_mode':'fixed',

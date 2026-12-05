@@ -188,7 +188,7 @@ def register_research(app, state_dir, read_json, same_origin):
                     spread_bps=spread,
                     slippage_bps=max(0, float(control.get('crypto_slippage_bps', 4))))
                 reports[symbol]['spread_assumption_bps'] = spread
-            evidence = decision_evidence_review(root,
+            evidence = decision_evidence_review(root,history=candles,
                 memory_ok=lambda:export_memory_status(reserve_mb=128)['allowed'])
             from crypto_archive_evidence import history_report_from_archive
             archive_history=history_report_from_archive(root,time.time(),
@@ -202,6 +202,11 @@ def register_research(app, state_dir, read_json, same_origin):
                     'edge_diagnostics': edge_diagnostics(root), 'calibration_review': calibration_review(root),
                     'storage_budget': disk_budget(root, refresh=True)}
             raw = json.dumps(data, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+            if len(raw.encode()) > 256 * 1024 and 'recorded_plan_paths' in evidence:
+                # The optional report must not prevent the original research
+                # or model archive from being published within its bound.
+                evidence['recorded_plan_paths']={'state':'REPORT_SIZE_DEFERRED','order_authority':False,'auto_promotion':False}
+                raw=json.dumps(data,ensure_ascii=False,separators=(',', ':'),allow_nan=False)
             if len(raw.encode()) > 256 * 1024:
                 raise ValueError('research_result_budget')
             if not small_research_allowed(disk_budget(root, refresh=True)):
@@ -233,6 +238,9 @@ def register_research(app, state_dir, read_json, same_origin):
                 'sample_capped':evidence.get('sample_capped'), 'markets':evidence.get('markets',{}),
                 'barrier_ceiling':evidence.get('barrier_ceiling',{})
             },sort_keys=True),flush=True)
+            paths=evidence.get('recorded_plan_paths') or {}
+            print('PAPER_RECORDED_PLAN_PATHS '+json.dumps({k:paths.get(k) for k in
+                ('state','opportunities','coverage','variants','by_cohort','paired_opportunities','paired_delta_bps','empirical','journal_sample_complete')},sort_keys=True),flush=True)
             print('PAPER_RESEARCH_COMPLETE ' + json.dumps({s: {'bars': reports[s]['bars'], 'selection': reports[s]['selection']['state']} for s in SYMBOLS}), flush=True)
         except Exception as exc:
             state['error'] = type(exc).__name__
