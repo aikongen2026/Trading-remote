@@ -92,20 +92,38 @@ class NewsSourceReliabilityTests(unittest.TestCase):
         self.assertEqual(diagnostic['latest_published_at'], published.isoformat())
 
     def test_treasury_date_only_context_never_enters_news_scoring(self):
-        date_text = self.now.strftime('%B %d, %Y')
-        body = '<article><p>'+date_text+'</p><a href="/news/press-releases/sb999">Treasury announces oil production cut</a></article>'
-        with patch('intelligence_engine.PUBLIC_FEEDS', {'treasury': 'https://home.treasury.gov/news/press-releases'}), \
+        # Freeze both the listing's date and the ingestion clock. At this
+        # UTC instant it is still December 4 in New York, not December 5.
+        now = datetime(2026, 12, 5, 0, 13, tzinfo=UTC)
+        today = '2026-12-04'
+        body = '<article><p>December 4, 2026</p><a href="/news/press-releases/sb999">Treasury announces oil production cut</a></article>'
+        with patch('intelligence_engine.utc_now', return_value=now), \
+             patch('intelligence_engine.PUBLIC_FEEDS', {'treasury': 'https://home.treasury.gov/news/press-releases'}), \
              patch.object(self.engine, '_provider_get', return_value=Response(body, headers={'ETag': 'treasury1'})):
             self.engine._poll_world()
         self.assertEqual(len(self.engine.items), 0)
         self.assertEqual(self.engine.news_score('XOM'), 0)
         row = self.engine.world['dated_context'][0]
         self.assertEqual(row['publication_precision'], 'DATE')
-        self.assertEqual(row['published_at'], self.now.date().isoformat())
+        self.assertEqual(row['published_at'], today)
         diagnostic = self.engine._source_diagnostics_snapshot()['treasury']
         self.assertEqual(diagnostic['state'], 'OK_CONTEXT_DATE_ONLY')
+        self.assertEqual(diagnostic['publication_timezone'], 'America/New_York')
         self.assertIsNone(diagnostic['latest_item_age_sec'])
         self.assertNotIn('T', diagnostic['latest_published_at'])
+
+    def test_treasury_rejects_future_local_date_around_utc_midnight(self):
+        now = datetime(2026, 12, 5, 0, 13, tzinfo=UTC)
+        body = '<article><p>December 5, 2026</p><a href="/news/press-releases/sb999">Treasury announces oil production cut</a></article>'
+        with patch('intelligence_engine.utc_now', return_value=now), \
+             patch('intelligence_engine.PUBLIC_FEEDS', {'treasury': 'https://home.treasury.gov/news/press-releases'}), \
+             patch.object(self.engine, '_provider_get', return_value=Response(body, headers={'ETag': 'future'})):
+            self.engine._poll_world()
+        self.assertEqual(self.engine.world['dated_context'], [])
+        self.assertEqual(len(self.engine.items), 0)
+        self.assertEqual(self.engine.news_score('XOM'), 0)
+        self.assertTrue(self.engine.source_health['treasury'].startswith('DEGRADED'))
+        self.assertNotIn('treasury', self.engine.world_http_cache)
 
     def test_post_handshake_errors_change_connection_status_and_cooldown(self):
         for code, expected in ((409, 'REST_FALLBACK'), (500, 'STREAM_ERR')):
