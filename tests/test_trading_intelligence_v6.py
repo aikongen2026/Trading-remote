@@ -196,6 +196,54 @@ class V6Tests(unittest.TestCase):
             self.assertTrue(partial['partial'])
             self.assertEqual(partial['windows_read'],0)
 
+    def test_crypto_technical_cohort_preserves_missing_external_features(self):
+        from trading_intelligence_v6 import CRYPTO_TECHNICAL_FEATURES
+        with tempfile.TemporaryDirectory() as folder:
+            p=Path(folder)/'learning_v3.sqlite'
+            keys=['id','ts','symbol','market','signal','price','position_qty','event_type','quote_age_sec',*JFEATURES,'outcome_60m','outcome_15m','action','expected_value_bps']
+            with sqlite3.connect(p) as db:
+                db.execute('CREATE TABLE decisions('+','.join(keys)+')')
+                t=datetime.fromtimestamp(BASE).astimezone().isoformat()
+                x=[1. if k in CRYPTO_TECHNICAL_FEATURES else None for k in JFEATURES]
+                db.execute('INSERT INTO decisions VALUES('+','.join('?' for _ in keys)+')',
+                    [1,t,'BTC/USD','CRYPTO',1,100,0,'SNAPSHOT',1,*x,.01,None,'WAIT_EDGE',-4])
+            before=p.read_bytes()
+            groups,meta=journal_samples(folder,BASE+86400)
+            self.assertEqual(groups['CRYPTO'],[])
+            self.assertEqual(len(groups['CRYPTO_TECH']),1)
+            self.assertEqual(groups['CRYPTO_TECH'][0][2],99.)
+            self.assertEqual(meta['markets']['CRYPTO']['missing_news'],1)
+            self.assertEqual(before,p.read_bytes())
+
+    def test_indexed_crypto_sampling_is_bounded_and_outcome_independent(self):
+        from trading_intelligence_v6 import crypto_snapshot_rows,CRYPTO_SAMPLE_MAX_ROWS,iso
+        with tempfile.TemporaryDirectory() as folder:
+            p=Path(folder)/'learning_v3.sqlite'
+            keys=['id INTEGER PRIMARY KEY','ts','symbol','market','signal','price','position_qty','event_type','quote_age_sec',*JFEATURES,'outcome_60m','outcome_15m','action','expected_value_bps']
+            with sqlite3.connect(p) as db:
+                db.execute('CREATE TABLE decisions('+','.join(keys)+')')
+                db.execute('CREATE INDEX idx_decisions_sym_ts ON decisions(symbol,ts)')
+                rows=[]
+                for i in range(240):
+                    rows.append([i+1,iso(BASE+i*3600),'BTC/USD','CRYPTO',1,100,0,'SNAPSHOT',1,*([1]*len(JFEATURES)),None,None,'WAIT_EDGE',-4])
+                rows.append([999,iso(BASE+240*3600),'BTC/USD','STOCK',1,100,0,'SNAPSHOT',1,*([1]*len(JFEATURES)),.1,None,'WAIT_EDGE',-4])
+                db.executemany('INSERT INTO decisions VALUES('+','.join('?' for _ in keys)+')',rows)
+            before=p.read_bytes()
+            sample,meta=crypto_snapshot_rows(p,BASE+241*3600)
+            ids=[r['id'] for r in sample]
+            self.assertEqual(meta['state'],'SAMPLED')
+            self.assertGreater(len(ids),50)
+            self.assertLessEqual(len(ids),CRYPTO_SAMPLE_MAX_ROWS)
+            self.assertNotIn(999,ids)
+            self.assertEqual(before,p.read_bytes())
+            with sqlite3.connect(p) as db:
+                db.execute('UPDATE decisions SET outcome_60m=.01 WHERE id%2=0')
+            revised,_=crypto_snapshot_rows(p,BASE+241*3600)
+            self.assertEqual(ids,[r['id'] for r in revised])
+            empty,guard=crypto_snapshot_rows(p,BASE+241*3600,memory_ok=lambda:False)
+            self.assertEqual(empty,[])
+            self.assertEqual(guard['state'],'DEFERRED')
+
     def test_exit_nonoverlap_matches_15m_label_not_60m_entry(self):
         with tempfile.TemporaryDirectory() as folder:
             p=Path(folder)/'learning_v3.sqlite'
