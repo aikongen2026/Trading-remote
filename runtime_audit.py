@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import time
@@ -159,6 +160,71 @@ def recover_stock_entry(symbol, position, orders, plan):
     return None, None
 
 
+def manual_stop_coverage(symbol, qty, open_orders):
+    """Report only the fresh, complete open-order snapshot, never historical guesses.
+
+    A registered stop does not guarantee execution, price or bot ownership.
+    Nonterminal transitional orders can block competing sales without proving
+    coverage. This function must remain read-only.
+    """
+    data = {'qty': qty, 'protection_status': 'STOP_ORDER_UNCERTAIN',
+            'open_stop_orders': None, 'open_stop_qty': None}
+    if not isinstance(open_orders, list) or len(open_orders) >= 500:
+        return data
+    if not math.isfinite(qty) or qty <= 0:
+        return data
+    stops = {}
+    uncertain = False
+    terminal = {'filled', 'canceled', 'expired', 'rejected', 'replaced'}
+    registered = {'new', 'accepted', 'partially_filled'}
+    for order in flatten_orders(open_orders):
+        if str(order.get('symbol') or '').upper() != symbol:
+            continue
+        if str(order.get('side') or '').lower() != 'sell':
+            continue
+        kind = str(order.get('type') or order.get('order_type') or '').lower()
+        if kind not in {'stop', 'stop_limit', 'trailing_stop'}:
+            continue
+        status = str(order.get('status') or '').lower()
+        oid = str(order.get('id') or order.get('client_order_id') or '')
+        if not oid:
+            if status not in terminal:
+                uncertain = True
+            continue
+        signature = (kind, status, str(order.get('qty')), str(order.get('filled_qty') or '0'))
+        if oid in stops and stops[oid][0] != signature:
+            uncertain = True
+        stops[oid] = (signature, order)
+    count = 0
+    remaining = 0.0
+    for (kind, status, _, _filled), order in stops.values():
+        if status in terminal:
+            continue
+        count += 1
+        if status not in registered:
+            uncertain = True
+            continue
+        try:
+            total = float(order.get('qty'))
+            filled = float(order.get('filled_qty') or 0)
+            if not all(math.isfinite(v) for v in (total, filled)) or not 0 <= filled < total:
+                raise ValueError('invalid remaining stop quantity')
+            remaining += total - filled
+        except (ValueError, TypeError, OverflowError):
+            uncertain = True
+    # Conflicting/oversized reservations are not established protection.
+    if not math.isfinite(remaining) or remaining > qty + 1e-7:
+        uncertain = True
+    data['open_stop_orders'] = count
+    if uncertain:
+        return data
+    data['open_stop_qty'] = round(remaining, 8)
+    data['protection_status'] = ('NO_STOP_ORDER' if not count else
+                                 'STOP_ORDER_PARTIAL' if remaining + 1e-7 < qty else
+                                 'STOP_ORDER_PRESENT')
+    return data
+
+
 def supervise_stocks(api, positions, orders, plans, guard, control, clock, audit, now=None, *, open_orders=None):
     """Run before quotes/signals. A pause stops entries, while protection continues."""
     now = time.time() if now is None else now
@@ -166,7 +232,6 @@ def supervise_stocks(api, positions, orders, plans, guard, control, clock, audit
     # Broker positions and open orders are already fetched by the trading loop.
     # Use those read-only snapshots to report manual/unknown holdings. Never
     # adopt an unknown position or submit a broker request on its behalf.
-    visible_orders = list(orders or []) + list(open_orders or [])
     regular = bool(clock.get('is_open'))
     close = epoch(clock.get('next_close'))
     flatten = regular and close is not None and 0 <= close-now <= 60*float(control.get('stock_flatten_before_close_min', 5))
@@ -181,39 +246,7 @@ def supervise_stocks(api, positions, orders, plans, guard, control, clock, audit
         started, entry = recover_stock_entry(symbol, pos, orders, plan)
         if started is None:
             result['unknown_positions'].append(symbol)
-            sells = open_sell_orders(visible_orders, symbol)
-            seen_order_ids = set()
-            stops = []
-            for o in sells:
-                kind = str(o.get('type') or o.get('order_type') or '').lower()
-                if kind not in {'stop', 'stop_limit', 'trailing_stop'}:
-                    continue
-                oid = str(o.get('id') or o.get('client_order_id') or '')
-                if oid and oid in seen_order_ids:
-                    continue
-                if oid:
-                    seen_order_ids.add(oid)
-                stops.append(o)
-            remaining = 0.0
-            for order in stops:
-                try:
-                    remaining += max(0.0, float(order.get('qty') or 0) - float(order.get('filled_qty') or 0))
-                except (ValueError, TypeError):
-                    pass
-            if not stops:
-                protection_status = 'NO_STOP_ORDER'
-            elif remaining + 1e-7 < qty:
-                protection_status = 'STOP_ORDER_PARTIAL'
-            else:
-                # Existence of a broker stop order does not establish that it
-                # will execute at its stop price or that the bot owns it.
-                protection_status = 'STOP_ORDER_PRESENT'
-            result['unmanaged_positions'][symbol] = {
-                'qty': qty,
-                'protection_status': protection_status,
-                'open_stop_orders': len(stops),
-                'open_stop_qty': round(remaining, 8),
-            }
+            result['unmanaged_positions'][symbol] = manual_stop_coverage(symbol, qty, open_orders)
             continue
         if entry:
             plan = dict(plan)
