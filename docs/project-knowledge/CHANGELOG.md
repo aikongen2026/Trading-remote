@@ -13,6 +13,7 @@ Utfyllende historikk: [sammenflettede PR-er](https://github.com/aikongen2026/Tra
 | 2026-12-05 | [94](https://github.com/aikongen2026/Trading-remote/pull/94) | Robust AI-visning, delvis journalinnlesing, diagnostikk og lagringsstatus. |
 | 2026-12-05 | [95](https://github.com/aikongen2026/Trading-remote/pull/95) | Ugunstige/manglende utførelsesbaner i backtest, kildevern, eksakt-ID aktivitetssupplering, offline arkivverifisering. |
 | 2026-12-05 | [96](https://github.com/aikongen2026/Trading-remote/pull/96) | Journalbasert TP/SL-replay, 15/45m og bekreftelse, kostnadsstress, paret sammenligning, empiriske utfall og dekningsvern. Fire regresjoner og sju premerge-arbeidsflyter bestått; Render-commit 8612cf1 bekreftet live. Faktiske forskningsresultater må måles. |
+| 2026-12-06 | [97](https://github.com/aikongen2026/Trading-remote/pull/97) | Retter hardkodet kryptopanel og manglende 15-minuttersgrunnlag med eksisterende cache/strøm. Regresjoner for konfigurerte symboler, barhull og ferskhet; 3 push-, 8 PR- og 3 main-arbeidsflyter bestått. Render 07cbc5a bekreftet live og full paneldekning observert. Handelsunivers/risiko uendret. |
 | 2026-12-05 | Konfigurasjon | SEC-kontakt konfigurert uten kodeendring; vellykket innhenting observert. |
 | 2026-12-05 | Dokumentasjon | Opprettet vedlikeholdt overleveringsområde på egen branch; ikke deployet. |
 
