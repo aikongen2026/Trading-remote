@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 MAX_ROWS = 24000
+READ_BATCH = 512
 HORIZONS = (15, 60)
 MAX_MARK_DELAY_SEC = 120
 MAX_QUOTE_AGE_SEC = 20
@@ -136,8 +137,13 @@ def review_rows(rows, *, asof):
         if cost is None or not 0<=cost<=MAX_COST_BPS:
             cov['missing_or_invalid_cost'] += 1
             continue
+        try:
+            identity=int(row['id'])
+        except (TypeError,ValueError,OverflowError):
+            cov['invalid_identity']+=1
+            continue
         cov['fresh_candidates'] += 1
-        ordered.append((t,int(row['id']),market,symbol,event,cohort,cost,row))
+        ordered.append((t,identity,market,symbol,event,cohort,cost,row))
     ordered.sort(key=lambda item:(item[0],item[1]))
     if ordered:
         out['first_eligible_utc'] = datetime.fromtimestamp(ordered[0][0],timezone.utc).isoformat()
@@ -212,26 +218,72 @@ def review_rows(rows, *, asof):
     return out
 
 
-def decision_evidence_review(root, *, asof=None):
+def decision_evidence_review(root, *, asof=None, memory_ok=lambda:True, time_budget=6.):
+    """Retain completed batches of the bounded newest-ID sample on timeout.
+
+    Partial samples are explicitly marked and remain descriptive only.
+    Unknown schema, corruption and memory pressure do not become evidence.
+    """
     path=Path(root)/'learning_v3.sqlite'
     asof=asof or datetime.now(timezone.utc)
+    base={'version':MODEL_VERSION,'mode':'SHADOW_ONLY','auto_promotion':False,
+          'production_model_changed':False}
+    def unavailable(error,state='JOURNAL_UNAVAILABLE'):
+        return {**base,'state':state,'error':error,'sample_read_complete':False}
     if not path.is_file():
-        return {'version':MODEL_VERSION,'mode':'SHADOW_ONLY','state':'JOURNAL_UNAVAILABLE','auto_promotion':False}
+        return unavailable('JOURNAL_MISSING')
+    rows=[]
+    read_error=None
+    deadline=time.monotonic()+max(0.,min(6.,float(time_budget)))
     try:
-        deadline=time.monotonic()+6
-        with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
+        if not memory_ok():
+            return unavailable('MEMORY_GUARD','MEMORY_DEFERRED')
+        with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.5)) as db:
             db.execute('PRAGMA query_only=ON')
             db.execute('PRAGMA cache_size=-2048')
             db.execute('PRAGMA mmap_size=0')
             db.row_factory=sqlite3.Row
-            db.set_progress_handler(lambda:int(time.monotonic()>deadline),1000)
-            rows=db.execute("""SELECT id,substr(ts,1,80) AS ts,substr(symbol,1,40) AS symbol,
+            db.set_progress_handler(lambda:int(time.monotonic()>=deadline),1000)
+            cursor=db.execute("""SELECT id,substr(ts,1,80) AS ts,substr(symbol,1,40) AS symbol,
                 substr(market,1,10) AS market,signal,price,position_qty,
                 substr(event_type,1,20) AS event_type,substr(action,1,100) AS action,
                 substr(bot_version,1,80) AS bot_version,quote_age_sec,estimated_cost_bps,
                 take_profit_pct,stop_loss_pct,outcome_15m,outcome_60m
-                FROM decisions ORDER BY id DESC LIMIT ?""",(MAX_ROWS,)).fetchall()
-        return review_rows(rows,asof=asof)
-    except (sqlite3.Error,ValueError,TypeError,OSError,OverflowError):
-        return {'version':MODEL_VERSION,'mode':'SHADOW_ONLY','state':'JOURNAL_UNAVAILABLE',
-                'auto_promotion':False,'error':'bounded_read_failed'}
+                FROM decisions ORDER BY id DESC LIMIT ?""",(MAX_ROWS,))
+            while len(rows)<MAX_ROWS:
+                if not memory_ok():
+                    return unavailable('MEMORY_GUARD','MEMORY_DEFERRED')
+                if time.monotonic()>=deadline:
+                    read_error='TIME_BUDGET'
+                    break
+                batch=cursor.fetchmany(min(READ_BATCH,MAX_ROWS-len(rows)))
+                if not batch:
+                    break
+                rows.extend(batch)
+                if len(batch)<READ_BATCH:
+                    break
+    except sqlite3.Error as exc:
+        code=getattr(exc,'sqlite_errorcode',None)
+        primary=code & 255 if isinstance(code,int) else None
+        if primary==sqlite3.SQLITE_INTERRUPT:
+            read_error='TIME_BUDGET' if time.monotonic()>=deadline else 'SQLITE_INTERRUPT'
+        elif primary in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED):
+            read_error='SQLITE_BUSY'
+        else:
+            return unavailable('SQLITE_'+str(primary) if primary is not None else type(exc).__name__)
+    except (ValueError,TypeError,OSError,OverflowError) as exc:
+        return unavailable(type(exc).__name__)
+    if read_error and not rows:
+        return unavailable(read_error)
+    try:
+        if not memory_ok():
+            return unavailable('MEMORY_GUARD','MEMORY_DEFERRED')
+        result=review_rows(rows,asof=asof)
+    except (ValueError,TypeError,OSError,OverflowError) as exc:
+        return unavailable('REVIEW_'+type(exc).__name__)
+    result.update(sample_read_complete=read_error is None,
+                  sample_scope='NEWEST_ID_PREFIX_WITHIN_35_DAY_FILTER')
+    if read_error:
+        result.update(state='PARTIAL_EVIDENCE',error=read_error,sample_capped=False)
+        result['limitations'].append('The bounded read stopped early; coverage is a partial newest-ID prefix, not the full requested sample.')
+    return result

@@ -53,6 +53,45 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn('CRYPTO:recent:15m:edge_blocked',r['groups'])
         self.assertEqual(r['barrier_ceiling']['CRYPTO']['nonpositive_even_at_model_max'],1)
 
+    def test_completed_batches_survive_time_budget_and_memory_guard(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'learning_v3.sqlite'
+            records=[row(i,minutes=180+i*70) for i in range(1,5)]
+            keys=list(records[0])
+            with sqlite3.connect(path) as db:
+                db.execute('CREATE TABLE decisions('+','.join(keys)+')')
+                db.executemany('INSERT INTO decisions VALUES('+','.join('?' for _ in keys)+')',
+                               [list(r.values()) for r in records])
+            before=path.read_bytes()
+            clock=[0.]
+            checks=[0]
+            def memory_ok():
+                checks[0]+=1
+                if checks[0]==3:
+                    clock[0]=7.
+                return True
+            with patch('decision_evidence.READ_BATCH',1),patch('decision_evidence.time.monotonic',side_effect=lambda:clock[0]):
+                report=decision_evidence_review(folder,asof=NOW,memory_ok=memory_ok)
+            self.assertEqual(report['state'],'PARTIAL_EVIDENCE')
+            self.assertEqual(report['recorded_rows'],1)
+            self.assertEqual(report['error'],'TIME_BUDGET')
+            self.assertFalse(report['sample_read_complete'])
+            self.assertFalse(report['auto_promotion'])
+            with patch('decision_evidence.READ_BATCH',1):
+                complete=decision_evidence_review(folder,asof=NOW)
+            self.assertEqual(complete['state'],'EVALUATED')
+            self.assertEqual(complete['recorded_rows'],4)
+            self.assertTrue(complete['sample_read_complete'])
+            deferred=decision_evidence_review(folder,asof=NOW,memory_ok=lambda:False)
+            self.assertEqual(deferred['state'],'MEMORY_DEFERRED')
+            self.assertEqual(before,path.read_bytes())
+
+    def test_invalid_identity_does_not_discard_other_rows(self):
+        result=review_rows([row('invalid'),row(2,minutes=300)],asof=NOW)
+        self.assertEqual(result['markets']['STOCK']['invalid_identity'],1)
+        self.assertEqual(result['markets']['STOCK']['fresh_candidates'],1)
+        self.assertEqual(result['state'],'EVALUATED')
+
     def test_read_only_sqlite_and_unknown_schema(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'learning_v3.sqlite'
