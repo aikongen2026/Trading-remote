@@ -188,8 +188,8 @@ def register_research(app, state_dir, read_json, same_origin):
                     spread_bps=spread,
                     slippage_bps=max(0, float(control.get('crypto_slippage_bps', 4))))
                 reports[symbol]['spread_assumption_bps'] = spread
-            evidence = (decision_evidence_review(root) if export_memory_status(reserve_mb=128)['allowed']
-                        else {'state':'MEMORY_DEFERRED','auto_promotion':False})
+            evidence = decision_evidence_review(root,
+                memory_ok=lambda:export_memory_status(reserve_mb=128)['allowed'])
             from crypto_archive_evidence import history_report_from_archive
             archive_history=history_report_from_archive(root,time.time(),
                 memory_ok=lambda:export_memory_status(reserve_mb=128)['allowed'])
@@ -229,6 +229,7 @@ def register_research(app, state_dir, read_json, same_origin):
             print('PAPER_RESEARCH_STORAGE_MODE ' + data['storage_mode'], flush=True)
             print('PAPER_DECISION_EVIDENCE ' + json.dumps({
                 'state':evidence.get('state'), 'recorded_rows':evidence.get('recorded_rows'),
+                'error':evidence.get('error'), 'sample_read_complete':evidence.get('sample_read_complete'),
                 'sample_capped':evidence.get('sample_capped'), 'markets':evidence.get('markets',{}),
                 'barrier_ceiling':evidence.get('barrier_ceiling',{})
             },sort_keys=True),flush=True)
