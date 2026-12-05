@@ -1454,7 +1454,8 @@ class IntelligenceEngine:
                 try:
                     with self.journal._lock, closing(sqlite3.connect(self.journal.path, timeout=3)) as db, db:
                         db.execute("INSERT OR IGNORE INTO world_analysis VALUES(?,?)", (self.world["asof"], json.dumps(self.world)))
-                        db.execute("DELETE FROM world_analysis WHERE ts < ?", ((utc_now()-timedelta(days=14)).isoformat(),))
+                        # Retain as-observed world analyses. The existing disk
+                        # admission guard bounds further writes, never erases history.
                 except sqlite3.Error:
                     pass
         print("GLOBAL_MARKET_INTELLIGENCE_V5 " + json.dumps({

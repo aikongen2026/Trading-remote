@@ -50,6 +50,18 @@ class RuntimeAudit:
                 db.execute('PRAGMA journal_mode=WAL')
                 db.execute('CREATE TABLE IF NOT EXISTS bars(symbol TEXT,ts TEXT,feed TEXT,payload TEXT,PRIMARY KEY(symbol,ts,feed))')
                 db.execute('CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,ts TEXT,kind TEXT,symbol TEXT,payload TEXT)')
+                # Preserve earlier payloads only when the current bar is revised.
+                db.execute("""CREATE TABLE IF NOT EXISTS bar_revisions(
+                    id INTEGER PRIMARY KEY,symbol TEXT,ts TEXT,feed TEXT,payload TEXT,replaced_at TEXT)""")
+                db.execute("""CREATE TRIGGER IF NOT EXISTS archive_bar_revision
+                    BEFORE UPDATE OF payload ON bars WHEN OLD.payload<>NEW.payload
+                    BEGIN
+                        INSERT INTO bar_revisions(symbol,ts,feed,payload,replaced_at)
+                        VALUES(OLD.symbol,OLD.ts,OLD.feed,OLD.payload,
+                               strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+                    END""")
+                db.execute('CREATE INDEX IF NOT EXISTS idx_audit_events_ts ON events(ts)')
+                db.execute('CREATE INDEX IF NOT EXISTS idx_audit_bars_ts ON bars(ts)')
         except Exception as exc:
             self.last_error = type(exc).__name__ + ': ' + str(exc)
 
@@ -75,9 +87,10 @@ class RuntimeAudit:
                 rows = [(s, str(b.get('t') or b.get('timestamp')), feed, json.dumps(b))
                         for s, bars in bars_by_symbol.items() for b in bars
                         if isinstance(b, dict) and (b.get('t') or b.get('timestamp'))]
-                db.executemany('INSERT OR REPLACE INTO bars VALUES(?,?,?,?)', rows)
-                db.execute("DELETE FROM bars WHERE ts < ?", (datetime.fromtimestamp(time.time()-35*86400, timezone.utc).isoformat(),))
-                db.execute("DELETE FROM events WHERE ts < ?", (datetime.fromtimestamp(time.time()-35*86400, timezone.utc).isoformat(),))
+                db.executemany("""INSERT INTO bars VALUES(?,?,?,?)
+                    ON CONFLICT(symbol,ts,feed) DO UPDATE SET payload=excluded.payload
+                    WHERE bars.payload<>excluded.payload""", rows)
+                # The time-window reader is separate from physical retention.
             self.last_capture = time.time()
             self.last_write = datetime.now(timezone.utc).isoformat()
             self.last_error = ''
@@ -86,7 +99,7 @@ class RuntimeAudit:
 
     def summary(self):
         return {'last_write_utc': self.last_write, 'last_error': self.last_error,
-                'retention_days': 35, **storage_health(Path(self.path).parent)}
+                'retention_days': None, 'retention_policy':'PRESERVE_HISTORY', **storage_health(Path(self.path).parent)}
 
 
 def read_evidence(state_dir, start, end):
@@ -97,12 +110,18 @@ def read_evidence(state_dir, start, end):
         return result
     lo, hi = epoch(start), epoch(end)
     try:
+        if lo is None or hi is None or lo>hi:
+            raise ValueError('audit_time_range')
+        # Provider and journal timestamps are ISO-8601. Include adjacent UTC
+        # dates to allow offsets, then apply the exact epoch check as before.
+        first=datetime.fromtimestamp(lo-86400,timezone.utc).date().isoformat()
+        last=datetime.fromtimestamp(hi+2*86400,timezone.utc).date().isoformat()
         with closing(sqlite3.connect(str(path), timeout=5)) as db:
-            for ts, kind, symbol, raw in db.execute('SELECT ts,kind,symbol,payload FROM events ORDER BY id'):
+            for ts, kind, symbol, raw in db.execute('SELECT ts,kind,symbol,payload FROM events WHERE ts>=? AND ts<? ORDER BY id',(first,last)):
                 at = epoch(ts)
                 if at is not None and lo <= at <= hi:
                     result['events'].append({'ts': ts, 'kind': kind, 'symbol': symbol, 'data': json.loads(raw)})
-            for symbol, ts, feed, raw in db.execute('SELECT symbol,ts,feed,payload FROM bars ORDER BY ts'):
+            for symbol, ts, feed, raw in db.execute('SELECT symbol,ts,feed,payload FROM bars WHERE ts>=? AND ts<? ORDER BY ts',(first,last)):
                 at = epoch(ts)
                 if at is not None and lo <= at <= hi:
                     bar = json.loads(raw)

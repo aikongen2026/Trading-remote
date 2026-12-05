@@ -342,6 +342,14 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(summary["missed"], 1)
         self.assertEqual(summary["basis"], "observed_iex_midpoint_gross_return")
 
+    def test_old_shadow_aggregates_preserved_outside_reporting_window(self):
+        self.seed(["KO"])
+        with closing(self.service._db(True)) as db,db:
+            db.execute("INSERT INTO shadow VALUES('2000-01-01',900,5,0,10,0,5)")
+            self.service._process_shadow(db,[],NOW)
+            self.assertEqual(db.execute("SELECT measured FROM shadow WHERE day='2000-01-01'").fetchone()[0],5)
+        self.assertEqual(self.service.status()["shadow"]["measured_15m"],0)
+
     def test_shadow_pending_is_bounded_and_never_treats_old_or_future_quote_as_outcome(self):
         self.seed(["KO"])
         with closing(self.service._db(True)) as db, db:

@@ -119,3 +119,31 @@ class PersistentResearchTests(unittest.TestCase):
                         self.assertIsNone(pending)
             finally:
                 stream.close()
+
+    def test_audit_and_edge_retain_old_records_and_bar_revisions(self):
+        from runtime_audit import RuntimeAudit,read_evidence
+        from alpaca_v49 import EventRecorder
+        audit=RuntimeAudit(self.root)
+        old='2020-01-01T00:00:00+00:00'
+        with sqlite3.connect(audit.path) as db:
+            db.execute('INSERT INTO events(ts,kind,symbol,payload) VALUES(?,?,?,?)',
+                       (old,'fixture','AAPL','{"old":true}'))
+        with patch('resource_policy.telemetry_allowed',return_value=True):
+            audit.capture_bars({'AAPL':[{'t':old,'c':100}]},'iex')
+            audit.last_capture=0
+            audit.capture_bars({'AAPL':[{'t':old,'c':101}]},'iex')
+        with sqlite3.connect(audit.path) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM events').fetchone()[0],1)
+            self.assertEqual(json.loads(db.execute('SELECT payload FROM bars').fetchone()[0])['c'],101)
+            self.assertEqual(json.loads(db.execute('SELECT payload FROM bar_revisions').fetchone()[0])['c'],100)
+        report=read_evidence(self.root,old,'2020-01-02T00:00:00+00:00')
+        self.assertEqual(len(report['events']),1)
+        self.assertEqual(report['bars']['AAPL'][0]['c'],101)
+        edge=EventRecorder(str(self.root))
+        with sqlite3.connect(edge.path) as db:
+            db.execute('INSERT INTO events(ts,kind,symbol,payload) VALUES(?,?,?,?)',
+                       (old,'old','AAPL','{}'))
+        edge.event('EDGE_START')
+        with sqlite3.connect(edge.path) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM events').fetchone()[0],2)
+        self.assertNotIn('old',edge.summary()['event_counts'])
