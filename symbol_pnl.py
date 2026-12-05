@@ -170,7 +170,7 @@ def _confirmed_equity_fill(row, symbol, instruments):
 
 def build_realized_report(activities, positions, *, asof, history_since,
                           history_complete=True, positions_reconciled=True,
-                          orders=None):
+                          orders=None, include_sales=False):
     """Freeze seven-day realized gross P/L with explicit missing-basis states.
 
     ``positions_reconciled`` means the caller verified that quantities describe
@@ -311,6 +311,8 @@ def build_realized_report(activities, positions, *, asof, history_since,
 
     result = _empty(asof, history_since, "")
     result.update(state="OK", reason=None, duplicate_fill_ids=duplicates)
+    if include_sales:
+        result["sales"] = {}
     if unallocated_crypto_fees:
         result.update(reason="CRYPTO_FEE_SCOPE_INCOMPLETE",
                       unscoped_activity_counts=dict(unscoped_counts))
@@ -338,7 +340,8 @@ def build_realized_report(activities, positions, *, asof, history_since,
         closed_count = 0
         matched_qty = ZERO
         last_exit = None
-        for stamp, _, side, qty, price in rows:
+        sales = deque(maxlen=120)
+        for stamp, identity, side, qty, price in rows:
             in_window = stamp >= window_start
             if side == "buy":
                 cover = min(qty, short)
@@ -355,6 +358,7 @@ def build_realized_report(activities, positions, *, asof, history_since,
                 continue
             remain = qty
             closed = ZERO
+            gross_before, missing_before = gross, missing
             while remain > EPSILON and lots:
                 lot = lots[0]
                 take = min(remain, lot[0])
@@ -376,6 +380,11 @@ def build_realized_report(activities, positions, *, asof, history_since,
                 short += remain
                 if in_window:
                     reasons[symbol].add("SHORT_BASIS_UNSUPPORTED")
+            if (include_sales and in_window and closed == qty and remain <= EPSILON
+                    and missing == missing_before):
+                sales.append((identity, {"symbol":symbol, "qty":float(qty),
+                    "price":float(price), "fill_time":stamp.isoformat(),
+                    "gross_usd":_output(gross-gross_before)}))
         if missing > EPSILON:
             reasons[symbol].add("MISSING_OPENING_COST_BASIS")
         row = {"realized_state": "INCOMPLETE" if reasons[symbol] else "OK" if closed_count else "NO_CLOSED_TRADES",
@@ -386,4 +395,10 @@ def build_realized_report(activities, positions, *, asof, history_since,
                "realized_asof": asof.isoformat(), "last_exit_at": last_exit,
                "currency": "USD", "basis": "FIFO_GROSS_USD"}
         result["symbols"][symbol] = row
+        # Never present a precise partial result for an uncertain symbol.
+        if include_sales and row["realized_state"]=="OK":
+            for identity, sale in sales:
+                if len(result["sales"])>=5000:
+                    break
+                result["sales"][identity]=sale
     return result

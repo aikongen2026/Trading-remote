@@ -357,6 +357,10 @@ class MarketChart:
         if coverage["invalid_fills"]:
             warnings.append("fill_records_invalid")
         coverage["markers_returned"] = len(markers)
+        if not any(code in warnings for code in ("fill_archive_unavailable","fill_archive_sync_pending",
+                                                "fill_archive_stale","fill_correction_unresolved")):
+            from broker_history import BrokerHistory
+            BrokerHistory.chart_sales(self.root,symbol,markers,now)
         return markers, coverage, warnings
 
     @staticmethod
@@ -424,6 +428,7 @@ class MarketChart:
         now = time.time()
         age = max(0, now - data["candles"][-1]["time"])
         data["age_sec"] = round(age, 1)
+        data["market_session"] = "24/7" if data["market"]=="CRYPTO" else str(status.get("stock_session") or "UNKNOWN")
         data["stale"] = bool(reason) or age > max(180, INTERVALS[interval][1] * 3)
         data["position"], data["levels"], data["coverage"]["levels_snapshot_verified"] = self.position_levels(symbol, status, now)
         if reason:

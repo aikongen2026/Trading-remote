@@ -59,7 +59,8 @@
 #mtOverlay .mtBuyDot{color:#34d5a3;margin-right:3px}
 #mtOverlay .mtSellDot{color:#f27583;margin-left:10px;margin-right:3px}
 #mtOverlay .mtSource{font-size:10px;color:#8fa7bd;line-height:1.5;padding:3px 14px;flex:none}
-#mtOverlay .mtWarnings{font-size:11px;color:#e8bc77;line-height:1.5;padding:3px 14px;flex:none;white-space:pre-line}
+#mtOverlay .mtWarnings{font-size:11px;color:#a9c5d8;line-height:1.5;padding:3px 14px;flex:none;white-space:pre-line}
+#mtOverlay .mtWarningsAlert{color:#e8bc77}
 #mtOverlay .mtWarnings:empty{display:none}
 #mtOverlay .mtTrades{margin:8px 14px 12px;background:#0c1826;border:1px solid #22394e;border-radius:7px;flex:none}
 #mtOverlay .mtTrades summary{font-size:11px;padding:10px 12px;cursor:pointer;line-height:1.5;font-weight:600;color:#c2d4e4}
