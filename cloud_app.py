@@ -298,6 +298,8 @@ def memory_monitor() -> None:
                 from resource_policy import disk_budget
                 from storage_inventory import state_file_inventory,learning_sqlite_pages
                 from archive_relay import relay_status
+                from research_archive import inventory as research_archive_inventory
+                print('RESEARCH_ARCHIVE_STATUS '+json.dumps(research_archive_inventory(trading_bot.STATE_DIR),sort_keys=True),flush=True)
                 print('STATE_STORAGE_MEASUREMENT '+json.dumps({'budget':disk_budget(trading_bot.STATE_DIR,refresh=True),
                     'inventory':state_file_inventory(trading_bot.STATE_DIR),'sqlite':learning_sqlite_pages(trading_bot.STATE_DIR),
                     'archive':relay_status(trading_bot.STATE_DIR)},sort_keys=True),flush=True)

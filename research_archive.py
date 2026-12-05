@@ -96,10 +96,12 @@ def read_file(root, name):
 def archive_json(root, kind, filename, data=None):
     """Save prior and new JSON versions before replacement, idempotently."""
     old=read_file(root,filename)
+    added=0
     if old is not None:
-        append(root,kind,filename,old)
+        added+=append(root,kind,filename,old)
     if data is not None:
-        append(root,kind,filename,data)
+        added+=append(root,kind,filename,data)
+    return added
 
 
 def archive_bars(root, data, source, *, now=None, limit=20160):
