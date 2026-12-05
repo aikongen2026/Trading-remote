@@ -44,6 +44,34 @@ class GlobalIntelligenceTests(unittest.TestCase):
         self.assertLess(classify('Oil demand falls')['impacts']['ENERGY'], 0)
         self.assertNotIn('ENERGY', classify('Refinery outage causes diesel shortage')['impacts'])
 
+    def test_crypto_panel_covers_configured_universe_and_completed_cache(self):
+        symbols=['BTC/USD','ETH/USD','SOL/USD','XRP/USD','DOGE/USD','LINK/USD','AVAX/USD']
+        with patch.object(IntelligenceEngine,'_start_news_stream'), patch.object(IntelligenceEngine,'_start_market_streams'):
+            engine=IntelligenceEngine(SimpleNamespace(),SimpleNamespace(stock_feed='iex'),self.temp.name,[],symbols)
+        self.addCleanup(engine.close)
+        now=self.now.replace(second=10,microsecond=0)
+        end=now.replace(second=0)
+        rows=[{'t':(end-timedelta(minutes=16-i)).isoformat(),'c':100+i} for i in range(16)]
+        with patch('intelligence_engine.utc_now',return_value=now):
+            engine.live_quotes['BTCUSD']={'bid':100,'ask':101,'ts':now.isoformat(),'market':'CRYPTO'}
+            engine.refresh_crypto_context(lambda s,n:rows if s=='BTC/USD' else [])
+            market=engine.world['crypto']['market']
+            self.assertEqual(set(market),{s.replace('/','') for s in symbols})
+            self.assertEqual(engine.world['crypto']['configured_count'],7)
+            self.assertAlmostEqual(market['BTCUSD']['return_15m'],.15)
+            self.assertTrue(market['BTCUSD']['fresh'])
+            self.assertEqual(market['BTCUSD']['completed_bars'],16)
+            self.assertEqual(market['BTCUSD']['return_state'],'OK')
+            self.assertIsNone(market['ETHUSD']['return_15m'])
+            self.assertFalse(market['ETHUSD']['fresh'])
+            self.assertEqual(market['ETHUSD']['return_state'],'MISSING_BARS')
+            engine.refresh_crypto_context(lambda s,n:rows[:7]+rows[8:] if s=='BTC/USD' else [])
+            self.assertIsNone(engine.world['crypto']['market']['BTCUSD']['return_15m'])
+            self.assertEqual(engine.world['crypto']['market']['BTCUSD']['return_state'],'MISSING_BARS')
+            engine.crypto_symbols=['SOL/USD']
+            engine.refresh_crypto_context(lambda s,n:[])
+            self.assertEqual(set(engine.world['crypto']['market']),{'SOLUSD'})
+
     def test_crypto_has_distinct_events(self):
         self.assertLess(classify('Exchange hacked: crypto hack')['impacts']['CRYPTO'], 0)
         self.assertGreater(classify('Bitcoin ETF approved')['impacts']['CRYPTO'], 0)
