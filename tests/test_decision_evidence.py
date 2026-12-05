@@ -159,6 +159,22 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotEqual(first['partitions']['test'],second['partitions']['test'])
 
 
+    def test_missing_outcomes_or_unknown_regime_cannot_validate_calibration(self):
+        from decision_plan_evidence import empirical_review
+        start=1800000000//86400*86400
+        data=[{'t':start+i*3600,'regime':'UP','cohort':'edge_blocked',
+               'outcomes':{'immediate_45m':{'outcome':'TARGET','net_bps':50.} if i%3==0 else None}}
+              for i in range(240)]
+        report=empirical_review(data)
+        self.assertFalse(report['trained_regimes']['UP']['supported'])
+        self.assertLess(report['trained_regimes']['UP']['coverage_pct'],80)
+        self.assertFalse(report['validation_passed'])
+        unknown=empirical_review([{**r,'regime':'UNKNOWN','outcomes':{'immediate_45m':{'outcome':'TARGET','net_bps':50.}}}
+                                  for r in data])
+        self.assertFalse(unknown['trained_regimes']['UNKNOWN']['supported'])
+        self.assertEqual(unknown['partitions']['test']['calibration_slots'],0)
+
+
 def variant(strategy,dev,hold):
     def metrics(x):return {'trades':60,'net_expectancy_bps':x,'profit_factor':1.5}
     return {'strategy':strategy,'timeframe_minutes':5,'execution':'market','exit_mode':'fixed',
