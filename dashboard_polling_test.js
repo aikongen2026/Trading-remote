@@ -121,8 +121,31 @@ async function testResearchRacesPostsAndAuthentication() {
   await auth.visibility(true);await auth.visibility(false);await auth.call('showResearch');assert.equal(auth.requests.length,1);
 }
 
+function testResearchPartialAndPersistentHistory() {
+  const h=harness('research');
+  h.call('renderResearch',{results:{symbols:{},decision_evidence:{state:'PARTIAL_EVIDENCE',
+    error:'TIME_BUDGET',recorded_rows:512,markets:{CRYPTO:{fresh_candidates:5,labeled_15m:2,selected_15m:4}}},
+    independent_market_archive:{state:'EVALUATED_RESEARCH_ONLY',span_days:15.854,requested_days:90,common_slots:663,validation_passed:false},
+    trading_ai_v6:{version:'trading-intelligence-v6.8',models:{
+      decision_crypto:{state:'INSUFFICIENT_EVIDENCE',samples:7,technical_challenger:{state:'TRAINED_SHADOW',samples:120,brier:.2,baseline_brier:.24}},
+      decision_stock:{state:'TRAINED_SHADOW',development:90,holdout:30,brier:.19,baseline_brier:.22,
+        technical_challenger:{state:'TRAINED_SHADOW',samples:120,brier:.18,baseline_brier:.22,holdout:30,feature_support:{outside_any:1}}}
+    }}},
+    independent_market_learning:{version:'independent-crypto-v1',state:'OBSERVING',storage:'PERSISTENT_SQLITE',completed_windows:37,archived_completed_windows:37}});
+  const text=h.nodes.researchState.textContent;
+  assert.match(text,/PARTIAL_EVIDENCE/);
+  assert.match(text,/Delvis innlest/);
+  assert.match(text,/Permanent SQLite-arkiv/);
+  assert.match(text,/37 permanent arkiverte/);
+  assert.match(text,/15\.85 dager faktisk datadekning/);
+  assert.match(text,/Teknisk utfordrer: TRAINED_SHADOW/);
+  assert.match(text,/Støtteområde ikke rapportert/);
+  assert.match(text,/1\/30 utenfor treningsområdet/);
+  assert.doesNotMatch(text,/RAM, ingen ordretilgang/);
+}
+
 const watchdog=setTimeout(()=>{console.error('dashboard_polling_test: asynchronous test did not finish');process.exitCode=1;},5000);
 (async()=>{await testDashboardVisibilityAndFrequency();await testDashboardRacesAndAuthentication();await testControlPostsStayIndependent();
-  await testResearchVisibilityAndFrequency();await testResearchRacesPostsAndAuthentication();
+  await testResearchVisibilityAndFrequency();await testResearchRacesPostsAndAuthentication();testResearchPartialAndPersistentHistory();
   console.log('dashboard_polling_test: hidden/visible, active intervals, request deduplication, stale responses, auth and independent POSTs passed');
 })().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>clearTimeout(watchdog));

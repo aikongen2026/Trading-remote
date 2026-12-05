@@ -85,7 +85,9 @@ function renderResearch(data) {
   const evidence = results.decision_evidence;
   if (evidence) {
     output.textContent += ' Læring fra registrerte beslutninger: ' + (evidence.state || 'ukjent') + '.';
-    if (evidence.state === 'EVALUATED') {
+    if (evidence.error) output.textContent += ' Årsak: '+evidence.error+'.';
+    if (evidence.state === 'PARTIAL_EVIDENCE') output.textContent += ' Delvis innlest utvalg; ikke komplett dekning.';
+    if (evidence.state === 'EVALUATED' || evidence.state === 'PARTIAL_EVIDENCE') {
       for (const market of ['STOCK','CRYPTO']) {
         const counts = (evidence.markets || {})[market] || {};
         const ceiling = (evidence.barrier_ceiling || {})[market] || {};
@@ -104,17 +106,29 @@ function renderResearch(data) {
   if (ai && ai.version) {
     output.textContent += ' | Trading Intelligence V6: '+(ai.trained_models || 0)+' trenede skyggemodeller. '+(ai.asof || '')+'.';
     for (const [name,m] of Object.entries(ai.models || {})) {
-      if (m.state !== 'TRAINED_SHADOW') continue;
-      output.textContent += ' '+name+': '+m.development+'/'+m.holdout+' utvikling/test; Brier '+m.brier+' mot '+m.baseline_brier+' referanse.';
+      if (!m || typeof m !== 'object') continue;
+      if (m.state === 'TRAINED_SHADOW') {
+        output.textContent += ' '+name+': '+m.development+'/'+m.holdout+' utvikling/test; Brier '+m.brier+' mot '+m.baseline_brier+' referanse.';
+      } else {
+        output.textContent += ' '+name+': '+(m.state || 'UKJENT')+'; '+(m.samples ?? 'ukjent')+' eksempler.';
+      }
       const drift=m.feature_support;
       if (drift?.features) {
         const top=Object.entries(drift.features).filter(([,v])=>v.holdout_outside_4sigma>0).sort((a,b)=>b[1].holdout_outside_4sigma-a[1].holdout_outside_4sigma).slice(0,3);
         if (top.length) output.textContent += ' Modellavvik: '+top.map(([k,v])=>k+' '+v.holdout_outside_4sigma+'/'+drift.holdout+(v.development_constant?' (konstant under trening)':'')).join(', ')+'.';
       }
       const challenger=m.technical_challenger;
-      if (challenger?.state==='TRAINED_SHADOW') output.textContent += ' Teknisk utfordrer: Brier '+challenger.brier+' mot '+m.brier+' full modell, '+challenger.feature_support.outside_any+'/'+challenger.holdout+' utenfor treningsområdet. Samme historiske test, ingen automatisk aktivering.';
+      if (challenger) {
+        output.textContent += ' Teknisk utfordrer: '+(challenger.state || 'UKJENT')+'; '+(challenger.samples ?? 'ukjent')+' eksempler.';
+        if (challenger.state==='TRAINED_SHADOW') {
+          output.textContent += ' Brier '+(challenger.brier ?? 'ukjent')+' mot egen referanse '+(challenger.baseline_brier ?? 'ukjent')+'.';
+          if (challenger.feature_support?.outside_any != null) output.textContent += ' '+challenger.feature_support.outside_any+'/'+challenger.holdout+' utenfor treningsområdet.';
+          else output.textContent += ' Støtteområde ikke rapportert.';
+          output.textContent += ' Kan ha annet datagrunnlag enn full modell. Ingen automatisk aktivering.';
+        }
+      }
       const payoff=m.payoff_validation;
-      if (payoff?.development_policy) output.textContent += ' Kostnadsrobust kandidat: '+payoff.policies.payoff_supported.selected+'/'+payoff.common_labeled+' testobservasjoner; '+payoff.outside_support_count+' utenfor vanlig treningsområde. Forskningsresultat, ikke utførte handler.';
+      if (payoff?.development_policy && payoff.policies?.payoff_supported) output.textContent += ' Kostnadsrobust kandidat: '+payoff.policies.payoff_supported.selected+'/'+payoff.common_labeled+' testobservasjoner; '+payoff.outside_support_count+' utenfor vanlig treningsområde. Forskningsresultat, ikke utførte handler.';
       for (const [baseline,c] of Object.entries(m.strategy_comparison?.comparisons || {})) output.textContent += ' '+baseline+': '+c.common_labeled+' felles utfall, AI '+c.ai.selected+' mot '+c.baseline.selected+' valgt; '+c.state+'.';
     }
     if (ai.knowledge?.report_available) output.textContent += ' Læringsrapport koblet til.';
@@ -124,7 +138,10 @@ function renderResearch(data) {
   const independent=data.independent_market_learning;
   const history=ai?.independent_market_history;
   if (independent?.version) {
-    output.textContent += ' | Uavhengig markedslæring: '+independent.state+'; '+(independent.completed_windows ?? 0)+' fullførte 30m-vinduer, '+(independent.missing_input_symbols ?? 0)+' manglende instrumenter. RAM, ingen ordretilgang.';
+    const storageLabel={PERSISTENT_SQLITE:'Permanent SQLite-arkiv',ARCHIVE_PENDING:'Arkiv ikke bekreftet',VOLATILE_RAM_ONLY:'Midlertidig RAM'};
+    output.textContent += ' | Uavhengig markedslæring: '+independent.state+'; '+(independent.completed_windows ?? 0)+' fullførte 30m-vinduer, '+(independent.missing_input_symbols ?? 0)+' manglende instrumenter. '+(storageLabel[independent.storage] || 'Lagringsstatus ukjent')+'. Ingen ordretilgang.';
+    if (independent.archived_completed_windows != null) output.textContent += ' '+independent.archived_completed_windows+' permanent arkiverte vinduer.';
+    if (independent.archive_error) output.textContent += ' Arkivfeil: '+independent.archive_error+'.';
     const labels={cash:'Kontant',always_long:'Fast referanse',multihorizon:'Flertrend',trend:'Trend',range_reversal:'Sidelengs',recovery:'Trendvending',learned:'Lært regime',bot_positive:'Botens positive signal (virtuelt)'};
     for (const [name,m] of Object.entries(independent.results || {})) {
       const tr=document.createElement('tr');
@@ -134,7 +151,13 @@ function renderResearch(data) {
       body.appendChild(tr);
     }
     for (const [reason,m] of Object.entries(independent.rejected_signal_scenarios || {})) output.textContent += ' Avvist '+reason+': '+m.measured+'/'+m.observations+' målte, '+m.positive+' positive etter scenario-kostnader.';
-    if (history?.state) output.textContent += ' Historisk 60/20/20-evaluering: '+history.state+', '+(history.common_slots ?? 0)+' felles vinduer, validering '+(history.validation_passed?'bestått':'ikke dokumentert')+'.';
+  }
+  if (history?.state) output.textContent += ' Historikk i lagret AI-rapport: '+history.state+', '+(history.common_slots ?? 0)+' felles vinduer, validering '+(history.validation_passed?'bestått':'ikke dokumentert')+'.';
+  const archiveHistory=results.independent_market_archive;
+  if (archiveHistory?.state) {
+    output.textContent += ' Nyeste arkivanalyse: '+archiveHistory.state+'; '+(archiveHistory.common_slots ?? 'ukjent')+' felles vinduer.';
+    if (Number.isFinite(archiveHistory.span_days)) output.textContent += ' '+archiveHistory.span_days.toFixed(2)+' dager faktisk datadekning (maks '+(archiveHistory.requested_days ?? 'ukjent')+' dager).';
+    output.textContent += ' Validering '+(archiveHistory.validation_passed?'bestått':'ikke dokumentert')+'.';
   }
   const sup=data.ai_supervisor;
   if (sup?.asof) {
