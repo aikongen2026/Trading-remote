@@ -131,9 +131,16 @@ def checked_pair(frozen, settled, frozen_at, settled_at, now):
             "rows":out}
 
 
-def read_evidence(root,now,*,memory_ok=lambda:True,time_budget=10.):
-    """Read a fixed calendar, including matured unpaired inputs; bounded SQL."""
-    result={"windows":[],"unsettled":0,"pending":0,"invalid":0,"record_count":0}
+def period_name(at):
+    return "pretrial" if at<START else "train" if at<TRAIN_END else "validation" if at<VALIDATION_END else "test"
+
+
+def read_evidence(root,now,*,until=TEST_END,memory_ok=lambda:True,time_budget=10.):
+    """Read only the released calendar, including matured unpaired inputs."""
+    if until not in (TRAIN_END,VALIDATION_END,TEST_END):
+        raise ValueError("evidence_cutoff")
+    result={"windows":[],"unsettled":0,"pending":0,"invalid":0,
+            "invalid_by_period":{},"record_count":0}
     if not (Path(root)/NAME).exists():
         return result
     deadline=time.monotonic()+time_budget
@@ -147,7 +154,7 @@ def read_evidence(root,now,*,memory_ok=lambda:True,time_budget=10.):
                     AND s.record_key=f.record_key
                 WHERE f.kind='crypto_universe_frozen' AND f.record_key>=? AND f.record_key<?
                 ORDER BY f.record_key LIMIT ?""",
-                (MAX_RECORD+1,MAX_RECORD+1,archive_key(OBS_START),archive_key(TEST_END),MAX_WINDOWS+1))
+                (MAX_RECORD+1,MAX_RECORD+1,archive_key(OBS_START),archive_key(until),MAX_WINDOWS+1))
         seen=set()
         for record in cursor:
             result["record_count"]+=1
@@ -161,7 +168,7 @@ def read_evidence(root,now,*,memory_ok=lambda:True,time_budget=10.):
             seen.add(fk)
             try:
                 a=decode((fk,fd,fp))
-                if not isinstance(a,dict) or not OBS_START<=a["observed_at"]<TEST_END:
+                if not isinstance(a,dict) or not OBS_START<=a["observed_at"]<until:
                     raise ValueError("archive_calendar")
                 if a["observed_at"]>now or ft>now:
                     continue
@@ -176,6 +183,9 @@ def read_evidence(root,now,*,memory_ok=lambda:True,time_budget=10.):
                 result["unsettled"]+=int(b is None)
             except (ValueError,TypeError,KeyError,OverflowError,ArithmeticError,AttributeError):
                 result["invalid"]+=1
+                phase=period_name(int(fk.rsplit(":",1)[1])) if isinstance(fk,str) and fk.rsplit(":",1)[-1].isdigit() else "unknown"
+                counts=result["invalid_by_period"]
+                counts[phase]=counts.get(phase,0)+1
     return result
 
 
@@ -288,8 +298,12 @@ def report(root,now,*,may_archive,memory_ok=lambda:True):
     try:
         if not memory_ok():
             return {**result,"state":"MEMORY_DEFERRED"}
-        data=read_evidence(root,now,memory_ok=memory_ok)
+        # Do not even read validation outcomes until validation closes,
+        # or test outcomes until test closes. No later label can affect a fit.
+        until=TRAIN_END if now<VALIDATION_END else VALIDATION_END if now<TEST_END else TEST_END
+        data=read_evidence(root,now,until=until,memory_ok=memory_ok)
         windows=data["windows"]
+        bad=data["invalid_by_period"]
         # The training view may never consume a label collected after cutoff.
         train=[w for w in windows if START<=w["observed_at"]<TRAIN_END
                and w["due_at"]+EXIT_GRACE<=TRAIN_END]
@@ -304,32 +318,36 @@ def report(root,now,*,may_archive,memory_ok=lambda:True):
                                   train_measured=sum(r["eligible"] and r["net"] is not None for w in train for r in w["rows"]))
         if now<TRAIN_END:
             return result
+        evidence_ids=[[w["source_digest"],w["outcome_digest"]] for w in train]
+        train_hash=hashlib.sha256(json.dumps(evidence_ids,separators=(",",":")).encode()).hexdigest()
         model=load_model(root)
         if model is None:
             if now>=VALIDATION_END:
                 return {**result,"state":"MISSED_MODEL_FREEZE"}
-            if not may_archive or not memory_ok() or data["invalid"]:
+            if not may_archive or not memory_ok() or bad.get("train") or bad.get("unknown"):
                 return {**result,"state":"MODEL_FREEZE_DEFERRED"}
-            evidence_ids=[[w["source_digest"],w["outcome_digest"]] for w in train]
+            # The caller holds the shared heavy-work lock, including the
+            # quote collector. No new observation can occur during this fit.
             model={"version":VERSION,"frozen_at":now,"regimes":fit_regimes(train),
-                   "train_windows":len(train),
-                   "train_sha256":hashlib.sha256(json.dumps(evidence_ids,separators=(",",":")).encode()).hexdigest(),
+                   "train_windows":len(train),"train_sha256":train_hash,
                    "order_authority":False,"auto_promotion":False}
             append(root,MODEL_KIND,VERSION,model,immutable=True,timeout=.15,now=now)
         if model["frozen_at"]>now:
             return {**result,"state":"MODEL_TIME_INVALID"}
         result["model"]=model
+        if model["train_sha256"]!=train_hash or bad.get("train") or bad.get("unknown"):
+            return {**result,"state":"TRAIN_EVIDENCE_CHANGED"}
         if now<VALIDATION_END:
             # No rolling validation outcomes are used for tuning.
             return {**result,"state":"FROZEN_VALIDATION_RUNNING"}
         val=evaluate(windows,model["regimes"],TRAIN_END,VALIDATION_END,model["frozen_at"])
         result["validation"]=val
-        result["validation_passed"]=passes(val) and not data["invalid"]
+        result["validation_passed"]=passes(val) and not bad.get("validation",0)
         if now<TEST_END:
             return {**result,"state":"FROZEN_TEST_RUNNING"}
         test=evaluate(windows,model["regimes"],VALIDATION_END,TEST_END,model["frozen_at"])
         result["test"]=test
-        result["test_passed"]=passes(test) and not data["invalid"]
+        result["test_passed"]=passes(test) and not bad.get("test",0)
         result["state"]="FINAL_REVIEW_REQUIRED" if result["validation_passed"] and result["test_passed"] else "INSUFFICIENT_VALIDATION"
         return result
     except Exception as exc:

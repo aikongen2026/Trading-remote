@@ -91,7 +91,22 @@ def _learn(rows):
     p={k:round(statistics.mean(sum(a['outcome']==k for a in v)/len(v) for v in slots.values()),6)
        for k in KINDS}
     mean=statistics.mean(statistics.mean(a['net_bps'] for a in v) for v in slots.values())
+    # A calibrated directional probability does not describe which barrier
+    # is reached, nor the payoff of a timeout. Use actual scenario outcomes.
+    # Equal weight per time slot; the contribution includes zero from slots
+    # where this outcome did not occur. Do not add the transaction cost again.
+    contributions={k:statistics.mean(sum(a['net_bps'] for a in v if a['outcome']==k)/len(v)
+                                     for v in slots.values()) for k in KINDS}
+    fractions={k:statistics.mean(sum(a['outcome']==k for a in v)/len(v)
+                                for v in slots.values()) for k in KINDS}
+    payoff={'conditional_net_bps':{k:round(contributions[k]/fractions[k],3) if fractions[k] else None for k in KINDS},
+            'expected_contribution_bps':{k:round(contributions[k],3) for k in KINDS},
+            'expected_net_bps':round(sum(contributions.values()),3),
+            'stress_expected_net_bps':round(sum(contributions.values())-STRESS,3),
+            'cost_basis':'already_net_recorded_round_trip',
+            'order_authority':False}
     return {'slots':len(slots),'days':days,'probabilities':p,'coverage_pct':round(coverage,2),
+            'empirical_payoff':payoff,
             'mean_net_bps':round(mean,3),'stress_mean_net_bps':round(mean-STRESS,3),
             'supported':len(slots)>=30 and days>=5 and coverage>=80.}
 

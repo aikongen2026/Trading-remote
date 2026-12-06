@@ -142,6 +142,23 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(again['variants']['immediate_45m']['missing'],1)
         self.assertIsNone(again['variants']['immediate_45m']['mean_net_bps'])
 
+    def test_empirical_payoff_decomposes_target_stop_timeout_without_double_cost(self):
+        from decision_plan_evidence import _learn
+        # Two slots, not four independent observations. First slot has
+        # three correlated symbols, second has one. Mean = (10 - 20)/2.
+        rows=[{'t':3600,'outcomes':{'immediate_45m':{'outcome':k,'net_bps':v}}}
+              for k,v in [('TARGET',60.),('STOP',-40.),('TIMEOUT',10.)]]
+        rows.append({'t':7200,'outcomes':{'immediate_45m':{'outcome':'TIMEOUT','net_bps':-20.}}})
+        result=_learn(rows)
+        payoff=result['empirical_payoff']
+        self.assertEqual(payoff['expected_net_bps'],-5.)
+        self.assertEqual(payoff['stress_expected_net_bps'],-30.)
+        self.assertEqual(payoff['conditional_net_bps']['TARGET'],60.)
+        self.assertEqual(payoff['conditional_net_bps']['STOP'],-40.)
+        self.assertAlmostEqual(payoff['conditional_net_bps']['TIMEOUT'],-12.5)
+        self.assertFalse(payoff['order_authority'])
+        self.assertFalse(result['supported'])
+
     def test_recorded_plan_calibration_does_not_fit_later_outcomes(self):
         from decision_plan_evidence import empirical_review
         data=[]

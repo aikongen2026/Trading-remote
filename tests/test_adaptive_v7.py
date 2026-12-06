@@ -138,6 +138,17 @@ class AdaptiveTests(unittest.TestCase):
             self.assertIsNone(second["test"])
             self.assertFalse(second["activation_ready"])
 
+    def test_future_partitions_are_not_read_until_released(self):
+        with tempfile.TemporaryDirectory() as root:
+            at=VALIDATION_END+PERIOD+5
+            a,b=pair(at)
+            archive_window(root,"frozen",a,at)
+            archive_window(root,"settled",b,at+PERIOD)
+            early=read_evidence(root,at+PERIOD+121,until=VALIDATION_END)
+            self.assertEqual(early["record_count"],0)
+            released=read_evidence(root,TEST_END)
+            self.assertEqual(released["record_count"],1)
+
     def test_missing_archive_permission_never_freezes_model(self):
         with tempfile.TemporaryDirectory() as root:
             r=report(root,TRAIN_END+5,may_archive=False)
