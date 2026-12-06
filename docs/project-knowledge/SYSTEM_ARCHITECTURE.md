@@ -6,7 +6,7 @@ Repository: [Trading-remote / main](https://github.com/aikongen2026/Trading-remo
 |---|---|
 | Handel | trading_bot.py, execution_guard.py, trade_health.py, profit_engine.py |
 | Kontroll/app | cloud_app.py, control_server.py, static/, templates/ |
-| Marked/graf | market_discovery.py, market_chart.py, static/market-terminal.js |
+| Marked/graf | market_discovery.py, crypto_universe_research.py, market_chart.py, static/market-terminal.js |
 | Nyheter | intelligence_engine.py, global_intelligence.py, treasury_source.py |
 | AI/forskning | trading_intelligence_v6.py, ai_training_worker.py, paper_research.py, market_learning.py, decision_evidence.py, crypto_archive_evidence.py |
 | Data | research_archive.py, legacy_research_recovery.py, state_storage.py, runtime_audit.py |

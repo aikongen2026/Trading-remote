@@ -19,6 +19,8 @@ Utfyllende historikk: [sammenflettede PR-er](https://github.com/aikongen2026/Tra
 
 | 2026-12-06 | [98](https://github.com/aikongen2026/Trading-remote/pull/98) | Autoritativ åpen ordreliste, konservativ stopdekning og nøytral informasjonsvisning for registrerte manuelle stopordrer. Fire reproduserte feil før rettelse; 14 målrettede og 588 ordinære tester bestått, 13 CI-arbeidsflyter bestått. Main 25733d9. Render bekreftet 25733d9 som live 2026-12-06 kl. 00.53 norsk tid. Oppstartslogg bekrefter Alpaca PAPER-endepunkt; senere driftslogger bekrefter Saxo SIM, korrekt stopdekning rapportert med ny diagnostikk og kjørende motor. Direkte innlogget UI og uavhengig megleravstemming er ikke verifisert. Ingen ordre-, eierskaps- eller risikoendring. |
 
+| 2026-12-06 | [99](https://github.com/aikongen2026/Trading-remote/pull/99) | Bred, ressursbegrenset USD-spotforskning, faktisk handelsaktivitet og kostnader, frosne 30m-markeringer og matchet sammenligning av aktivt mot utvidet forskningsunivers. Main 468b56c; 603 enhetstester (15 nye), 11 premerge-arbeidsflyter bestått. Render-utrulling startet; runtime-evidens gjenstår. Ingen ny ordreautoritet eller risiko. |
+
 Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og verifisert resultat. Ikke erstatt historikken. Ingen private logger eller telemetri.
 
 2026-12-05/06: Added a stable continuity skill and a GitHub marketplace source on the documentation branch. Source created only; actual workspace import, installation and synchronization must be confirmed separately. No runtime or strategy change.
