@@ -256,11 +256,30 @@ class AdaptiveTests(unittest.TestCase):
         trial={"started_at":now,"ends_at":now+SHADOW_DURATION,"regimes":{},
                "order_authority":False,"auto_promotion":False}
         a,_=pair(now+5)
-        a["rows"][0]["quote"]=None
+        a["rows"][0].update(quote=None,eligible=False,state="MISSING_QUOTE")
         add_shadow_picks(a,trial)
         self.assertEqual(a["shadow_trial"]["state"],"PARTIAL_INPUT")
         self.assertNotIn("v7_shadow",a["picks"])
         self.assertNotIn("shadow_core_reference",a["picks"])
+
+    def test_shadow_summary_uses_only_its_own_archived_windows(self):
+        from adaptive_v7 import add_shadow_picks, shadow_summary, SHADOW_START, SHADOW_DURATION
+        from crypto_universe_research import compact
+        now=SHADOW_START+5
+        trial={"started_at":now,"ends_at":now+SHADOW_DURATION,
+               "regimes":{},"fit_windows":0,"fit_eligible_measured":0,"invalid_records":0,
+               "order_authority":False,"auto_promotion":False}
+        old,_=pair(now-PERIOD)
+        a,_=pair(now+5)
+        add_shadow_picks(a,trial)
+        closed=settle(a,{r["symbol"]:raw_quote(a["due_at"],102.) for r in a["rows"]},a["due_at"])
+        result=shadow_summary([compact(old),compact(closed)],None,trial,trial["ends_at"])
+        self.assertEqual(result["state"],"FINISHED")
+        self.assertEqual(result["completed_windows"],1)
+        self.assertEqual(result["paired_windows"],1)
+        self.assertEqual(result["results"]["v7_shadow"]["selected"],0)
+        self.assertEqual(result["results"]["shadow_core_reference"]["measured"],1)
+        self.assertFalse(result["order_authority"])
 
     def test_missing_archive_permission_never_freezes_model(self):
         with tempfile.TemporaryDirectory() as root:
