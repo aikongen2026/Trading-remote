@@ -8,7 +8,7 @@ Repository: [Trading-remote / main](https://github.com/aikongen2026/Trading-remo
 | Kontroll/app | cloud_app.py, control_server.py, static/, templates/ |
 | Marked/graf | market_discovery.py, crypto_universe_research.py, market_chart.py, static/market-terminal.js |
 | Nyheter | intelligence_engine.py, global_intelligence.py, treasury_source.py |
-| AI/forskning | trading_intelligence_v6.py, ai_training_worker.py, paper_research.py, market_learning.py, decision_evidence.py, crypto_archive_evidence.py |
+| AI/forskning | trading_intelligence_v6.py, ai_training_worker.py, paper_research.py, market_learning.py, decision_evidence.py, decision_plan_evidence.py, crypto_archive_evidence.py, adaptive_v7.py |
 | Data | research_archive.py, legacy_research_recovery.py, state_storage.py, runtime_audit.py |
 | Megler/regnskap | broker_history.py, symbol_pnl.py, pnl_activity_recovery.py, exit_trade_audit.py, trade_export.py |
 | Arkiv | archive_crypto.py, local_backup_export.py, archive_relay.py, archive_restore_verify.py, scripts/restore_encrypted_archive.py |

@@ -11,6 +11,7 @@ Start her ved hver utviklings- og kontrolloppgave. Dette er et vedlikeholdt over
 7. [RECOVERY_GUIDE.md](RECOVERY_GUIDE.md) — sikker gjenoppretting.
 8. [WEEK_PLAN_20261206.md](WEEK_PLAN_20261206.md) — tidsavgrenset forbedringsperiode og sluttevaluering.
 9. [TRADE_DECISION_METHOD.md](TRADE_DECISION_METHOD.md) — fast arbeidsmetode for handelsbeslutninger, sannsynligheter, kostnader og validering.
+10. [ADAPTIVE_V7_PLAN.md](ADAPTIVE_V7_PLAN.md) — de fem autoriserte arbeidsområdene, låst forskningsprotokoll og separate ferdigkriterier.
 
 Branchen project-knowledge er kun dokumentasjon. Ikke merge eller deploy denne branchen, og ikke bruk den som kilde til oppdatert programkode. Les kode fra main og bekreft kjørende revisjon. Eldre dokumenter kan være foreldet.
 
