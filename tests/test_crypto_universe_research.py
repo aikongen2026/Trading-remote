@@ -172,6 +172,33 @@ class ResearchTests(unittest.TestCase):
             self.assertEqual(len(load_history(root)[0]),1)
             self.assertIsNotNone(load_history(root)[1])
 
+    def test_due_mark_survives_failed_following_bar_scan(self):
+        with tempfile.TemporaryDirectory() as root:
+            clock=[NOW]
+            calls=[]
+            class Source:
+                def __enter__(self): return self
+                def __exit__(self,*args): pass
+                def catalog(self): return ["BTC/USD"]
+                def bars(self,symbols,boundary):
+                    if clock[0]>NOW:
+                        raise ResearchDeferred("BAR_FAILURE")
+                    return {"BTC/USD":bars()}
+                def quotes(self,symbols):
+                    calls.append("quotes")
+                    return {s:quote(clock[0]) for s in symbols}
+            r=CryptoUniverseResearch(root,Source,admit=lambda:True,clock=lambda:clock[0])
+            r.run(["BTC/USD"])
+            clock[0]=NOW+PERIOD
+            r.run(["BTC/USD"])
+            completed,pending=load_history(root)
+            self.assertEqual(len(completed),1)
+            self.assertIsNotNone(completed[0]["rows"][0]["net"])
+            self.assertIsNone(pending)
+            self.assertEqual(r.report()["state"],"BAR_FAILURE")
+            self.assertEqual(r.report()["completed_windows"],1)
+            self.assertEqual(calls,["quotes","quotes"])
+
     def test_read_source_refuses_live_and_unknown_paths(self):
         from types import SimpleNamespace
         class NoBudget:

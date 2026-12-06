@@ -423,6 +423,25 @@ class CryptoUniverseResearch:
                 self.next_attempt=self.pending["due_at"]
                 return
             configured=sorted({str(s).upper() for s in configured if SYMBOL.fullmatch(str(s).upper())})
+            # Resolve an earlier frozen opportunity before optional catalog
+            # or bar reads. A failed new scan must not erase a due exit mark.
+            if self.pending:
+                due=self.pending["due_at"]
+                exit_quotes={}
+                if self.clock()<=due+EXIT_GRACE:
+                    pending_symbols=[r["symbol"] for r in self.pending["rows"]]
+                    with self.source_factory() as source:
+                        exit_quotes=source.quotes(pending_symbols)
+                marked=self.clock()
+                if self.stopped():
+                    return
+                if not self.admit():
+                    raise ResearchDeferred("RESOURCE_DEFERRED")
+                done=settle(self.pending,exit_quotes,marked)
+                archive_window(self.root,"settled",done,marked)
+                self.history.append(compact(done))
+                self.pending=None
+                self.publish(done,"SETTLED")
             with self.source_factory() as source:
                 if not self.catalog or now-self.catalog_at>=CATALOG_INTERVAL:
                     self.catalog=source.catalog()
@@ -430,19 +449,12 @@ class CryptoUniverseResearch:
                 boundary=int(self.clock()//60)*60
                 symbols=choose_symbols(self.catalog,configured,int(boundary//PERIOD))
                 bars=source.bars(symbols,boundary)
-                quote_symbols=sorted(set(symbols).union(
-                    r["symbol"] for r in (self.pending or {}).get("rows",[]) if r["symbol"] in self.catalog))
-                quotes=source.quotes(quote_symbols)
+                quotes=source.quotes(symbols)
                 observed=self.clock()
             if self.stopped():
                 return
             if not self.admit():
                 raise ResearchDeferred("RESOURCE_DEFERRED")
-            if self.pending:
-                done=settle(self.pending,quotes,observed)
-                archive_window(self.root,"settled",done,observed)
-                self.history.append(compact(done))
-                self.pending=None
             rows=[market_row(s,bars.get(s,[]),quotes.get(s),boundary,observed,s in configured) for s in symbols]
             w=freeze(rows,observed,boundary,len(self.catalog),len(configured))
             if self.history and w["slot"]<=self.history[-1]["slot"]:

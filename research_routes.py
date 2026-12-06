@@ -193,7 +193,12 @@ def register_research(app, state_dir, read_json, same_origin):
             from crypto_archive_evidence import history_report_from_archive
             archive_history=history_report_from_archive(root,time.time(),
                 memory_ok=lambda:export_memory_status(reserve_mb=128)['allowed'])
+            from adaptive_v7 import report as adaptive_report
+            adaptive=adaptive_report(root,time.time(),
+                may_archive=disk_budget(root,refresh=True).get('telemetry_allowed') is True,
+                memory_ok=lambda:export_memory_status(reserve_mb=128)['allowed'])
             data = {'paper': True, 'mode': 'RESEARCH_ONLY', 'auto_promotion': False,
+                    'adaptive_v7':adaptive,
                     'independent_market_archive':archive_history,
                     'decision_evidence': evidence,
                     'updated_at': datetime.now(timezone.utc).isoformat(), 'symbols': reports,
@@ -202,6 +207,9 @@ def register_research(app, state_dir, read_json, same_origin):
                     'edge_diagnostics': edge_diagnostics(root), 'calibration_review': calibration_review(root),
                     'storage_budget': disk_budget(root, refresh=True)}
             raw = json.dumps(data, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+            if len(raw.encode()) > 256 * 1024:
+                data['adaptive_v7']={'state':'REPORT_SIZE_DEFERRED','order_authority':False,'auto_promotion':False}
+                raw=json.dumps(data,ensure_ascii=False,separators=(',', ':'),allow_nan=False)
             if len(raw.encode()) > 256 * 1024 and 'recorded_plan_paths' in evidence:
                 # The optional report must not prevent the original research
                 # or model archive from being published within its bound.
@@ -231,6 +239,9 @@ def register_research(app, state_dir, read_json, same_origin):
             print('PAPER_ARCHIVE_EVIDENCE '+json.dumps({k:archive_history.get(k) for k in
                 ('state','source','requested_days','span_days','coverage_days','common_slots',
                  'dataset_sha256','validation_passed','error_type')},sort_keys=True),flush=True)
+            print('TRADING_V7_EVIDENCE '+json.dumps({k:adaptive.get(k) for k in
+                ('version','state','evidence','periods_utc','validation_passed','test_passed',
+                 'activation_ready','order_authority','error_type')},sort_keys=True),flush=True)
             print('PAPER_RESEARCH_STORAGE_MODE ' + data['storage_mode'], flush=True)
             print('PAPER_DECISION_EVIDENCE ' + json.dumps({
                 'state':evidence.get('state'), 'recorded_rows':evidence.get('recorded_rows'),
