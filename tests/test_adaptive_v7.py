@@ -149,6 +149,65 @@ class AdaptiveTests(unittest.TestCase):
             released=read_evidence(root,TEST_END)
             self.assertEqual(released["record_count"],1)
 
+    def test_pretrial_fit_uses_measured_history_immediately_without_freeze(self):
+        with tempfile.TemporaryDirectory() as root:
+            at=START-2*PERIOD+5
+            a,b=pair(at)
+            archive_window(root,"frozen",a,at)
+            archive_window(root,"settled",b,at+PERIOD)
+            result=report(root,at+PERIOD+121,may_archive=True)
+            pre=result["preliminary"]
+            self.assertEqual(pre["state"],"PRELIMINARY_FIT")
+            self.assertEqual(pre["windows"],1)
+            self.assertEqual(pre["eligible_measured"],3)
+            self.assertEqual(pre["eligible_regimes"]["UP"]["slots"],1)
+            self.assertFalse(pre["eligible_regimes"]["UP"]["supported"])
+            self.assertFalse(pre["order_authority"])
+            self.assertFalse(pre["auto_promotion"])
+            self.assertIsNone(result["model"])
+            self.assertIsNone(result["test"])
+            from adaptive_v7 import load_model
+            self.assertIsNone(load_model(root))
+
+    def test_preliminary_learns_from_rejected_but_not_stablecoin_or_pending(self):
+        with tempfile.TemporaryDirectory() as root:
+            at=START-3*PERIOD+5
+            bad=candidate("AAVE/USD",at,False)
+            bad["eligible"]=False
+            bad["state"]="WIDE_SPREAD"
+            stable=candidate("USDC/USD",at,False)
+            stable["eligible"]=False
+            stable["state"]="STABLECOIN_CONTEXT"
+            rows=[candidate("BTC/USD",at),bad,stable]
+            a=freeze(rows,at,int(at//60)*60,3,1)
+            b=settle(a,{r["symbol"]:raw_quote(at+PERIOD,102.) for r in rows},at+PERIOD)
+            archive_window(root,"frozen",a,at)
+            archive_window(root,"settled",b,at+PERIOD)
+            next_at=at+PERIOD+5
+            pending,_=pair(next_at)
+            archive_window(root,"frozen",pending,next_at)
+            result=report(root,next_at+10,may_archive=False)["preliminary"]
+            self.assertEqual(result["windows"],1)
+            self.assertEqual(result["eligible_measured"],1)
+            self.assertEqual(result["rejected_measured"],1)
+            self.assertEqual(result["rejected_regimes"]["UP"]["measured"],1)
+            self.assertFalse(result["rejected_regimes"]["UP"]["supported"])
+            self.assertFalse(result["order_authority"])
+
+    def test_preliminary_is_not_used_for_frozen_calendar_model(self):
+        with tempfile.TemporaryDirectory() as root:
+            at=START-2*PERIOD+5
+            a,b=pair(at)
+            archive_window(root,"frozen",a,at)
+            archive_window(root,"settled",b,at+PERIOD)
+            pre=report(root,START+1,may_archive=True)["preliminary"]
+            self.assertEqual(pre["eligible_measured"],3)
+            frozen=report(root,TRAIN_END+1,may_archive=True)
+            self.assertEqual(frozen["model"]["train_windows"],0)
+            self.assertEqual(frozen["model"]["regimes"],{})
+            self.assertIsNone(frozen["preliminary"])
+            self.assertFalse(frozen["activation_ready"])
+
     def test_missing_archive_permission_never_freezes_model(self):
         with tempfile.TemporaryDirectory() as root:
             r=report(root,TRAIN_END+5,may_archive=False)
