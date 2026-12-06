@@ -223,9 +223,11 @@ def preliminary_fit(windows,now,invalid=0):
     """
     if now>=TRAIN_END:
         raise ValueError("preliminary_period_closed")
+    # An immutable settled mark is final at its actual settlement time.
+    # Only a still-unpaired observation must wait through the grace period.
     mature=[w for w in windows if OBS_START<=w["observed_at"]<TRAIN_END
-            and w["due_at"]+EXIT_GRACE<=now
-            and (w["settled_at"] is None or w["settled_at"]<=now)]
+            and ((w["settled_at"] is not None and w["due_at"]<=w["settled_at"]<=now)
+                 or (w["settled_at"] is None and w["due_at"]+EXIT_GRACE<=now))]
     eligible=estimate_regimes(mature,lambda r:r["eligible"],allow_support=False)
     rejected=estimate_regimes(mature,lambda r:not r["eligible"] and r["input_complete"]
                               and r["symbol"] not in STABLECOINS,allow_support=False)
