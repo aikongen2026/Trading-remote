@@ -189,16 +189,11 @@ def read_evidence(root,now,*,until=TEST_END,memory_ok=lambda:True,time_budget=10
     return result
 
 
-def fit_regimes(windows):
-    """Fit empirical net payoff from all research-eligible opportunities.
-
-    The existing learner weights time slots, not correlated symbol rows.
-    Missing marks remain in the denominator; unknown/unsupported regimes
-    cannot select a trade in this research policy.
-    """
+def estimate_regimes(windows, include, *, allow_support):
+    """Existing empirical learner, with explicit cohort and support policy."""
     inputs=[];counts=Counter();measured=Counter()
     for w in windows:
-        rows=[r for r in w["rows"] if r["eligible"]]
+        rows=[r for r in w["rows"] if include(r)]
         inputs.append({"slot":w["slot"],"rows":rows})
         for r in rows:
             regime=r["f"]["regime"]
@@ -210,8 +205,42 @@ def fit_regimes(windows):
                                   "stress_mean_bps":None,"supported":False})
         coverage=100*measured[regime]/total
         g.update(opportunities=total,measured=measured[regime],coverage_pct=round(coverage,2))
-        g["supported"]=bool(g["supported"] and coverage>=80.)
+        g["supported"]=bool(allow_support and g["supported"] and coverage>=80.)
     return model
+
+
+def fit_regimes(windows):
+    """Formal train-only fit; identical eligibility and support requirements."""
+    return estimate_regimes(windows,lambda r:r["eligible"],allow_support=True)
+
+
+def preliminary_fit(windows,now,invalid=0):
+    """Exploratory fit on already matured pretrial and training observations.
+
+    Never used by the fixed-calendar model, validation, test or execution.
+    Rejected observations with real quote/feature evidence are a separate
+    descriptive cohort, not candidates that passed the eligibility checks.
+    """
+    if now>=TRAIN_END:
+        raise ValueError("preliminary_period_closed")
+    mature=[w for w in windows if OBS_START<=w["observed_at"]<TRAIN_END
+            and w["due_at"]+EXIT_GRACE<=now
+            and (w["settled_at"] is None or w["settled_at"]<=now)]
+    eligible=estimate_regimes(mature,lambda r:r["eligible"],allow_support=False)
+    rejected=estimate_regimes(mature,lambda r:not r["eligible"] and r["input_complete"]
+                              and r["symbol"] not in STABLECOINS,allow_support=False)
+    def totals(groups):
+        return sum(g["measured"] for g in groups.values())
+    em,rm=totals(eligible),totals(rejected)
+    state=("PARTIAL_EVIDENCE" if invalid else
+           "PRELIMINARY_FIT" if em+rm else "NO_MEASURABLE_OUTCOMES")
+    return {"state":state,"asof":iso(now),"windows":len(mature),
+            "pretrial_windows":sum(w["observed_at"]<START for w in mature),
+            "eligible_measured":em,"rejected_measured":rm,
+            "eligible_regimes":eligible,"rejected_regimes":rejected,
+            "invalid_records":invalid,"order_authority":False,"auto_promotion":False,
+            "note":"Exploratory net quote mark estimates; both cohorts unsupported for promotion. "
+                   "Pretrial observations are not included in the independent frozen model."}
 
 
 def evaluate(windows,model,start,end,frozen_at):
@@ -293,7 +322,7 @@ def report(root,now,*,may_archive,memory_ok=lambda:True):
             "periods_utc":{"train":[iso(START),iso(TRAIN_END)],
                            "validation":[iso(TRAIN_END),iso(VALIDATION_END)],
                            "test":[iso(VALIDATION_END),iso(TEST_END)]},
-            "model":None,"validation":None,"test":None,
+            "model":None,"validation":None,"test":None,"preliminary":None,
             "note":"Empirical 30m bid/ask scenarios, not fills or target/stop probabilities. Existing fees/slippage and extra 25bp stress. No operational model change."}
     try:
         if not memory_ok():
@@ -317,6 +346,9 @@ def report(root,now,*,may_archive,memory_ok=lambda:True):
                                   train_eligible=sum(r["eligible"] for w in train for r in w["rows"]),
                                   train_measured=sum(r["eligible"] and r["net"] is not None for w in train for r in w["rows"]))
         if now<TRAIN_END:
+            if not memory_ok():
+                return {**result,"state":"MEMORY_DEFERRED"}
+            result["preliminary"]=preliminary_fit(windows,now,data["invalid"])
             return result
         evidence_ids=[[w["source_digest"],w["outcome_digest"]] for w in train]
         train_hash=hashlib.sha256(json.dumps(evidence_ids,separators=(",",":")).encode()).hexdigest()

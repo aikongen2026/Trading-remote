@@ -242,6 +242,11 @@ def register_research(app, state_dir, read_json, same_origin):
             print('TRADING_V7_EVIDENCE '+json.dumps({k:adaptive.get(k) for k in
                 ('version','state','evidence','periods_utc','validation_passed','test_passed',
                  'activation_ready','order_authority','error_type')},sort_keys=True),flush=True)
+            pre=(data.get('adaptive_v7') or {}).get('preliminary')
+            if pre is not None:
+                print('TRADING_V7_PRELIMINARY_FIT '+json.dumps({k:pre.get(k) for k in
+                    ('state','asof','windows','pretrial_windows','eligible_measured','rejected_measured',
+                     'invalid_records','order_authority','auto_promotion')},sort_keys=True),flush=True)
             print('PAPER_RESEARCH_STORAGE_MODE ' + data['storage_mode'], flush=True)
             print('PAPER_DECISION_EVIDENCE ' + json.dumps({
                 'state':evidence.get('state'), 'recorded_rows':evidence.get('recorded_rows'),
