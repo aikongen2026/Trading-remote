@@ -11,7 +11,7 @@ Bruk én integrert AI og uendret operativ V6.8 som referanse. Kun PAPER/SIM, ing
 5. **Kontrollert PAPER-aktivering.** PR 100 har ingen ordreautoritet. Hold V6.8 og risikovern uendret. Før eventuell aktivering: uavhengig gjennomgang, kostnader, faktisk megleravstemming, regression, restart, rollback, samme risikorammer og eksplisitt autorisasjon der nødvendig. Ingen tvungen handel.
 
 ## Milepæler
-- PR 100 (main 73c5bdd): første avgrensede V7-forskningsmilepæl, 615 enhetstester, 12 nye, 7 premerge CI bestått. Main-kontrollene var ennå ikke ferdig verifisert ved dette kontrollpunktet. Render har startet automatisk utrulling; kjørende revisjon og første V7-rapport er ennå ikke bekreftet.
+- PR 100 (main 73c5bdd): første avgrensede V7-forskningsmilepæl, 615 enhetstester, 12 nye, 7 premerge CI bestått. Tre main-arbeidsflyter bestått (10 totalt). Render bekrefter kjørende revisjon; første V7-rapport og fersk PAPER/SIM-status må verifiseres separat.
 - Ved første ordinære ukeprogram-sluttrapport 13. desember: rapportér treningsdekning og delmilepæler, ikke påstå ferdig senere validering. Fortsett eksisterende morgen-/kveldskontroller med samme datakvalitets-, ordre-, regnskaps-, backup- og ressurskrav.
 - Verifiser faktisk periodegrense, modellfrys og senere rapporter. Ingen lovnad om lønnsomhet eller bakgrunnsarbeid; resultat krever faktiske data og faktisk kontroll.
 
