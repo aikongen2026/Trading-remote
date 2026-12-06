@@ -390,7 +390,7 @@ class CryptoUniverseResearch:
             "interval_sec":PERIOD,"order_authority":False,"auto_promotion":False,
             "catalog_count":window["catalog_count"],"configured_count":window["configured_count"],
             "scanned_count":len(rows),"fresh_quotes":sum(r["quote"] is not None for r in rows),
-            "complete_bars":sum(r["f"] is not None for r in rows),
+            "complete_bars":sum(r["f"] is not None for r in window["rows"]),
             "eligible_count":sum(r["eligible"] for r in rows),
             "extra_eligible_count":sum(r["eligible"] and not r["configured"] for r in rows),
             "completed_windows":len(self.history),
