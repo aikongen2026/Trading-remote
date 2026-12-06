@@ -11,7 +11,7 @@ Bruk én integrert AI og uendret operativ V6.8 som referanse. Kun PAPER/SIM, ing
 5. **Kontrollert PAPER-aktivering.** PR 100 har ingen ordreautoritet. Hold V6.8 og risikovern uendret. Før eventuell aktivering: uavhengig gjennomgang, kostnader, faktisk megleravstemming, regression, restart, rollback, samme risikorammer og eksplisitt autorisasjon der nødvendig. Ingen tvungen handel.
 
 ## Milepæler
-- PR 100 (main 73c5bdd): første avgrensede V7-forskningsmilepæl, 615 enhetstester, 12 nye, 7 premerge CI bestått. Tre main-arbeidsflyter bestått (10 totalt). Render bekrefter kjørende revisjon; første V7-rapport og fersk PAPER/SIM-status må verifiseres separat.
+- PR 100 (main 73c5bdd): første avgrensede V7-forskningsmilepæl, 615 enhetstester, 12 nye, 7 premerge CI bestått. Tre main-arbeidsflyter bestått (10 totalt). Render bekreftet 73c5bdd live 2026-12-06 kl. 02.33 norsk tid. Oppstartslogg bekrefter Alpaca PAPER-endepunkt og Saxo SIM; heartbeat etter deploy bekrefter kjørende motor. Første V7-rapport er ennå ikke observert; faktisk forskning og validering gjenstår.
 - Ved første ordinære ukeprogram-sluttrapport 13. desember: rapportér treningsdekning og delmilepæler, ikke påstå ferdig senere validering. Fortsett eksisterende morgen-/kveldskontroller med samme datakvalitets-, ordre-, regnskaps-, backup- og ressurskrav.
 - Verifiser faktisk periodegrense, modellfrys og senere rapporter. Ingen lovnad om lønnsomhet eller bakgrunnsarbeid; resultat krever faktiske data og faktisk kontroll.
 
