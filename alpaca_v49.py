@@ -1008,6 +1008,15 @@ class AlpacaEdgeV49:
                 kwargs["news_resolver"] = supervisor._resolve_news
                 orig_init(obj, *args, **kwargs)
                 supervisor.intelligence_instance = obj
+                # Optional data-only USD universe observer: no new order client,
+                # stream subscription, risk setting or active symbol mutation.
+                try:
+                    from crypto_universe_research import AlpacaReadSource, CryptoUniverseResearch
+                    obj.crypto_universe_research = CryptoUniverseResearch(
+                        obj.state_dir, lambda: AlpacaReadSource(obj.cfg, supervisor.budget),
+                        stopped=obj._stop.is_set)
+                except Exception as exc:
+                    print("CRYPTO_USD_RESEARCH_INIT_DEFERRED "+type(exc).__name__,flush=True)
 
             def news_score_with_stream(obj: Any, symbol: str) -> float:
                 base = sf(orig_news_score(obj, symbol))

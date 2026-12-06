@@ -142,6 +142,23 @@
       return '<div class="worldProxy"><strong>'+esc(s)+'</strong><b>'+esc(value)+' / 15 min</b><small>'+esc(reason)+'</small><small>'+(quoteFresh?'Fersk kurs':'Utdatert eller ukjent kurs')+' · spread '+(quoteFresh&&numeric(row.spread_bps)?Number(row.spread_bps).toFixed(1):'ukjent')+' bp · '+esc(localTime(row.quote_asof))+'</small></div>';
     }).join('');
     set('worldCrypto','<p>'+esc(countLabel)+' kryptopar · kursanalyse, ikke kjøpssignal.</p>'+(cards||'<p>Venter på kryptodata.</p>'),true);
+    const discovery=w.crypto_discovery||{};
+    const discoveryRows=Array.isArray(discovery.rows)?discovery.rows.slice(0,64):[];
+    const discoveryAge=elapsed(discovery.asof,m.now);
+    const discoveryFresh=discoveryAge!==null && discoveryAge<=Number(discovery.interval_sec||1800)+120 && Date.parse(discovery.asof)<=m.now;
+    const observedNum=(n,places=1)=>numeric(n)?Number(n).toFixed(places):'Ukjent';
+    const discoveryState={RESEARCH_ELIGIBLE:'Forskningskandidat',LOW_TRADE_ACTIVITY:'Lav faktisk handelsaktivitet',
+      WIDE_SPREAD:'Bred spread',TRADE_EVIDENCE_UNKNOWN:'Ukjent handelsvolum eller antall',MISSING_BARS:'Ufullstendig kursgrunnlag',MISSING_QUOTE:'Mangler fersk quote ved observasjon',STABLECOIN_CONTEXT:'Stablecoin – separat kontekst'};
+    const paired=discovery.paired_results||{};
+    const policies=['trend','range_reversal','recovery','multihorizon'];
+    const pairedText=policies.map(p=>{const wide=paired[p]||{},core=paired['core_'+p]||{};return '<small>'+esc(p)+' · utvidet: '+esc(observedNum(wide.mean_net_bps))+' bp ('+esc(wide.measured??0)+') · dagens univers: '+esc(observedNum(core.mean_net_bps))+' bp ('+esc(core.measured??0)+')</small>';}).join('<br>');
+    set('worldCryptoDiscovery','<p>'+esc(discovery.catalog_count??'?')+' USD-par i katalog · '+esc(discovery.scanned_count??0)+' undersøkt · '+esc(discovery.eligible_count??0)+' forskningskandidater. Ingen ordreautoritet. '+esc(discovery.state||'Venter')+'</p>'+
+      '<p>'+esc(discoveryFresh?'Siste observasjon '+localTime(discovery.asof):'Utdatert eller ukjent observasjon')+' · '+esc(discovery.completed_windows??0)+' avsluttede forskningsvinduer ('+esc(discovery.partial_input_windows??0)+' med deldekning). Tall er bid/ask-scenarioer, ikke handler.</p>'+
+      '<p>'+esc(discovery.paired_windows??0)+' matchede vinduer for utvidet mot dagens univers. Ingen validert strategiendring.<br>'+pairedText+'</p>'+
+      discoveryRows.map(r=>'<div class="worldProxy"><strong>'+esc(r.symbol)+' · '+(r.configured?'aktivt univers':'forskning')+'</strong><b>'+esc(discoveryState[r.state]||r.state||'Ukjent')+'</b>'+
+      '<small>Ved observasjon: spread '+esc(observedNum(r.quote?.spread_bps))+' bp · anslått tur/retur '+esc(observedNum(r.roundtrip_cost_bps))+' bp</small>'+
+      '<small>60 min: '+esc(observedNum(r.trades_60m,0))+' handler · USD '+esc(observedNum(r.turnover_usd_60m,0))+' omsatt</small>'+
+      '<small>Netto referanseutfall '+esc(observedNum(r.mean_net_mark_bps))+' bp · '+esc(r.measured??0)+' målt / '+esc(r.missing_outcomes??0)+' mangler'+(r.sample_floor_met?' · minimum utvalg nådd, ikke validert':' · utilstrekkelig utvalg')+'</small></div>').join(''),true);
     const upcoming=(w.calendar||[]).filter(e=>/^\d{4}-\d{2}-\d{2}$/.test(e.at||'')?e.at>=new Date(m.now).toISOString().slice(0,10):new Date(e.at).getTime()>=m.now-3600000).slice(0,10);
     set('worldCalendar',upcoming.map(e=>'<li><time>'+esc(localTime(e.at))+'</time><span>'+esc(e.name)+'</span></li>').join('')||'<li>Ingen kommende kalenderhendelser er tilgjengelige.</li>',true);
     set('worldDatedContext',(w.dated_context||[]).slice(0,10).map(e=>'<article class="worldEvent"><div class="worldEventMeta">'+esc(sourceNames[e.source]||e.source||'Offisiell kilde')+' · '+esc(localTime(e.published_at))+'</div><h4>'+esc(e.title||e.headline)+'</h4>'+link(e.url,'Åpne kilden')+'</article>').join('')||'<p>Ingen slike meldinger er tilgjengelige fra siste vellykkede innhenting.</p>',true);

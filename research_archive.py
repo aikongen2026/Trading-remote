@@ -15,7 +15,8 @@ NAME = "research_archive.sqlite"
 MAX_JSON = 256 * 1024
 MAX_WINDOW = 16 * 1024
 KINDS = {"model", "research_report", "supervisor", "window_frozen",
-         "window_progress", "window_settled", "legacy_log", "legacy_recovery"}
+         "window_progress", "window_settled", "legacy_log", "legacy_recovery",
+         "crypto_universe_frozen", "crypto_universe_settled"}
 SOURCES = {"crypto_research_cache", "crypto_rolling_history", "crypto_rest_backfill"}
 
 

@@ -2631,6 +2631,7 @@ HTML = r"""\n<!doctype html>
         <div id="worldProxies" class="worldProxyGrid"></div>
       </details>
       <details class="worldDetail"><summary>Krypto · egen analyse</summary><div id="worldCrypto" class="worldProxyGrid"></div></details>
+      <details class="worldDetail"><summary>Utvidet USD-kryptounivers · forskning</summary><div id="worldCryptoDiscovery" class="worldProxyGrid"></div></details>
       <details class="worldDetail"><summary>Kommende økonomiske hendelser</summary>
         <p>BLS, FOMC og EIA. Resultatkalender for selskaper er ikke tilgjengelig.</p><ul id="worldCalendar" class="worldCalendar"></ul>
       </details>
