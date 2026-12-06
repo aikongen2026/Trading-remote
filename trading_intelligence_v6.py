@@ -557,6 +557,11 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True):
             'paired_opportunities':paths.get('paired_opportunities'),'calibration_state':empirical.get('state'),
             'calibration_validation_passed':empirical.get('validation_passed') is True,
             'order_authority':False,'purpose':'research_evidence_not_fitted_features'}
+    adaptive=prior.get('adaptive_v7') or {}
+    if adaptive.get('order_authority') is False and adaptive.get('auto_promotion') is False:
+        sources['adaptive_v7']={k:adaptive.get(k) for k in
+            ('version','state','evidence','periods_utc','validation_passed','test_passed','activation_ready')}
+        sources['adaptive_v7']['purpose']='empirical_quote_regime_research_not_operational_fit'
     result={'version':VERSION,'mode':'PAPER_SHADOW_ONLY','asof':iso(now),
             'independent_market_history':independent,
             'models':models,'sources':sources,'knowledge':knowledge(reports,prior),
