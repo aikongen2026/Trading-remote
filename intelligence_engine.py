@@ -2035,6 +2035,9 @@ class IntelligenceEngine:
                 ("context", 900, self._poll_context_news),
                 ("world", WORLD_INTERVAL, self._poll_world),
                 ("crypto_context", 300, self._refresh_crypto_world))
+        discovery=getattr(self,"crypto_universe_research",None)
+        if discovery is not None and discovery.should_run(now):
+            jobs += (("crypto_discovery", 15, lambda: discovery.run(list(self.crypto_symbols))),)
         for key, interval, fn in jobs:
             if self._stop.is_set():
                 return
@@ -2049,7 +2052,7 @@ class IntelligenceEngine:
                         session.headers.update({'User-Agent':'TradingBot-Intelligence-V5.1/1.0'})
                         self._provider_local.session = session
                         task()
-                    print('NEWS_SOURCE_REFRESH '+k+' '+json.dumps({s:self.source_health.get(s) for s in ({'gdelt':['gdelt'],'sec':['sec'],'official':['fed','bls','eia'],'context':['ecb','norges_bank'],'world':list(PUBLIC_FEEDS),'crypto_context':['crypto_analysis']}[k])}),flush=True)
+                    print('NEWS_SOURCE_REFRESH '+k+' '+json.dumps({s:self.source_health.get(s) for s in ({'gdelt':['gdelt'],'sec':['sec'],'official':['fed','bls','eia'],'context':['ecb','norges_bank'],'world':list(PUBLIC_FEEDS),'crypto_context':['crypto_analysis'],'crypto_discovery':[]}[k])}),flush=True)
                 except Exception as exc:
                     print('NEWS_SOURCE_ERROR '+k+' '+type(exc).__name__,flush=True)
                 finally:
@@ -2294,7 +2297,8 @@ class IntelligenceEngine:
             return {
                 "enabled": True,
                 "version": "5.1-global-market-intelligence",
-                "world": dict(self.world),
+                "world": {**self.world, "crypto_discovery": self.crypto_universe_research.report()}
+                    if getattr(self,"crypto_universe_research",None) is not None else dict(self.world),
                 "regime_score": round(self.regime_score, 1),
                 "regime_label": self.regime_label,
                 "global_risk": round(self.global_risk, 1),

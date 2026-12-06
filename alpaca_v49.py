@@ -1008,6 +1008,11 @@ class AlpacaEdgeV49:
                 kwargs["news_resolver"] = supervisor._resolve_news
                 orig_init(obj, *args, **kwargs)
                 supervisor.intelligence_instance = obj
+                # Optional data-only USD universe observer: no new order client,
+                # stream subscription, risk setting or active symbol mutation.
+                from crypto_universe_research import AlpacaReadSource, CryptoUniverseResearch
+                obj.crypto_universe_research = CryptoUniverseResearch(
+                    obj.state_dir, lambda: AlpacaReadSource(obj.cfg, supervisor.budget))
 
             def news_score_with_stream(obj: Any, symbol: str) -> float:
                 base = sf(orig_news_score(obj, symbol))

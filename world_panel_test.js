@@ -46,3 +46,12 @@ assert.match(nodes.get('worldCrypto').innerHTML,/7 av 7/);
 assert.match(nodes.get('worldCrypto').innerHTML,/AVAXUSD/);
 assert.match(nodes.get('worldCrypto').innerHTML,/Mangler minuttbarer/);
 assert.match(nodes.get('worldCrypto').innerHTML,/Utdatert eller ukjent kurs/);
+
+
+data.world.crypto_discovery={asof:stamp,state:'OBSERVING',catalog_count:36,scanned_count:36,eligible_count:1,completed_windows:0,rows:[{symbol:'<img src=x>',configured:false,state:'LOW_TRADE_ACTIVITY',trades_60m:0,turnover_usd_60m:0,mean_net_mark_bps:null}]};
+panel.render(data,doc,now);
+assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/36 USD-par/);
+assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/Lav faktisk handelsaktivitet/);
+assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/0 handler/);
+assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/Ingen ordreautoritet/);
+assert.ok(!nodes.get('worldCryptoDiscovery').innerHTML.includes('<img'));
