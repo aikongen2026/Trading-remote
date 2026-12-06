@@ -55,3 +55,5 @@ assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/Lav faktisk handelsakt
 assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/0 handler/);
 assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/Ingen ordreautoritet/);
 assert.ok(!nodes.get('worldCryptoDiscovery').innerHTML.includes('<img'));
+
+assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/matchede vinduer/);

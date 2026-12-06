@@ -113,6 +113,65 @@ class ResearchTests(unittest.TestCase):
             self.assertEqual(len(history),1)
             self.assertEqual(history[0]["picks"],w["picks"])
 
+    def test_matched_core_comparison_requires_all_configured_inputs(self):
+        rows=[market_row(s,bars(),quote(),AT,NOW,s=="BTC/USD")
+              for s in ("BTC/USD","AAVE/USD")]
+        self.assertIn("core_trend",freeze(rows,NOW,AT,2,1)["picks"])
+        self.assertNotIn("core_trend",freeze(rows,NOW,AT,3,2)["picks"])
+
+    def test_missing_trade_evidence_is_not_eligible(self):
+        rows=bars()
+        rows[-1].pop("n")
+        r=market_row("AAVE/USD",rows,quote(),AT,NOW,False)
+        self.assertEqual(r["state"],"TRADE_EVIDENCE_UNKNOWN")
+        self.assertFalse(r["eligible"])
+
+    def test_end_to_end_scan_restart_and_settlement_is_read_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            clock=[NOW]
+            calls=[]
+            class Source:
+                def __enter__(self):
+                    return self
+                def __exit__(self,*args):
+                    pass
+                def catalog(self):
+                    calls.append("catalog")
+                    return ["AAVE/USD","BTC/USD","USDC/USD"]
+                def bars(self,symbols,boundary):
+                    calls.append("bars")
+                    out={}
+                    for s in symbols:
+                        out[s]=[{**r,"t":iso(boundary-(61-i)*60)}
+                                for i,r in enumerate(bars())]
+                    return out
+                def quotes(self,symbols):
+                    calls.append("quotes")
+                    return {s:quote(clock[0]) for s in symbols}
+            def instance():
+                return CryptoUniverseResearch(root,Source,admit=lambda:True,clock=lambda:clock[0])
+            r=instance()
+            r.run(["BTC/USD"])
+            report=r.report()
+            self.assertEqual(report["state"],"OBSERVING")
+            self.assertEqual(report["catalog_count"],3)
+            self.assertEqual(report["scanned_count"],3)
+            self.assertEqual(report["extra_eligible_count"],1)
+            self.assertFalse(report["order_authority"])
+            self.assertEqual(calls,["catalog","bars","quotes"])
+            self.assertNotIn("f",report["rows"][0])
+            clock[0]+=5
+            r=instance()
+            r.run(["BTC/USD"])
+            self.assertEqual(r.report()["state"],"RESTORED")
+            self.assertEqual(calls,["catalog","bars","quotes"])
+            clock[0]=NOW+PERIOD
+            r.run(["BTC/USD"])
+            self.assertEqual(r.report()["completed_windows"],1)
+            self.assertEqual(r.report()["paired_windows"],1)
+            self.assertEqual(len(load_history(root)[0]),1)
+            self.assertIsNotNone(load_history(root)[1])
+
     def test_read_source_refuses_live_and_unknown_paths(self):
         from types import SimpleNamespace
         class NoBudget:

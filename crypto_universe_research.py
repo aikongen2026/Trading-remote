@@ -35,6 +35,7 @@ QUOTES_URL = "https://data.alpaca.markets/v1beta3/crypto/us/latest/quotes"
 SYMBOL = re.compile(r"[A-Z0-9]{1,20}/USD\Z")
 STABLECOINS = frozenset({"USDC/USD", "USDT/USD", "USDG/USD", "DAI/USD", "PYUSD/USD", "USDP/USD", "TUSD/USD", "FDUSD/USD"})
 POLICIES = ("cash", "btc_reference", *FIXED)
+CORE_POLICIES = tuple("core_"+p for p in FIXED)
 
 
 class ResearchDeferred(RuntimeError):
@@ -108,7 +109,10 @@ def market_row(symbol, raw_bars, raw_quote, boundary, now, configured):
         except (ValueError,TypeError,AttributeError,OverflowError):
             continue
     bars=clean_bars(list(raw_by_time.values()),now=boundary,limit=61)
-    f=features(bars,boundary) if not conflict else None
+    try:
+        f=features(bars,boundary) if not conflict else None
+    except (ValueError,ArithmeticError,TypeError):
+        f=None
     if f is not None:
         row["f"]=f
         trades=[]; turnover=[]
@@ -132,6 +136,8 @@ def market_row(symbol, raw_bars, raw_quote, boundary, now, configured):
         row["state"]="MISSING_BARS"
     elif f["active15"]<8:
         row["state"]="LOW_TRADE_ACTIVITY"
+    elif row["trades_60m"] is None or row["turnover_usd_60m"] is None or row["trades_60m"]<f["active15"]:
+        row["state"]="TRADE_EVIDENCE_UNKNOWN"
     elif q["spread_bps"]>15:
         row["state"]="WIDE_SPREAD"
     else:
@@ -151,6 +157,12 @@ def freeze(rows, now, boundary, catalog_count, configured_count):
     if reference is not None and (candidates or coverage_complete):
         picks={"cash":None,"btc_reference":"BTC/USD",
                **{p:select(candidates,p,{}) for p in FIXED}}
+        # Compare the same fixed policies with and without extra candidates.
+        # Do not count a missing configured input as a core strategy skip.
+        core=[r for r in inputs if r["configured"]]
+        if configured_count>0 and len(core)==configured_count:
+            core_candidates=[r for r in core if r["eligible"]]
+            picks.update({"core_"+p:select(core_candidates,p,{}) for p in FIXED})
     return {"version":VERSION,"slot":int(now//PERIOD)*PERIOD,"observed_at":now,
             "due_at":now+PERIOD,"bar_boundary":boundary,"catalog_count":catalog_count,
             "configured_count":configured_count,"rows":rows,"picks":picks,
@@ -168,7 +180,10 @@ def settle(window, quotes, now):
         if q is not None and q["t"]<due:
             q=None
         entry=row.get("quote")
-        net=quote_net(entry["ask"],q["bid"]) if entry and q else None
+        try:
+            net=quote_net(entry["ask"],q["bid"]) if entry and q else None
+        except (ValueError,ArithmeticError,TypeError):
+            net=None
         if net is not None and not math.isfinite(net):
             net=None
         rows.append({**row,"exit_quote":q,"net":round(net,4) if net is not None else None})
@@ -260,7 +275,7 @@ class AlpacaReadSource:
         if url not in (CATALOG_URL,BARS_URL,QUOTES_URL):
             raise ResearchDeferred("READ_ONLY_ENDPOINT")
         if self.bytes>=MAX_SCAN_BYTES or not self.budget.try_before(url,reserve=20):
-            raise ResearchDeferred("API_OR_BYTE_BUDGET")
+            raise ResearchDeferred("API_OR_BYTE_BUDGET",300)
         with self.session.get(url,params=params,stream=True,timeout=(3,8),allow_redirects=False) as r:
             if r.status_code==429:
                 from corporate_backoff import retry_seconds
@@ -273,7 +288,7 @@ class AlpacaReadSource:
             for chunk in r.iter_content(32768):
                 self.bytes+=len(chunk)
                 if len(raw)+len(chunk)>MAX_RESPONSE or self.bytes>MAX_SCAN_BYTES or time.monotonic()>deadline:
-                    raise ResearchDeferred("RESPONSE_BUDGET")
+                    raise ResearchDeferred("RESPONSE_BUDGET",1800)
                 raw.extend(chunk)
             return json.loads(raw)
 
@@ -295,7 +310,7 @@ class AlpacaReadSource:
                     if s in batch and isinstance(rows,list):
                         out.setdefault(s,[]).extend(rows)
                         if len(out[s])>122:
-                            raise ResearchDeferred("BAR_ROW_BUDGET")
+                            raise ResearchDeferred("BAR_ROW_BUDGET",1800)
                 token=data.get("next_page_token")
                 if not token:
                     break
@@ -320,11 +335,12 @@ class AlpacaReadSource:
 
 class CryptoUniverseResearch:
     """One optional worker on the existing intelligence scheduler."""
-    def __init__(self,root,source_factory,*,admit=None,clock=time.time):
+    def __init__(self,root,source_factory,*,admit=None,clock=time.time,stopped=lambda:False):
         self.root=root
         self.source_factory=source_factory
         self.admit=admit or (lambda:resource_allowed(root))
         self.clock=clock
+        self.stopped=stopped
         self.catalog=[]
         self.catalog_at=0
         self.next_attempt=0
@@ -338,7 +354,7 @@ class CryptoUniverseResearch:
         return self._report
 
     def should_run(self,now):
-        return now>=self.next_attempt
+        return not self.stopped() and now>=self.next_attempt
 
     def publish(self,window,state="OBSERVING"):
         measured=defaultdict(list)
@@ -355,7 +371,13 @@ class CryptoUniverseResearch:
             samples=measured[r["symbol"]]
             days=len({t//86400 for t,_ in samples})
             mean=statistics.mean(v for _,v in samples) if samples else None
-            rows.append({**r,"measured":len(samples),"missing_outcomes":missing[r["symbol"]],
+            # Keep full inputs in the immutable archive, not in each status poll.
+            public={k:r[k] for k in ("symbol","configured","state","eligible","trades_60m",
+                    "turnover_usd_60m","roundtrip_cost_bps")}
+            public["quote"]={"spread_bps":r["quote"]["spread_bps"]} if r["quote"] else None
+            public["active15"]=(r["f"] or {}).get("active15")
+            public["return_15m_bps"]=(r["f"] or {}).get("r15")
+            rows.append({**public,"measured":len(samples),"missing_outcomes":missing[r["symbol"]],
                          "sample_days":days,"mean_net_mark_bps":round(mean,3) if mean is not None else None,
                          "stress_mean_bps":round(mean-STRESS,3) if mean is not None else None,
                          "sample_floor_met":len(samples)>=30 and days>=5 and not missing[r["symbol"]]})
@@ -363,6 +385,7 @@ class CryptoUniverseResearch:
                                -(r["stress_mean_bps"] if r["sample_floor_met"] and r["stress_mean_bps"] is not None else -1e6),
                                -(r["turnover_usd_60m"] or 0),
                                r["roundtrip_cost_bps"] if r["roundtrip_cost_bps"] is not None else 1e6,r["symbol"]))
+        paired=[w for w in self.history if all(p in w["picks"] for p in CORE_POLICIES)]
         self._report={"version":VERSION,"state":state,"asof":iso(window["observed_at"]),
             "interval_sec":PERIOD,"order_authority":False,"auto_promotion":False,
             "catalog_count":window["catalog_count"],"configured_count":window["configured_count"],
@@ -372,7 +395,9 @@ class CryptoUniverseResearch:
             "extra_eligible_count":sum(r["eligible"] and not r["configured"] for r in rows),
             "completed_windows":len(self.history),
             "partial_input_windows":sum(not w["coverage_complete"] for w in self.history),
-            "results":compare(self.history,POLICIES),"rows":rows,
+            "results":compare(self.history,POLICIES),
+            "paired_windows":len(paired),"paired_results":compare(paired,(*FIXED,*CORE_POLICIES)),
+            "rows":rows,
             "note":"Observed 30m bid/ask marks, two 25bp taker fees, 4bp slippage scenario, extra 25bp stress. "
                    "Matched available inputs; not fills or validated expected returns. No automatic promotion."}
 
@@ -383,9 +408,11 @@ class CryptoUniverseResearch:
         self.next_attempt=now+60
         acquired=False
         try:
-            if not self.admit() or not HEAVY_WORK_LOCK.acquire(blocking=False):
+            if not HEAVY_WORK_LOCK.acquire(blocking=False):
                 raise ResearchDeferred("RESOURCE_DEFERRED")
             acquired=True
+            if not self.admit() or self.stopped():
+                raise ResearchDeferred("RESOURCE_DEFERRED")
             if not self.restored:
                 hist,self.pending=load_history(self.root)
                 self.history.extend(hist)
@@ -407,6 +434,10 @@ class CryptoUniverseResearch:
                     r["symbol"] for r in (self.pending or {}).get("rows",[]) if r["symbol"] in self.catalog))
                 quotes=source.quotes(quote_symbols)
                 observed=self.clock()
+            if self.stopped():
+                return
+            if not self.admit():
+                raise ResearchDeferred("RESOURCE_DEFERRED")
             if self.pending:
                 done=settle(self.pending,quotes,observed)
                 archive_window(self.root,"settled",done,observed)
