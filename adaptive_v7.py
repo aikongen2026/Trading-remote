@@ -28,6 +28,13 @@ VALIDATION_END = TRAIN_END+7*86400
 TEST_END = VALIDATION_END+7*86400
 OBS_START = START-86400
 MODEL_KIND = "adaptive_v7_model"
+# One explicitly authorized four-hour pretrial pilot. Never restart it
+# automatically on a later date or repeat it when the service restarts.
+SHADOW_ID = "adaptive-v7-shadow-20261206"
+SHADOW_START = int(datetime(2026,12,6,2,20,tzinfo=timezone.utc).timestamp())
+SHADOW_LAST_START = int(datetime(2026,12,6,4,0,tzinfo=timezone.utc).timestamp())
+SHADOW_DURATION = 4*3600
+SHADOW_POLICIES = ("v7_shadow","shadow_core_reference","shadow_wide_reference","shadow_cash")
 MAX_WINDOWS = 1100
 REGIMES = frozenset({"ILLIQUID","UP","DOWN","RECOVERY","RANGE","MIXED"})
 POLICIES = ("cash","btc_reference","learned","core_learned",*FIXED,
@@ -243,6 +250,114 @@ def preliminary_fit(windows,now,invalid=0):
             "invalid_records":invalid,"order_authority":False,"auto_promotion":False,
             "note":"Exploratory net quote mark estimates; both cohorts unsupported for promotion. "
                    "Pretrial observations are not included in the independent frozen model."}
+
+
+def load_shadow_trial(root):
+    if not (Path(root)/NAME).exists():
+        return None
+    with connection(root,timeout=.15,read_only=True) as db:
+        rows=db.execute("SELECT digest,substr(payload,1,16385),observed_at FROM records WHERE kind=? AND record_key=? LIMIT 2",
+                        (MODEL_KIND,SHADOW_ID)).fetchall()
+    if not rows:
+        return None
+    if len(rows)!=1:
+        raise ValueError("shadow_duplicate")
+    digest,raw,at=rows[0]
+    if len(raw)>16384 or hashlib.sha256(raw).hexdigest()!=digest:
+        raise ValueError("shadow_integrity")
+    t=json.loads(raw)
+    if (t.get("id")!=SHADOW_ID or t.get("started_at")!=at
+            or not SHADOW_START<=at<=SHADOW_LAST_START
+            or t.get("ends_at")!=at+SHADOW_DURATION
+            or t.get("order_authority") is not False or t.get("auto_promotion") is not False
+            or not isinstance(t.get("regimes"),dict)):
+        raise ValueError("shadow_protocol")
+    return t
+
+
+def open_shadow_trial(root,now,memory_ok=lambda:True):
+    """Freeze the exploratory candidate once, BEFORE any trial observation.
+
+    Called under the existing resource admission and heavy-work lock.
+    Uses only matured, validated quote-archive inputs from before this pilot;
+    the formal calendar model never loads this distinct record key.
+    """
+    existing=load_shadow_trial(root)
+    if existing is not None:
+        if existing["started_at"]>now:
+            raise ValueError("shadow_clock")
+        return existing
+    if not SHADOW_START<=now<=SHADOW_LAST_START:
+        return None
+    data=read_evidence(root,now,until=TRAIN_END,memory_ok=memory_ok)
+    old=[w for w in data["windows"] if w["observed_at"]<now and
+         ((w["settled_at"] is not None and w["settled_at"]<=now) or
+          (w["settled_at"] is None and w["due_at"]+EXIT_GRACE<=now))]
+    digest=hashlib.sha256(json.dumps([[w["source_digest"],w["outcome_digest"]] for w in old],
+                                      separators=(",",":")).encode()).hexdigest()
+    t={"id":SHADOW_ID,"started_at":now,"ends_at":now+SHADOW_DURATION,
+       "regimes":fit_regimes(old) if not data["invalid"] else {},
+       "fit_windows":len(old),"fit_eligible_measured":sum(r["eligible"] and r["net"] is not None
+           for w in old for r in w["rows"]),"invalid_records":data["invalid"],"input_sha256":digest,
+       "order_authority":False,"auto_promotion":False}
+    if not memory_ok():
+        raise RuntimeError("shadow_memory_deferred")
+    append(root,MODEL_KIND,SHADOW_ID,t,immutable=True,timeout=.15,now=now)
+    return t
+
+
+def add_shadow_picks(window,trial):
+    """One equal-notional 30m scenario per policy; no order or sizing calls."""
+    if trial is None:
+        return
+    now=window["observed_at"]
+    if not (trial["started_at"]<=now and window["due_at"]+EXIT_GRACE<=trial["ends_at"]):
+        return
+    if trial.get("order_authority") is not False or trial.get("auto_promotion") is not False:
+        raise ValueError("shadow_authority")
+    # Validate the frozen source before computing the research choices.
+    checked_pair(window,None,now,None,now)
+    inputs=[r for r in window["rows"] if r["f"] is not None and r["quote"] is not None]
+    core=[r for r in inputs if r["configured"]]
+    state="PARTIAL_INPUT"
+    if (len(window["rows"])==window["catalog_count"] and len(inputs)>=.8*window["catalog_count"]
+            and len(core)==window["configured_count"] and core
+            and any(r["symbol"]=="BTC/USD" for r in inputs)):
+        candidates=[r for r in inputs if r["eligible"]]
+        core_candidates=[r for r in core if r["eligible"]]
+        pick=select(candidates,"learned",trial["regimes"])
+        window["picks"].update(v7_shadow=pick,shadow_core_reference=select(core_candidates,"multihorizon",{}),
+                               shadow_wide_reference=select(candidates,"multihorizon",{}),shadow_cash=None)
+        state="SELECTED" if pick is not None else "NO_SUPPORTED_REGIME" if candidates else "NO_ELIGIBLE_INPUT"
+    window["shadow_trial"]={"id":SHADOW_ID,"state":state,"started_at":trial["started_at"],
+                             "ends_at":trial["ends_at"],"order_authority":False,"auto_promotion":False}
+
+
+def shadow_summary(history,pending,trial,now):
+    if trial is None:
+        return None
+    def belongs(w):
+        s=w.get("shadow_trial") or {}
+        return (s.get("id")==SHADOW_ID and s.get("started_at")==trial["started_at"]
+                and s.get("ends_at")==trial["ends_at"] and s.get("order_authority") is False
+                and s.get("auto_promotion") is False)
+    closed=[w for w in history if belongs(w)]
+    open_window=pending if pending is not None and belongs(pending) else None
+    common=[w for w in closed if all(p in w["picks"] for p in SHADOW_POLICIES)]
+    states=Counter(w["shadow_trial"]["state"] for w in closed)
+    return {"id":SHADOW_ID,"state":"FINISHED" if now>=trial["ends_at"] and open_window is None
+            else "SETTLING" if now>=trial["ends_at"] else "RUNNING",
+            "started_at":iso(trial["started_at"]),"ends_at":iso(trial["ends_at"]),
+            "asof":iso(now),"fit_windows":trial["fit_windows"],
+            "fit_eligible_measured":trial["fit_eligible_measured"],
+            "fit_supported_regimes":sum(bool(g.get("supported")) for g in trial["regimes"].values()),
+            "invalid_records":trial["invalid_records"],"completed_windows":len(closed),
+            "paired_windows":len(common),"partial_windows":len(closed)-len(common),
+            "decision_states":dict(states),"pending":open_window is not None,
+            "pending_state":open_window["shadow_trial"]["state"] if open_window else None,
+            "pending_v7_pick":open_window["picks"].get("v7_shadow") if open_window else None,
+            "results":compare(common,SHADOW_POLICIES),"order_authority":False,"auto_promotion":False,
+            "note":"Equal-notional 30m bid/ask marks, not fills. Core and expanded multihorizon are fixed policy references, not the actual V6.8 portfolio. Insufficient samples do not establish superiority."}
 
 
 def evaluate(windows,model,start,end,frozen_at):
