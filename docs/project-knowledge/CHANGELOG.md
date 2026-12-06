@@ -17,7 +17,7 @@ Utfyllende historikk: [sammenflettede PR-er](https://github.com/aikongen2026/Tra
 | 2026-12-05 | Konfigurasjon | SEC-kontakt konfigurert uten kodeendring; vellykket innhenting observert. |
 | 2026-12-05 | Dokumentasjon | Opprettet vedlikeholdt overleveringsområde på egen branch; ikke deployet. |
 
-| 2026-12-06 | [98](https://github.com/aikongen2026/Trading-remote/pull/98) | Autoritativ åpen ordreliste, konservativ stopdekning og nøytral informasjonsvisning for registrerte manuelle stopordrer. Fire reproduserte feil før rettelse; 14 målrettede og 588 ordinære tester bestått, 13 CI-arbeidsflyter bestått. Main 25733d9. Render startet automatisk utrulling av 25733d9; live-bekreftelse og fersk oppstarts-/meglerlogg gjenstår. Ingen ordre-, eierskaps- eller risikoendring. |
+| 2026-12-06 | [98](https://github.com/aikongen2026/Trading-remote/pull/98) | Autoritativ åpen ordreliste, konservativ stopdekning og nøytral informasjonsvisning for registrerte manuelle stopordrer. Fire reproduserte feil før rettelse; 14 målrettede og 588 ordinære tester bestått, 13 CI-arbeidsflyter bestått. Main 25733d9. Render bekreftet 25733d9 som live 2026-12-06 kl. 00.53 norsk tid. Oppstartslogg bekrefter Alpaca PAPER-endepunkt; senere driftslogger bekrefter Saxo SIM, korrekt stopdekning rapportert med ny diagnostikk og kjørende motor. Direkte innlogget UI og uavhengig megleravstemming er ikke verifisert. Ingen ordre-, eierskaps- eller risikoendring. |
 
 Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og verifisert resultat. Ikke erstatt historikken. Ingen private logger eller telemetri.
 
