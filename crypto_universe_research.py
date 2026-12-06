@@ -205,6 +205,7 @@ def archive_window(root, phase, window, now):
 def compact(window):
     return {"slot":window["slot"],"observed_at":window["observed_at"],
             "coverage_complete":window["coverage_complete"],"picks":window["picks"],
+            "shadow_trial":window.get("shadow_trial"),
             "rows":[{"symbol":r["symbol"],"eligible":r["eligible"],"net":r.get("net")} for r in window["rows"]]}
 
 
@@ -346,6 +347,7 @@ class CryptoUniverseResearch:
         self.next_attempt=0
         self.restored=False
         self.pending=None
+        self.shadow_trial=None
         self.history=deque(maxlen=CAPACITY)
         self._report={"version":VERSION,"state":"WAITING","order_authority":False,"auto_promotion":False,
                       "interval_sec":PERIOD,"catalog_count":None,"rows":[]}
@@ -400,6 +402,18 @@ class CryptoUniverseResearch:
             "rows":rows,
             "note":"Observed 30m bid/ask marks, two 25bp taker fees, 4bp slippage scenario, extra 25bp stress. "
                    "Matched available inputs; not fills or validated expected returns. No automatic promotion."}
+        self.publish_shadow()
+
+    def publish_shadow(self):
+        if self.shadow_trial is None:
+            return
+        try:
+            from adaptive_v7 import shadow_summary
+            summary=shadow_summary(self.history,self.pending,self.shadow_trial,self.clock())
+            self._report={**self._report,"v7_shadow":summary}
+            print("TRADING_V7_SHADOW "+json.dumps(summary,sort_keys=True,allow_nan=False),flush=True)
+        except Exception as exc:
+            print("TRADING_V7_SHADOW_DEFERRED "+type(exc).__name__,flush=True)
 
     def run(self,configured):
         now=self.clock()
@@ -417,6 +431,12 @@ class CryptoUniverseResearch:
                 hist,self.pending=load_history(self.root)
                 self.history.extend(hist)
                 self.restored=True
+                # Restore an already frozen trial on restart; never reopen it.
+                try:
+                    from adaptive_v7 import load_shadow_trial
+                    self.shadow_trial=load_shadow_trial(self.root)
+                except Exception as exc:
+                    print("TRADING_V7_SHADOW_DEFERRED "+type(exc).__name__,flush=True)
                 if self.pending:
                     self.publish(self.pending,"RESTORED")
             if self.pending and now<self.pending["due_at"]:
@@ -442,6 +462,17 @@ class CryptoUniverseResearch:
                 self.history.append(compact(done))
                 self.pending=None
                 self.publish(done,"SETTLED")
+            # The pilot uses only the already admitted shared worker, with no
+            # extra market requests. An optional pilot failure cannot disable
+            # the underlying market research or the operative trading engine.
+            if self.shadow_trial is None:
+                try:
+                    from adaptive_v7 import open_shadow_trial, SHADOW_START, SHADOW_LAST_START
+                    at=self.clock()
+                    if SHADOW_START<=at<=SHADOW_LAST_START:
+                        self.shadow_trial=open_shadow_trial(self.root,at,memory_ok=self.admit)
+                except Exception as exc:
+                    print("TRADING_V7_SHADOW_DEFERRED "+type(exc).__name__,flush=True)
             with self.source_factory() as source:
                 if not self.catalog or now-self.catalog_at>=CATALOG_INTERVAL:
                     self.catalog=source.catalog()
@@ -460,11 +491,17 @@ class CryptoUniverseResearch:
             if self.history and w["slot"]<=self.history[-1]["slot"]:
                 self.next_attempt=(self.history[-1]["slot"]+PERIOD)
                 return
+            if self.shadow_trial is not None:
+                try:
+                    from adaptive_v7 import add_shadow_picks
+                    add_shadow_picks(w,self.shadow_trial)
+                except Exception as exc:
+                    print("TRADING_V7_SHADOW_DEFERRED "+type(exc).__name__,flush=True)
             archive_window(self.root,"frozen",w,observed)
             self.pending=w
             self.next_attempt=w["due_at"]
             self.publish(w)
-            print("CRYPTO_USD_RESEARCH "+json.dumps({k:v for k,v in self._report.items() if k not in ("rows","results","note")},sort_keys=True),flush=True)
+            print("CRYPTO_USD_RESEARCH "+json.dumps({k:v for k,v in self._report.items() if k not in ("rows","results","note","v7_shadow")},sort_keys=True),flush=True)
         except ResearchDeferred as exc:
             self.next_attempt=self.clock()+exc.retry
             self._report={**self._report,"state":exc.reason}
