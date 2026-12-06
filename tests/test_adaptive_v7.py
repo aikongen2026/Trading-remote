@@ -208,6 +208,60 @@ class AdaptiveTests(unittest.TestCase):
             self.assertIsNone(frozen["preliminary"])
             self.assertFalse(frozen["activation_ready"])
 
+    def test_shadow_trial_is_immutable_and_expires_without_restart(self):
+        from adaptive_v7 import open_shadow_trial, SHADOW_START, SHADOW_LAST_START, SHADOW_DURATION
+        with tempfile.TemporaryDirectory() as root:
+            now=SHADOW_START+10
+            at=now-2*PERIOD
+            a,b=pair(at)
+            archive_window(root,"frozen",a,at)
+            archive_window(root,"settled",b,at+PERIOD)
+            trial=open_shadow_trial(root,now)
+            self.assertEqual(trial["started_at"],now)
+            self.assertEqual(trial["ends_at"],now+SHADOW_DURATION)
+            self.assertFalse(trial["order_authority"])
+            self.assertFalse(trial["auto_promotion"])
+            self.assertIsNone(trial["regimes"].get("UP",{}).get("supported") or None)
+            at=now+5
+            a,b=pair(at)
+            archive_window(root,"frozen",a,at)
+            archive_window(root,"settled",b,at+PERIOD)
+            self.assertEqual(open_shadow_trial(root,at+PERIOD+1),trial)
+            self.assertEqual(open_shadow_trial(root,trial["ends_at"]+1),trial)
+        with tempfile.TemporaryDirectory() as root:
+            self.assertIsNone(open_shadow_trial(root,SHADOW_LAST_START+1))
+
+    def test_shadow_picks_frozen_and_same_inputs_no_support_no_trade(self):
+        from adaptive_v7 import add_shadow_picks, SHADOW_START, SHADOW_DURATION
+        now=SHADOW_START+5
+        trial={"started_at":now,"ends_at":now+SHADOW_DURATION,
+               "regimes":{},"order_authority":False,"auto_promotion":False}
+        a,b=pair(now+5)
+        add_shadow_picks(a,trial)
+        self.assertEqual(a["shadow_trial"]["state"],"NO_SUPPORTED_REGIME")
+        self.assertIn("v7_shadow",a["picks"])
+        self.assertIsNone(a["picks"]["v7_shadow"])
+        self.assertEqual(a["picks"]["shadow_core_reference"],"BTC/USD")
+        self.assertFalse(a["shadow_trial"]["order_authority"])
+        done=settle(a,{r["symbol"]:raw_quote(a["due_at"],80.) for r in a["rows"]},a["due_at"])
+        self.assertEqual(done["picks"],a["picks"])
+        self.assertEqual(done["shadow_trial"],a["shadow_trial"])
+        later,_=pair(trial["ends_at"]-PERIOD+1)
+        add_shadow_picks(later,trial)
+        self.assertNotIn("v7_shadow",later["picks"])
+
+    def test_shadow_missing_input_is_not_a_cash_decision(self):
+        from adaptive_v7 import add_shadow_picks, SHADOW_START, SHADOW_DURATION
+        now=SHADOW_START+5
+        trial={"started_at":now,"ends_at":now+SHADOW_DURATION,"regimes":{},
+               "order_authority":False,"auto_promotion":False}
+        a,_=pair(now+5)
+        a["rows"][0]["quote"]=None
+        add_shadow_picks(a,trial)
+        self.assertEqual(a["shadow_trial"]["state"],"PARTIAL_INPUT")
+        self.assertNotIn("v7_shadow",a["picks"])
+        self.assertNotIn("shadow_core_reference",a["picks"])
+
     def test_missing_archive_permission_never_freezes_model(self):
         with tempfile.TemporaryDirectory() as root:
             r=report(root,TRAIN_END+5,may_archive=False)
