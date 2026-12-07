@@ -557,6 +557,18 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True):
             'paired_opportunities':paths.get('paired_opportunities'),'calibration_state':empirical.get('state'),
             'calibration_validation_passed':empirical.get('validation_passed') is True,
             'order_authority':False,'purpose':'research_evidence_not_fitted_features'}
+    stock_paths=(prior.get('decision_evidence') or {}).get('recorded_stock_plan_paths') or {}
+    if (stock_paths.get('schema')=='recorded_stock_plan_paths_v1'
+            and stock_paths.get('market')=='STOCK' and stock_paths.get('feed')=='iex'
+            and stock_paths.get('order_authority') is False and stock_paths.get('auto_promotion') is False):
+        empirical=stock_paths.get('empirical') or {}
+        sources['recorded_stock_plan_paths']={'state':stock_paths.get('state'),
+            'opportunities':stock_paths.get('opportunities'),
+            'paired_opportunities':stock_paths.get('paired_opportunities'),
+            'journal_sample_complete':stock_paths.get('journal_sample_complete') is True,
+            'calibration_state':empirical.get('state'),
+            'calibration_validation_passed':empirical.get('validation_passed') is True,
+            'order_authority':False,'purpose':'research_evidence_not_fitted_features'}
     adaptive=prior.get('adaptive_v7') or {}
     if adaptive.get('order_authority') is False and adaptive.get('auto_promotion') is False:
         sources['adaptive_v7']={k:adaptive.get(k) for k in
