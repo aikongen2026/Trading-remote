@@ -53,7 +53,14 @@
     if (/CONTACT_REQUIRED|CONFIG_REQUIRED|CONFIGURATION_REQUIRED/.test(status+' '+state)) {
       level='warn'; label='Mangler kontaktoppsett – må konfigureres';
     } else if (/DEGRADED|ERR|FAILED|UNAVAILABLE/.test(status+' '+state)) {
-      level='warn'; label=d.http_status?'Kilden svarte HTTP '+d.http_status:/Timeout/.test(status+' '+d.error)?'Kilden svarte ikke i tide':'Kilde utilgjengelig';
+      level='warn';
+      const coverage=status.match(/QUOTE_COVERAGE:(\d+)\/(\d+)/);
+      if (coverage) label='Ferske kurser: '+coverage[1]+' av '+coverage[2]+' – delvis dekning';
+      else if (Number(d.http_status)===403 || /(?:^|:)403(?:$|:)/.test(status)) label='Tilgang avvist (403)';
+      else if (Number(d.http_status)===429 || /(?:^|:)429(?:$|:)/.test(status)) label='Kvotegrense (429) – venter';
+      else if (/Timeout/.test(status+' '+d.error)) label='Kilden svarte ikke i tide';
+      else if (d.error_code) label=/BUDGET/.test(d.error_code)?'Svar overskred ressursgrensen':'Kildeformat eller innhold ikke godkjent';
+      else label=d.http_status?'Kilden svarte HTTP '+d.http_status:'Kilde utilgjengelig';
     } else if (state==='NO_RECENT_ITEMS') {
       level='neutral'; label='Svar mottatt – ingen ferske saker';
     } else if (state==='EMPTY') {
@@ -100,9 +107,9 @@
     const m=model(intelligence,now), w=m.w;
     const set=(id,content,html=false)=>{const el=doc.getElementById(id);if(el)el[html?'innerHTML':'textContent']=content;};
     const status=doc.getElementById('worldStatus');
-    if (status) status.className='worldNotice '+(m.stale?'worldWarn':m.issues.length?'worldPartial':'');
+    if (status) status.className='worldNotice '+(m.stale?'worldWarn':(m.issues.length||w.market_fresh===false)?'worldPartial':'');
     set('worldStatus',(m.stale?'Analysen venter eller er forsinket. ':'Siste analyse ')+localTime(w.asof)+
-      ' · '+ageText(m.age)+' siden · planlagt hvert '+Math.round(m.interval/60)+' minutt. Tidspunkter vises i norsk tid.');
+      ' · '+ageText(m.age)+' siden · planlagt hvert '+Math.round(m.interval/60)+' minutt. Tidspunkter vises i norsk tid.'+(w.market_fresh===false?' Markedskurser er utdaterte eller ufullstendige. Nyhetsinnhenting og kursdekning kontrolleres separat.':''));
     const confirmed=m.coverage.corroborated_events ?? m.events.filter(e=>e.corroborated).length;
     set('worldCoverage','<div class="worldMetric"><span>Relevante hendelser</span><b>'+esc(m.relevant)+'</b></div>'+
       '<div class="worldMetric"><span>Hendelser med flere opphav</span><b>'+esc(confirmed)+'</b></div>'+
@@ -125,7 +132,7 @@
       const d=s.diagnostics;
       const windowLabel=numeric(d.fresh_window_days)?d.fresh_window_days+' kalenderdager':(d.fresh_window_hours??48)+' t';
       let counts=numeric(d.fetched_items)?d.fetched_items+' lest / '+(d.fresh_items??'?')+' innen '+windowLabel+' / '+(d.accepted_items??0)+' nye':'Antall ikke rapportert';
-      return '<div class="worldSource"><div><strong>'+esc(s.name)+'</strong><span class="worldSourceState '+(s.level==='warn'?'worldNegative':'')+'">'+esc(s.label)+'</span></div><div>'+esc(counts)+'<br><small>Sist lyktes: '+esc(localTime(d.last_success_at))+' · nyeste sak: '+esc(localTime(d.latest_published_at))+'</small>'+(d.next_retry_at?'<br><small>Neste forsøk tidligst '+esc(localTime(d.next_retry_at))+'</small>':'')+'<details class="worldRaw"><summary>Teknisk status</summary>'+esc(s.raw)+'</details></div></div>';
+      return '<div class="worldSource"><div><strong>'+esc(s.name)+'</strong><span class="worldSourceState '+(s.level==='warn'?'worldNegative':'')+'">'+esc(s.label)+'</span></div><div>'+esc(counts)+'<br><small>Sist lyktes: '+esc(localTime(d.last_success_at))+' · nyeste sak: '+esc(localTime(d.latest_published_at))+'</small>'+(d.next_retry_at?'<br><small>Neste forsøk tidligst '+esc(localTime(d.next_retry_at))+'</small>':'')+'<details class="worldRaw"><summary>Teknisk status</summary>'+esc(s.raw)+(d.error_code?' · '+esc(d.error_code):'')+(d.transport?' · '+esc(d.transport):'')+'</details></div></div>';
     }).join(''),true);
     set('worldSourceSummary','Kildestatus · '+m.sources.length+' datakilder · '+m.issues.length+' trenger oppfølging');
     set('worldProxies',Object.entries(w.proxies||{}).map(([symbol,p])=>'<div class="worldProxy"><strong>'+esc(symbol)+' · '+esc(p.underlying)+'</strong><b>'+esc(percent(p.return))+'</b><small>Fond som følger markedet (ETF) · '+esc(periodLabel(p))+' · '+esc(localTime(p.asof))+'</small><small>'+esc(p.data_label)+'</small></div>').join(''),true);
