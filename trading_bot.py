@@ -1890,6 +1890,7 @@ def main() -> None:
     soft_exit_since: Dict[str, Tuple[str, float]] = {}
     last_decision_snapshot_ts = 0.0
     last_heartbeat_ts = 0.0
+    v7_decision_status = {'state':'STARTING','order_authority':False,'activation_ready':False}
     research = ResearchWorker(capacity=256)
     cycle_id = 0
 
@@ -3824,6 +3825,18 @@ def main() -> None:
                                    "reason": "PRESENTATION_" + type(exc).__name__}
 
             mark_phase("telemetry_enqueue")
+            # Read the existing bounded model slot independently of pilot opt-in.
+            # No separate worker, trial, broker request or order authority.
+            pilot_status=ai_stock.status(time.time())
+            if time.monotonic()-last_heartbeat_ts>=60:
+                try:
+                    from v7_decision_adapter import read_live_decisions
+                    v7_decision_status=read_live_decisions(
+                        STATE_DIR,symbols_state,time.time(),control,
+                        paper=cfg.paper is True and str(cfg.trading_base).rstrip('/')=='https://paper-api.alpaca.markets')
+                except Exception as exc:
+                    v7_decision_status={'state':'UNAVAILABLE','error_type':type(exc).__name__,
+                                        'order_authority':False,'activation_ready':False}
             out = {
                 "cycle_id": cycle_id,
                 "phase_seconds": phases,
@@ -3853,7 +3866,8 @@ def main() -> None:
                 "symbol_pnl": symbol_pnl_meta,
                 "risk_blocked": risk_blocked,
                 "intelligence": intelligence.summary() if intelligence_enabled else {"enabled": False},
-                "paper_ai_stock_pilot":ai_stock.status(time.time()),
+                "paper_ai_stock_pilot":pilot_status,
+                "v7_decision_adapter":v7_decision_status,
                 "independent_market_learning":market_learning.report(),
                 "profit_engine": {
                     "enabled": bool(profit_engine_enabled),
@@ -3959,6 +3973,7 @@ def main() -> None:
                 print("CRYPTO_ENTRY_AUDIT "+json.dumps(crypto_entry_audit(symbols_state),
                     allow_nan=False,separators=(",",":")),flush=True)
                 print("PAPER_AI_STOCK_PILOT " + json.dumps(out["paper_ai_stock_pilot"]),flush=True)
+                print("TRADING_V7_DECISION_ADAPTER "+json.dumps(v7_decision_status,allow_nan=False,sort_keys=True),flush=True)
                 print("REST_QUOTE_REUSE "+json.dumps(out["market_data"]["quote_rest_reuse"],sort_keys=True),flush=True)
                 print("SYMBOL_PNL_STATUS " + json.dumps(symbol_pnl_meta), flush=True)
                 _learning=out["independent_market_learning"]
