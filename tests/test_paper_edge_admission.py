@@ -83,7 +83,14 @@ class PaperEdgeAdmissionTests(unittest.TestCase):
         tree=ast.parse(source)
         calls=[x for x in ast.walk(tree) if isinstance(x,ast.Call) and isinstance(x.func,ast.Attribute) and x.func.attr=="plan" and any(k.arg=="paper_research" for k in x.keywords)]
         self.assertEqual(len(calls),2)
-        self.assertIn("paper_stock_research_selection(analysis_rows)",source)
+        self.assertEqual({k.value.value for call in calls for k in call.keywords
+                          if k.arg=="market" and isinstance(k.value,ast.Constant)}, {"STOCK","CRYPTO"})
+        self.assertTrue(all(isinstance(call.func.value,ast.Name) and call.func.value.id=="v7_policy" for call in calls))
+        self.assertIn("v7_policy.select_stock_research(analysis_rows)",source)
+        from v7_policy_coordinator import V7PolicyCoordinator
+        import inspect
+        self.assertIn("paper_stock_research_selection(rows)",inspect.getsource(V7PolicyCoordinator.select_stock_research))
+        self.assertIn("self.profit_engine.plan(market=market, **kwargs)",inspect.getsource(V7PolicyCoordinator.plan))
 
     def test_dashboard_intrinsic_layout_and_controls(self):
         source=(ROOT/"control_server.py").read_text(encoding="utf-8")
