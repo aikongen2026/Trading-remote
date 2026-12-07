@@ -105,3 +105,23 @@ class ExactV7HistoryTests(unittest.TestCase):
             self.assertFalse(complete)
             self.assertEqual(groups['ENTRY'],[])
             self.assertEqual(coverage['ENTRY_selected'],0)
+
+    def test_new_archive_reader_requests_one_refit_without_changing_schedule(self):
+        from unittest.mock import patch
+        from ai_training_worker import tick
+        from trading_intelligence_v6 import VERSION,MODEL_FILE
+        from stock_learning_universe import PLAN
+        from v7_plan_learning import SCHEMA,PATH_READER
+        with tempfile.TemporaryDirectory() as root:
+            root=Path(root)
+            (root/'status.json').write_text(json.dumps({'paper':True,'auth_ok':True,
+                'last_update':iso(NOW),'market_chart_universe':{'stock_symbols':['GLD']}}))
+            old={'version':VERSION,'asof':iso(NOW-60),'trained_models':1,
+                 'sources':{'stock':{'sampling_plan':PLAN},
+                            'v7_plan_learning':{'schema':SCHEMA}}}
+            (root/MODEL_FILE).write_text(json.dumps(old))
+            with patch('ai_training_worker.disk_budget',return_value={'small_research_allowed':False}):
+                self.assertEqual(tick(root,NOW)['state'],'STORAGE_DEFERRED')
+                old['sources']['v7_plan_learning']['path_reader']=PATH_READER
+                (root/MODEL_FILE).write_text(json.dumps(old))
+                self.assertEqual(tick(root,NOW)['state'],'CURRENT')
