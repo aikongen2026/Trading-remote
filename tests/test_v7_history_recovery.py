@@ -117,3 +117,31 @@ class HistoryRecoveryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fetch_alpaca_window(cfg,'iex','GLD',int(AT),3)
             self.assertEqual(req.call_count,1)
+
+    def test_recovery_reports_exact_reason_without_weakening_label_gate(self):
+        scenarios=('empty','gap','zero_volume','conflict')
+        for reason in scenarios:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as root:
+                path=init(root)
+                rows=[row(AT+i*60) for i in range(3)]
+                store(path,'GLD','iex',[rows[0]])
+                response={
+                    'empty':[],
+                    'gap':rows[:2],
+                    'zero_volume':[rows[0],dict(rows[1],v=0.),rows[2]],
+                    'conflict':[row(AT,101.),rows[1],rows[2]],
+                }[reason]
+                calls=[]
+                for phase in ('provider','cached'):
+                    recovery=Recovery(root,NOW,lambda *args:(calls.append(args) or response))
+                    groups={'STOCK':{'ENTRY':[],'EXIT':[]}}
+                    coverage={'STOCK':Counter()}
+                    stock_paths(root,{('STOCK','GLD'):[candidate()]},NOW,
+                        groups['STOCK'],coverage['STOCK'],recovery=recovery)
+                    with patch('resource_policy.disk_budget',return_value={'telemetry_allowed':True}), \
+                         patch('render_usage_guard.read_usage',return_value={'policy':'NORMAL'}):
+                        recovery.apply(groups,coverage)
+                    self.assertEqual(coverage['STOCK']['ENTRY_missing'],1)
+                    self.assertFalse(groups['STOCK']['ENTRY'])
+                    self.assertEqual(recovery.counts[phase+'_reject_'+reason],1)
+                self.assertEqual(len(calls),1)
