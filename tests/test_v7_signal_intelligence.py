@@ -40,3 +40,61 @@ class SignalResearchTests(unittest.TestCase):
         report=paired_comparison([base['ENTRY']],pairs['ENTRY'],('x',)*len(base['ENTRY'][1]),'plan_net')
         self.assertEqual(report['common_samples'],1)
         self.assertFalse(report['order_authority'])
+
+
+class ForwardShadowTests(unittest.TestCase):
+    def test_freeze_forecast_before_future_and_settle_only_after_horizon(self):
+        from v7_forward_shadow import forecast, settle
+        from v7_historical_replay import FEATURES,REPLAY_SCHEMA
+        from trading_intelligence_v6 import VERSION,iso
+        n=len(FEATURES)
+        data={'version':VERSION,'asof':iso(AT-1),'mode':'PAPER_SHADOW_ONLY',
+              'order_authority':False,'auto_promotion':False,'model_id':'0123456789abcdef',
+              'models':{'v7_replay_entry_crypto':{'state':'TRAINED_SHADOW',
+                'cohort':REPLAY_SCHEMA,'features':list(FEATURES),'order_authority':False,
+                'auto_promotion':False,'model':{'means':[0.]*n,'scales':[1.]*n,
+                    'weights':[0.]*n,'bias':2.}}}}
+        rows=minute_bars(AT)
+        obs=AT+65
+        a=forecast(rows,AT,'CRYPTO','ENTRY','BTC/USD',data,obs)
+        b=forecast(minute_bars(AT,-1),AT,'CRYPTO','ENTRY','BTC/USD',data,obs)
+        self.assertEqual(a,b)
+        self.assertEqual(a['proposal'],'BUY_REHEARSAL')
+        self.assertGreater(a['forward_start'],obs)
+        self.assertFalse(a['order_authority'])
+        self.assertIsNone(settle(a,rows,a['due']-1))
+        tail=[dict(r,t=r['t']+300) for r in rows if r['t']>=AT]
+        actual=settle(a,tail,a['due']+120)
+        self.assertEqual(actual['state'],'SETTLED')
+        self.assertFalse(actual['order_authority'])
+        self.assertEqual(settle(a,tail[:-1],a['due']+120)['state'],'MISSING_PATH')
+        data['order_authority']=True
+        self.assertIsNone(forecast(rows,AT,'CRYPTO','ENTRY','BTC/USD',data,obs))
+
+    def test_exit_requires_surviving_hypothetical_position(self):
+        from v7_forward_shadow import forecast
+        from v7_historical_replay import EXIT_FEATURES,REPLAY_SCHEMA
+        from trading_intelligence_v6 import VERSION,iso
+        n=len(EXIT_FEATURES)
+        data={'version':VERSION,'asof':iso(AT-1),'mode':'PAPER_SHADOW_ONLY',
+              'order_authority':False,'auto_promotion':False,'model_id':'0123456789abcdef',
+              'models':{'v7_replay_exit_crypto':{'state':'TRAINED_SHADOW',
+                'cohort':REPLAY_SCHEMA,'features':list(EXIT_FEATURES),'order_authority':False,
+                'auto_promotion':False,'model':{'means':[0.]*n,'scales':[1.]*n,
+                    'weights':[0.]*n,'bias':2.}}}}
+        at=AT+900
+        rows=minute_bars(AT)
+        a=forecast(rows,at,'CRYPTO','EXIT','BTC/USD',data,at+65)
+        self.assertEqual(a['proposal'],'SELL_REHEARSAL')
+        self.assertIsNotNone(a['held'])
+        rows[65]['l']=98.
+        self.assertIsNone(forecast(rows,at,'CRYPTO','EXIT','BTC/USD',data,at+65))
+
+    def test_scheduler_scope_is_paper_and_storage_guarded(self):
+        from v7_forward_shadow import tick
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(tick(root,now=AT,paper=False)['state'],'PAPER_REQUIRED')
+            self.assertEqual(tick(root,now=AT,paper=True)['state'],'PAPER_STATUS_UNAVAILABLE')
+            self.assertEqual(list(Path(root).iterdir()),[])
