@@ -354,9 +354,98 @@ def label_symbol(candidates,bars,groups,coverage):
         groups[kind].append((t,x,result['net_bps'],result['outcome']))
 
 
+# Version only the historical path reader, not the locked evaluation protocol.
+PATH_READER = 'indexed_exact_utc_windows_v1'
+
+
+def label_archived_symbol(db, symbols, feed, candidates, now, groups, coverage,
+                          *, deadline, memory_ok=lambda:True):
+    """Read the whole preselected path, independent of its price outcome.
+
+    The archive primary key starts with (symbol, ts). UTC minute prefixes
+    bound indexed reads and accept the recorded +00:00 and Z spellings.
+    No cross-feed backfill, ambiguous duplicate or partial-window label.
+    At most four rows per minute per alias; an overflow is unknown.
+    """
+    from trading_intelligence_v6 import epoch,iso
+    from paper_research import clean_bars
+    if feed not in ('iex','crypto') or not 1<=len(symbols)<=2:
+        raise ValueError('invalid_archive_source')
+    for candidate in candidates:
+        if time.monotonic()>=deadline or not memory_ok():
+            return False
+        _t,at,kind,_x,g,_cost,held=candidate
+        n=held['minutes'] if held else g['minutes']
+        if type(n) is not int or not 1<=n<=MAX_MINUTES:
+            coverage[kind+'_selected']+=1
+            coverage[kind+'_missing']+=1
+            continue
+        end=at+n*60
+        lower,upper=iso(at)[:17],iso(end)[:17]
+        index={};invalid=False
+        for symbol in symbols:
+            if time.monotonic()>=deadline or not memory_ok():
+                return False
+            rows=db.execute(
+                "SELECT ts,substr(payload,1,2048) FROM bars "
+                "WHERE symbol=? AND ts>=? AND ts<? AND feed=? "
+                "ORDER BY ts LIMIT ?",
+                (symbol,lower,upper,feed,4*n+1)).fetchall()
+            if len(rows)>4*n:
+                invalid=True
+            for raw_ts,payload in rows:
+                try:
+                    bar=json.loads(payload)
+                    t=epoch(raw_ts)
+                    if (not isinstance(bar,dict) or t is None or not at<=t<end
+                            or t%60 or epoch(bar.get('t',bar.get('timestamp')))!=t):
+                        invalid=True
+                        continue
+                    clean=clean_bars([bar],now=now,limit=1)
+                    if len(clean)!=1 or clean[0]['t']!=t:
+                        invalid=True
+                        continue
+                    value=clean[0]
+                    if t in index and index[t]!=value:
+                        invalid=True
+                    index[t]=value
+                except (ValueError,TypeError,OverflowError):
+                    invalid=True
+        if time.monotonic()>=deadline or not memory_ok():
+            return False
+        label_symbol([candidate],[] if invalid else list(index.values()),groups,coverage)
+    return True
+
+
+def stock_paths(root,candidates,now,groups,coverage,*,memory_ok=lambda:True,time_budget=8.):
+    """Only existing selected stock windows; independent bounded read budget."""
+    from trading_intelligence_v6 import readonly
+    path=Path(root)/'runtime_audit.sqlite'
+    deadline=time.monotonic()+max(0.,min(8.,float(time_budget)))
+    selected=[(symbol,rows) for (market,symbol),rows in candidates.items()
+              if market=='STOCK' and rows]
+    meta={'partial':False,'symbols_with_candidates':len(selected),'symbols_read':0}
+    if not selected:
+        return meta
+    if not path.is_file():
+        meta['partial']=True
+        return meta
+    try:
+        with closing(readonly(path,deadline)) as db:
+            for symbol,rows in selected:
+                if not label_archived_symbol(db,(symbol,),'iex',rows,now,groups,coverage,
+                                             deadline=deadline,memory_ok=memory_ok):
+                    meta['partial']=True
+                    break
+                meta['symbols_read']+=1
+    except (sqlite3.Error,OSError,ValueError,TypeError,OverflowError) as exc:
+        meta.update(partial=True,error_type=type(exc).__name__)
+    return meta
+
+
 def crypto_paths(root,candidates,now,history,groups,coverage,*,memory_ok=lambda:True,time_budget=8.):
-    """Read each existing crypto pair separately; unknown paths remain missing."""
-    from trading_intelligence_v6 import readonly,epoch
+    """Read exact selected windows, keeping the original source separation."""
+    from trading_intelligence_v6 import readonly
     from paper_research import clean_bars,RESEARCH_BARS
     from market_learning import UNIVERSE
     path=Path(root)/'runtime_audit.sqlite'
@@ -372,39 +461,37 @@ def crypto_paths(root,candidates,now,history,groups,coverage,*,memory_ok=lambda:
         if time.monotonic()>=deadline or not memory_ok():
             meta['partial']=True
             continue
-        raw=[]
+        archived=False
         if path.is_file():
             try:
                 with closing(readonly(path,deadline)) as db:
-                    for i,r in enumerate(db.execute(
-                        "SELECT ts,substr(payload,1,2048) AS payload FROM bars "
-                        "WHERE symbol IN (?,?) AND feed='crypto' ORDER BY ts DESC LIMIT 4800",
-                        (pair,symbol))):
-                        if i%512==0 and (time.monotonic()>=deadline or not memory_ok()):
+                    aliases=(pair,symbol) if pair!=symbol else (pair,)
+                    # If the archive has this source, use it even when the
+                    # selected window is missing. Do not choose a later
+                    # rolling source according to the observed outcome.
+                    archived=any(db.execute(
+                        "SELECT 1 FROM bars WHERE symbol=? AND feed='crypto' LIMIT 1",
+                        (alias,)).fetchone() is not None for alias in aliases)
+                    if archived:
+                        meta['audit_symbols']+=1
+                        complete=label_archived_symbol(db,aliases,'crypto',rows,now,groups,coverage,
+                                                       deadline=deadline,memory_ok=memory_ok)
+                        if not complete:
                             meta['partial']=True
-                            break
-                        try:
-                            bar=json.loads(r['payload'])
-                            if isinstance(bar,dict) and epoch(bar.get('t',bar.get('timestamp')))==epoch(r['ts']):
-                                raw.append(bar)
-                        except (ValueError,TypeError,OverflowError):
                             continue
-            except (sqlite3.Error,OSError,ValueError):
+            except (sqlite3.Error,OSError,ValueError,TypeError,OverflowError):
                 meta['partial']=True
-        if meta['partial'] and (time.monotonic()>=deadline or not memory_ok()):
+                continue
+        if time.monotonic()>=deadline or not memory_ok():
+            meta['partial']=True
             continue
-        # Never merge incompatible origins or silently fill gaps. If there
-        # are archived bars use only those; rolling core history is an
-        # explicitly weaker retrospective source when no audit exists.
-        if raw:
-            bars=clean_bars(raw,now=now,limit=4800)
-            meta['audit_symbols']+=1
-        elif history.get(pair):
-            bars=clean_bars(history[pair],now=now,limit=RESEARCH_BARS)
-            meta['rolling_history_symbols']+=1
-        else:
-            bars=[]
-            meta['missing_symbols']+=1
-        label_symbol(rows,bars,groups,coverage)
+        if not archived:
+            if history.get(pair):
+                bars=clean_bars(history[pair],now=now,limit=RESEARCH_BARS)
+                meta['rolling_history_symbols']+=1
+            else:
+                bars=[]
+                meta['missing_symbols']+=1
+            label_symbol(rows,bars,groups,coverage)
         meta['symbols_read']+=1
     return meta

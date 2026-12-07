@@ -433,7 +433,18 @@ def stock_samples(root,now,time_budget=45,memory_ok=lambda:True,stock_selection=
     stock_symbols,universe_meta=stock_selection if stock_selection is not None else universe(root,now,STOCKS)
     meta={'source':'runtime_audit.sqlite/IEX','state':'UNAVAILABLE','symbols':{},'partial':False,'cost_assumption_bps':12,**universe_meta}
     out=[]
-    if not path.is_file(): return out,meta
+    def read_v7_paths():
+        if v7_sink is not None:
+            from v7_plan_learning import stock_paths
+            allowed=set(stock_symbols)
+            selected={k:rows for k,rows in v7_sink['candidates'].items()
+                      if k[0]=='STOCK' and k[1] in allowed}
+            paths=stock_paths(root,selected,now,v7_sink['groups']['STOCK'],
+                              v7_sink['coverage']['STOCK'],memory_ok=memory_ok)
+            v7_sink.setdefault('metadata',{})['stock_paths']=paths
+    if not path.is_file():
+        read_v7_paths()
+        return out,meta
     started=time.monotonic()
     deadline=started+time_budget
     meta['time_budget_sec']=time_budget
@@ -466,10 +477,6 @@ def stock_samples(root,now,time_budget=45,memory_ok=lambda:True,stock_selection=
                     dt=datetime.fromtimestamp(b['t'],zone)
                     if dt.weekday()<5 and 570<=dt.hour*60+dt.minute<960:
                         regular.append(b)
-                if v7_sink is not None:
-                    from v7_plan_learning import label_symbol
-                    label_symbol(v7_sink['candidates'].get(('STOCK',symbol),()),regular,
-                                 v7_sink['groups']['STOCK'],v7_sink['coverage']['STOCK'])
                 rows,counts=candle_examples(regular,12.)
                 out.extend(rows)
                 meta['symbols'][symbol]={'bars':len(regular),**counts}
@@ -481,6 +488,7 @@ def stock_samples(root,now,time_budget=45,memory_ok=lambda:True,stock_selection=
     if meta['partial'] and meta['state']=='SAMPLED': meta['state']='PARTIAL'
     meta['elapsed_sec']=round(max(0.,time.monotonic()-started),3)
     meta['note']='Current stock/ETF universe, one symbol at a time. IEX regular-hours contiguous paths only; historical revisions and corporate actions not independently verified.'
+    read_v7_paths()
     return out,meta
 
 
@@ -563,7 +571,7 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
     now=time.time() if now is None else now
     models={};sources={}
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
-    from v7_plan_learning import SCHEMA,STOCK_FEATURES,CRYPTO_FEATURES,PLAN_FEATURES,EXIT_FEATURES,crypto_paths
+    from v7_plan_learning import SCHEMA,PATH_READER,STOCK_FEATURES,CRYPTO_FEATURES,PLAN_FEATURES,EXIT_FEATURES,crypto_paths
     v7={'candidates':{},'metadata':{'schema':SCHEMA,'state':'UNAVAILABLE','partial':True,
             'selected':0,'order_authority':False,'auto_promotion':False},
         'groups':{m:{'ENTRY':[],'EXIT':[]} for m in ('STOCK','CRYPTO')},
@@ -612,7 +620,9 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
     crypto_meta=crypto_paths(root,v7['candidates'],now,history,v7['groups']['CRYPTO'],
                             v7['coverage']['CRYPTO'],memory_ok=memory_ok)
     v7meta=v7['metadata']
+    v7meta['path_reader']=PATH_READER
     v7meta['partial'] = (v7meta.get('partial') is not False or sources['stock'].get('partial') is not False
+                         or (v7meta.get('stock_paths') or {}).get('partial') is not False
                          or crypto_meta['partial'])
     v7meta['crypto_paths']=crypto_meta
     v7meta['coverage']={}

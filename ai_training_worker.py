@@ -129,7 +129,10 @@ def tick(state_dir, now=None):
     # A new training input schema requires one new fit immediately; later
     # discovery rotations must not trigger an expensive fit every five minutes.
     plan_changed=bool(symbols and (old.get('sources') or {}).get('stock',{}).get('sampling_plan')!=PLAN)
-    current=current and not plan_changed
+    from v7_plan_learning import SCHEMA, PATH_READER
+    old_v7=(old.get('sources') or {}).get('v7_plan_learning') or {}
+    v7_path_changed=old_v7.get('schema')==SCHEMA and old_v7.get('path_reader')!=PATH_READER
+    current=current and not plan_changed and not v7_path_changed
     budget=disk_budget(root,refresh=True)
     if current:
         if budget.get('telemetry_allowed') is True:
@@ -150,7 +153,7 @@ def tick(state_dir, now=None):
         memory_ok=TrainingAdmission(root)
         if not memory_ok():
             return {'state':'MEMORY_DEFERRED','stage':'before_history',
-                    'stock_plan_changed':plan_changed}
+                    'stock_plan_changed':plan_changed,'v7_path_changed':v7_path_changed}
         history=load_long_history(root)
         live=load_candles(root)
         for s in SYMBOLS:
