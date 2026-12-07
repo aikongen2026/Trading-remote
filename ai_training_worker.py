@@ -125,7 +125,7 @@ def tick(state_dir, now=None):
             or updated is None or not -2<=now-updated<=90):
         return {'state':'PAPER_STATUS_UNAVAILABLE'}
     from stock_learning_universe import PLAN, universe
-    symbols,universe_meta=universe(root,now)
+    symbols,universe_meta=universe(root,now,status=status)
     # A new training input schema requires one new fit immediately; later
     # discovery rotations must not trigger an expensive fit every five minutes.
     plan_changed=bool(symbols and (old.get('sources') or {}).get('stock',{}).get('sampling_plan')!=PLAN)
@@ -159,7 +159,8 @@ def tick(state_dir, now=None):
         if not memory_ok():
             return {'state':'MEMORY_DEFERRED','stage':'after_history'}
         prior=read_json(root/'paper_research_results.json')
-        result=train(root,history,prior.get('symbols') or {},prior,now=now,memory_ok=memory_ok)
+        result=train(root,history,prior.get('symbols') or {},prior,now=now,memory_ok=memory_ok,
+                     stock_selection=(symbols,universe_meta) if symbols else None)
         raw=json.dumps(result,sort_keys=True,allow_nan=False,separators=(',',':')).encode()
         if len(raw)>64*1024:
             return {'state':'SIZE_DEFERRED'}
