@@ -23,3 +23,5 @@ Eksakt PAPER/SIM-endpoint og kontokontroll. Ekstern Alpaca-kobling kan være beg
 - `alpaca_v49.EndpointBudgets`: documented provider-origin scopes, physical attempts through `AlpacaRest._req`, optional reserve preflights.
 - `treasury_source.parse_usgs_feed` + `intelligence_engine` + world panel: official bounded date-only context fallback, precise degraded-source and market-freshness labels.
 
+- PR 107: `world_market_context.py` and `AlpacaRest.delayed_context_bars`: one reserved historical SIP request per existing world refresh when current ETF measurements are lacking. Separate display-only context; original quote/market reaction gates remain unchanged. `IntelligenceEngine.refresh_crypto_context` reuses engine quotes in a separate display cache. Calendar and publication check times are shown explicitly.
+

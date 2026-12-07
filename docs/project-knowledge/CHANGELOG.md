@@ -32,6 +32,8 @@ Utfyllende historikk: [sammenflettede PR-er](https://github.com/aikongen2026/Tra
 | 2026-12-07 | [105](https://github.com/aikongen2026/Trading-remote/pull/105) | Provider quota separation and physical REST attempt counting; 642 tests / 14 workflows. Main 9a2fb31, Render live 14.05. Discovery API-budget pause cleared before regular session; full scan not yet verified. |
 | 2026-12-07 | [106](https://github.com/aikongen2026/Trading-remote/pull/106) | Official USGS fallback and accurate source-status labels; 645 tests / 11 workflows. Main 3667f5f, Render live 14.09. USGS, GDELT and Saxo provider problems still observed. No new order authority. |
 
+| 2026-12-07 | [107](https://github.com/aikongen2026/Trading-remote/pull/107) | Read-only delayed SIP ETF context, existing crypto quote reuse, calendar and official-date diagnostics. 652 tests / 14 CI workflows. Main 68ae37a, Render live 14.28. Actual initial data recovery observed. No order-authority or risk change. |
+
 Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og verifisert resultat. Ikke erstatt historikken. Ingen private logger eller telemetri.
 
 2026-12-05/06: Added a stable continuity skill and a GitHub marketplace source on the documentation branch. Source created only; actual workspace import, installation and synchronization must be confirmed separately. No runtime or strategy change.

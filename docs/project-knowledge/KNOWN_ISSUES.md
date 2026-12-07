@@ -28,3 +28,5 @@ Ingen åpne saker gir tillatelse til å svekke risiko eller publisere private da
 
 See main docs TRAINING_CACHE_HEADROOM.md, FLAT_QUOTE_REST_REUSE.md, ALPACA_QUOTA_SCOPES.md, WORLD_SOURCE_DIAGNOSTICS.md.
 
+- PR 107: separate SIP display context, current vs delayed vs historical, verified in the initial production refresh; ensure delayed context never enters execution, event-route gates or labels. Retain true as-of times. Treasury successful check and unchanged publication are not a failed feed. USGS/GDELT and Saxo denial still need actual provider resolution. Verify regular-session data and candidate-to-fill chain when the exchange is open. The owner has explicitly requested V7 PAPER takeover; the actual missing stock/crypto operational model paths and insufficient compatible validation are not solved by a UI flag.
+
