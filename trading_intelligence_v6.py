@@ -238,7 +238,7 @@ def crypto_snapshot_rows(path,now,*,time_budget=4,memory_ok=lambda:True):
     return rows,meta
 
 
-def journal_samples(root,now,time_budget=12,memory_ok=lambda:True,stock_selection=None,*,stock_time_budget=None):
+def journal_samples(root,now,time_budget=12,memory_ok=lambda:True,stock_selection=None,*,stock_time_budget=None,v7_sink=None):
     """Sample ID windows and a separate bounded crypto cohort, without outcome selection."""
     path=Path(root)/'learning_v3.sqlite'
     groups={'STOCK':[],'CRYPTO':[],'CRYPTO_TECH':[],'STOCK_TECH':[],'STOCK_EXIT':[],'CRYPTO_EXIT':[]}
@@ -357,6 +357,12 @@ def journal_samples(root,now,time_budget=12,memory_ok=lambda:True,stock_selectio
                 c.update('missing_'+k for k in absent)
             continue
         ordered.append((t,r['id'],m,symbol,x,cost,r))
+    if v7_sink is not None:
+        from v7_plan_learning import candidate_samples
+        candidates,v7_meta=candidate_samples(root,ordered,now,memory_ok=memory_ok,
+            stock_symbols=stock_symbols if stock_symbols else None)
+        v7_meta['partial'] = v7_meta['partial'] or meta['partial']
+        v7_sink.update(candidates=candidates,metadata=v7_meta)
     last={}
     for t,_id,m,symbol,x,cost,r in sorted(ordered,key=lambda x:(x[0],x[1])):
         key=(m,symbol)
@@ -419,7 +425,7 @@ def candle_examples(bars,cost):
     return out,dict(counts)
 
 
-def stock_samples(root,now,time_budget=45,memory_ok=lambda:True,stock_selection=None):
+def stock_samples(root,now,time_budget=45,memory_ok=lambda:True,stock_selection=None,*,v7_sink=None):
     from paper_research import clean_bars
     from zoneinfo import ZoneInfo
     path=Path(root)/'runtime_audit.sqlite'
@@ -439,14 +445,16 @@ def stock_samples(root,now,time_budget=45,memory_ok=lambda:True,stock_selection=
                     meta['partial']=True
                     break
                 raw=[]
-                for i,row in enumerate(db.execute("""SELECT substr(payload,1,2048) FROM bars
+                for i,row in enumerate(db.execute("""SELECT ts,substr(payload,1,2048) FROM bars
                          WHERE symbol=? AND feed='iex' ORDER BY ts DESC LIMIT 4800""",(symbol,))):
                     if i%512==0 and (time.monotonic()>deadline or not memory_ok()):
                         meta['partial']=True
                         break
                     try:
-                        b=json.loads(row[0])
-                        if isinstance(b,dict): raw.append(b)
+                        b=json.loads(row[1])
+                        if (isinstance(b,dict) and epoch(b.get('t',b.get('timestamp'))) is not None
+                                and epoch(b.get('t',b.get('timestamp')))==epoch(row[0])):
+                            raw.append(b)
                     except (ValueError,TypeError): pass
                 if meta['partial'] or time.monotonic()>deadline:
                     meta['partial']=True
@@ -458,6 +466,10 @@ def stock_samples(root,now,time_budget=45,memory_ok=lambda:True,stock_selection=
                     dt=datetime.fromtimestamp(b['t'],zone)
                     if dt.weekday()<5 and 570<=dt.hour*60+dt.minute<960:
                         regular.append(b)
+                if v7_sink is not None:
+                    from v7_plan_learning import label_symbol
+                    label_symbol(v7_sink['candidates'].get(('STOCK',symbol),()),regular,
+                                 v7_sink['groups']['STOCK'],v7_sink['coverage']['STOCK'])
                 rows,counts=candle_examples(regular,12.)
                 out.extend(rows)
                 meta['symbols'][symbol]={'bars':len(regular),**counts}
@@ -501,7 +513,7 @@ def fit(rows,features,target='net_mark'):
                embargoed=len(rows)-len(dev)-len(hold))
     if (len(dev)<policy['minimum_development'] or len(hold)<policy['minimum_holdout'] or
             days(dev)<policy['minimum_development_days'] or days(hold)<policy['minimum_holdout_days']): return out
-    label=lambda r:int(r[2]>0) if target in ('net_mark','exit_mark') else int(r[3]=='TARGET')
+    label=lambda r:int(r[2]>0) if target in ('net_mark','exit_mark','plan_net','exit_advantage') else int(r[3]=='TARGET')
     y=[label(r) for r in dev];h=[label(r) for r in hold]
     if min(sum(y),len(y)-sum(y))<10 or min(sum(h),len(h)-sum(h))<5: return out
     d=len(features);means=[stats.mean(r[1][j] for r in dev) for j in range(d)]
@@ -528,8 +540,10 @@ def fit(rows,features,target='net_mark'):
                high_score_cost_stress_bps={str(extra):round(stats.mean(selected)-extra,3) if selected else None
                                            for extra in policy['cost_stress_bps']},
                note='Exploratory rolling holdout; no prospective validation or execution-profit claim.')
-    if target in ('net_mark','exit_mark'):
+    if target in ('net_mark','exit_mark','plan_net','exit_advantage'):
         out['payoff_validation']=payoff_evaluate(dev,hold,p,model)
+        if target in ('plan_net','exit_advantage'):
+            out['payoff_validation']['note']='Chronological price-path scenarios with recorded geometry and costs; not fills or independent promotion evidence.'
         out['feature_support']=feature_audit(dev,hold,model,features)
     if tuple(features)==JFEATURES and target=='net_mark':
         out['strategy_comparison']=historic(hold,p)
@@ -549,7 +563,13 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
     now=time.time() if now is None else now
     models={};sources={}
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
-    journal,sources['decisions']=journal_samples(root,now,memory_ok=memory_ok,stock_selection=stock_selection,stock_time_budget=45.)
+    from v7_plan_learning import SCHEMA,STOCK_FEATURES,CRYPTO_FEATURES,PLAN_FEATURES,EXIT_FEATURES,crypto_paths
+    v7={'candidates':{},'metadata':{'schema':SCHEMA,'state':'UNAVAILABLE','partial':True,
+            'selected':0,'order_authority':False,'auto_promotion':False},
+        'groups':{m:{'ENTRY':[],'EXIT':[]} for m in ('STOCK','CRYPTO')},
+        'coverage':{m:Counter() for m in ('STOCK','CRYPTO')}}
+    journal,sources['decisions']=journal_samples(root,now,memory_ok=memory_ok,stock_selection=stock_selection,
+        stock_time_budget=45.,v7_sink=v7)
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
     for market in ('STOCK','CRYPTO'):
         if not memory_ok(): raise RuntimeError('ai_memory_deferred')
@@ -572,7 +592,7 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
     models['exit_crypto'].update(cohort='PREDECLARED_HELD_CRYPTO_TECHNICAL_ONLY',order_authority=False)
     del journal
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
-    stock,sources['stock']=stock_samples(root,now,memory_ok=memory_ok,stock_selection=stock_selection)
+    stock,sources['stock']=stock_samples(root,now,memory_ok=memory_ok,stock_selection=stock_selection,v7_sink=v7)
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
     models['price_stock']=fit(stock,CFEATURES)
     models['target_stock']=fit(stock,CFEATURES,'target_first')
@@ -587,6 +607,30 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
     sources['crypto']=meta
     models['price_crypto']=fit(crypto,CFEATURES)
     models['target_crypto']=fit(crypto,CFEATURES,'target_first')
+    del crypto
+    if not memory_ok(): raise RuntimeError('ai_memory_deferred')
+    crypto_meta=crypto_paths(root,v7['candidates'],now,history,v7['groups']['CRYPTO'],
+                            v7['coverage']['CRYPTO'],memory_ok=memory_ok)
+    v7meta=v7['metadata']
+    v7meta['partial'] = (v7meta.get('partial') is not False or sources['stock'].get('partial') is not False
+                         or crypto_meta['partial'])
+    v7meta['crypto_paths']=crypto_meta
+    v7meta['coverage']={}
+    for market,base in (('STOCK',STOCK_FEATURES),('CRYPTO',CRYPTO_FEATURES)):
+        planned=Counter(c[2] for (m,_s),cs in v7['candidates'].items() if m==market for c in cs)
+        cov=v7['coverage'][market]
+        v7meta['coverage'][market]={**dict(cov),'planned_entry':planned['ENTRY'],'planned_exit':planned['EXIT'],
+            'unread_entry':max(0,planned['ENTRY']-cov['ENTRY_selected']),
+            'unread_exit':max(0,planned['EXIT']-cov['EXIT_selected'])}
+        for kind,target in (('ENTRY','plan_net'),('EXIT','exit_advantage')):
+            if not memory_ok(): raise RuntimeError('ai_memory_deferred')
+            fs=base+PLAN_FEATURES+(EXIT_FEATURES if kind=='EXIT' else ())
+            fitted=fit(v7['groups'][market][kind],fs,target)
+            fitted.update(order_authority=False,auto_promotion=False,cohort=SCHEMA,
+                          activation_ready=False)
+            models['v7_'+kind.lower()+'_'+market.lower()]=fitted
+    sources['v7_plan_learning']=v7meta
+    del v7
     from market_learning import history_report
     # Reuse the same integrated archive regime evaluation, not a parallel
     # trading model. Retain the ordinary bounded history fallback when absent.

@@ -46,6 +46,7 @@ class RuntimeAudit:
         self.last_error = ''
         self.last_write = None
         self.last_capture = 0
+        self.last_crypto_capture = 0
         try:
             with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
                 db.execute('PRAGMA journal_mode=WAL')
@@ -78,21 +79,32 @@ class RuntimeAudit:
             self.last_error = type(exc).__name__ + ': ' + str(exc)
 
     def capture_bars(self, bars_by_symbol, feed):
-        if time.time() - self.last_capture < 60:
+        capture_now=time.time()
+        last=self.last_crypto_capture if feed=='crypto' else self.last_capture
+        if capture_now-last<60:
             return 'skipped_interval'
         from resource_policy import telemetry_allowed
         if not telemetry_allowed(Path(self.path).parent):
             return 'skipped_budget'
         try:
             with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
-                rows = [(s, str(b.get('t') or b.get('timestamp')), feed, json.dumps(b))
-                        for s, bars in bars_by_symbol.items() for b in bars
-                        if isinstance(b, dict) and (b.get('t') or b.get('timestamp'))]
+                from trade_health import stamp
+                rows=[]
+                for symbol,bars in bars_by_symbol.items():
+                    for bar in bars:
+                        if not isinstance(bar,dict):
+                            continue
+                        raw=bar.get('t') or bar.get('timestamp')
+                        t=stamp(raw)
+                        if t is None or not math.isfinite(t) or t%60 or t+60>capture_now:
+                            continue
+                        rows.append((symbol,str(raw),feed,json.dumps(bar)))
                 db.executemany("""INSERT INTO bars VALUES(?,?,?,?)
                     ON CONFLICT(symbol,ts,feed) DO UPDATE SET payload=excluded.payload
                     WHERE bars.payload<>excluded.payload""", rows)
                 # The time-window reader is separate from physical retention.
-            self.last_capture = time.time()
+            if feed=='crypto': self.last_crypto_capture=time.time()
+            else: self.last_capture=time.time()
             self.last_write = datetime.now(timezone.utc).isoformat()
             self.last_error = ''
         except Exception as exc:

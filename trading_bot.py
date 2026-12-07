@@ -1509,6 +1509,9 @@ def intelligence_from_status(st: Dict[str, Any]) -> Dict[str, Any]:
                          "quote_feed": dbg.get("research_quote_feed"), "bar_timeframe": dbg.get("research_bar_timeframe"),
                          "bar_feed": dbg.get("research_bar_feed"),
                          "configured_hold_limit_sec": dbg.get("configured_hold_limit_sec"),
+                         "trail_activate_pct": dbg.get("research_trail_activate_pct"),
+                         "trail_stop_pct": dbg.get("research_trail_stop_pct"),
+                         "plan_source": dbg.get("research_plan_source"),
                          "quote_time": st.get("quote_time"),
                          "sector_confirmation": dbg.get("sector_confirmation"), "debug": dbg,
                          "bid": st.get("bid"), "ask": st.get("ask"), "action": st.get("action")},
@@ -1723,7 +1726,7 @@ class BarsCache:
     def audit_bars(self, symbol: str, feed: str) -> List[Dict[str, Any]]:
         """Return only a known, homogeneous minute series for durable evidence."""
         snap = self._chart_snapshots.get(str(symbol).upper())
-        if not snap or snap[0] != feed or feed not in {'iex', 'sip'}:
+        if not snap or snap[0] != feed or feed not in {'iex', 'sip', 'crypto'}:
             return []
         return list(snap[1])
 
@@ -1852,6 +1855,7 @@ def main() -> None:
     market_learning = MarketLearning(time.time(),state_dir=STATE_DIR)
     last_market_learning = -1e10
     last_crypto_outcomes_submit = -1e10
+    last_crypto_audit_submit = -1e10
     last_crypto_context_update = -1e10
     last_research_cache_submit = -1e10
 
@@ -2555,6 +2559,9 @@ def main() -> None:
                                     "ev_bps": pd.get("expected_value_bps"),
                                     "dynamic_tp_pct": pd.get("take_profit_pct"),
                                     "dynamic_sl_pct": pd.get("stop_loss_pct"),
+                                    "research_trail_activate_pct": pd.get("trailing_activate_pct"),
+                                    "research_trail_stop_pct": pd.get("trailing_stop_pct"),
+                                    "research_plan_source": "planned_entry",
                                     "reward_risk": pd.get("reward_risk"),
                                     "estimated_rt_cost_bps": pd.get("estimated_cost_bps"),
                                     "planned_qty": pd.get("qty"),
@@ -2718,6 +2725,12 @@ def main() -> None:
                             broker_bracket = has_open_sell_order_for_symbol(orders, sym)
                             st["debug"]["active_tp_pct"] = round(tp_pct, 6)
                             st["debug"]["active_sl_pct"] = round(sl_pct, 6)
+                            st["debug"]["research_trail_activate_pct"] = trail_activate
+                            st["debug"]["research_trail_stop_pct"] = trail_stop
+                            st["debug"]["research_plan_source"] = ("saved_entry" if saved_plan and all(
+                                k in saved_plan for k in ("take_profit_pct","stop_loss_pct","trailing_activate_pct","trailing_stop_pct"))
+                                else "unverified_plan")
+                            st["debug"]["peak_price"] = peak
                             st["debug"]["broker_bracket"] = broker_bracket
 
                             # If an exit was already started in a previous loop/restart, finish reconciling it
@@ -3391,6 +3404,9 @@ def main() -> None:
                                         "ev_bps": pd.get("expected_value_bps"),
                                         "dynamic_tp_pct": pd.get("take_profit_pct"),
                                         "dynamic_sl_pct": pd.get("stop_loss_pct"),
+                                        "research_trail_activate_pct": pd.get("trailing_activate_pct"),
+                                        "research_trail_stop_pct": pd.get("trailing_stop_pct"),
+                                        "research_plan_source": "planned_entry",
                                         "reward_risk": pd.get("reward_risk"),
                                         "estimated_rt_cost_bps": pd.get("estimated_cost_bps"),
                                         "planned_notional_usd": pd.get("notional_usd"),
@@ -3461,6 +3477,12 @@ def main() -> None:
                                 trail_stop = max(0.0, float(active_plan.get("trailing_stop_pct", crypto_trailing_stop_pct) or crypto_trailing_stop_pct))
                                 st["debug"]["active_tp_pct"] = round(tp_pct, 6)
                                 st["debug"]["active_sl_pct"] = round(sl_pct, 6)
+                                st["debug"]["research_trail_activate_pct"] = trail_activate
+                                st["debug"]["research_trail_stop_pct"] = trail_stop
+                                st["debug"]["research_plan_source"] = ("saved_entry" if saved_plan and all(
+                                    k in saved_plan for k in ("take_profit_pct","stop_loss_pct","trailing_activate_pct","trailing_stop_pct"))
+                                    else "unverified_plan")
+                                st["debug"]["peak_price"] = peak
 
                                 if entry_require_signal_reset and not execution_guard.entry_blocked("CRYPTO", sym):
                                     execution_guard.block_entry("CRYPTO", sym, "existing_position")
@@ -3682,6 +3704,12 @@ def main() -> None:
                 last_crypto_outcomes_submit=time.monotonic()
                 from trade_health import submit_crypto_outcomes
                 submit_crypto_outcomes(research,intelligence,crypto_bars_cache,crypto_symbols,limit)
+            if (trade_crypto and state_disk['telemetry_allowed']
+                    and timeframe.strip().lower() in ('1min','1m','1t')
+                    and time.monotonic()-last_crypto_audit_submit>=60):
+                last_crypto_audit_submit=time.monotonic()
+                research.submit_periodic(('capture_bars','crypto'),60,runtime_audit.capture_bars,
+                    {ss:crypto_bars_cache.audit_bars(ss,'crypto') for ss in crypto_symbols},'crypto')
             mark_phase("crypto_execution")
             # Reuse the existing provenance-checked minute cache for the
             # world panel. No extra network requests or changes to trade gates.

@@ -74,6 +74,30 @@ class FeedProvenanceTests(unittest.TestCase):
         cache.retain([])
         self.assertEqual(cache.audit_bars('ABC', 'iex'), [])
 
+    def test_audit_can_preserve_each_configured_crypto_pair_without_relabeling(self):
+        cache=BarsCache()
+        for pair in ('BTC/USD','ETH/USD','SOL/USD','XRP/USD','DOGE/USD','LINK/USD','AVAX/USD'):
+            cache.replace(pair,[self.bar(3)],20,timeframe='1Min',feed='crypto')
+            self.assertEqual(len(cache.audit_bars(pair,'crypto')),1)
+            self.assertEqual(cache.audit_bars(pair,'iex'),[])
+        cache.merge('BTC/USD',[self.bar(2)],20,timeframe='1Min',feed='iex')
+        self.assertEqual(cache.audit_bars('BTC/USD','crypto'),[])
+
+    def test_audit_stock_and_crypto_captures_do_not_starve_each_other(self):
+        import tempfile
+        import sqlite3
+        from unittest.mock import patch
+        from runtime_audit import RuntimeAudit
+        with tempfile.TemporaryDirectory() as root:
+            audit=RuntimeAudit(root)
+            with patch('resource_policy.telemetry_allowed',return_value=True):
+                audit.capture_bars({'ABC':[self.bar(4),self.bar(-1)]},'iex')
+                audit.capture_bars({'BTC/USD':[self.bar(4)]},'crypto')
+                self.assertEqual(audit.capture_bars({'ABC':[self.bar(3)]},'iex'),'skipped_interval')
+            with sqlite3.connect(audit.path) as db:
+                self.assertEqual(db.execute('SELECT symbol,feed FROM bars ORDER BY symbol').fetchall(),
+                                 [('ABC','iex'),('BTC/USD','crypto')])
+
     def test_ingestion_records_actual_origin(self):
         obj = IntelligenceEngine.__new__(IntelligenceEngine)
         obj.lock = threading.Lock()
@@ -89,10 +113,15 @@ class FeedProvenanceTests(unittest.TestCase):
 
     def test_snapshot_preserves_configured_hold_not_forecast(self):
         snapshot = intelligence_from_status({'debug': {'forecast_horizon_min': 15,
-            'configured_hold_limit_sec': 1800, 'research_bar_feed':'iex'}})
+            'configured_hold_limit_sec': 1800, 'research_bar_feed':'iex',
+            'research_trail_activate_pct':.003, 'research_trail_stop_pct':.002,
+            'research_plan_source':'saved_entry'}})
         self.assertEqual(snapshot['context_json']['configured_hold_limit_sec'], 1800)
         self.assertEqual(snapshot['context_json']['forecast_horizon_min'], 15)
         self.assertEqual(snapshot['context_json']['bar_feed'], 'iex')
+        self.assertEqual(snapshot['context_json']['trail_activate_pct'],.003)
+        self.assertEqual(snapshot['context_json']['trail_stop_pct'],.002)
+        self.assertEqual(snapshot['context_json']['plan_source'],'saved_entry')
 
 
 if __name__ == '__main__':
