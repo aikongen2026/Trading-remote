@@ -80,5 +80,20 @@ class V7PlanLearningTests(unittest.TestCase):
         self.assertAlmostEqual(a['net_bps'],20.)
         self.assertEqual(a['basis'],'sell_now_minus_continue_reference')
 
+    def test_integrated_trainer_exposes_separate_plan_models_without_authority(self):
+        import tempfile
+        from trading_intelligence_v6 import train
+        with tempfile.TemporaryDirectory() as folder:
+            result=train(folder,{}, {}, {},now=T)
+            self.assertEqual(result['sources']['v7_plan_learning']['schema'],
+                             'v7_recorded_plan_payoff_v1')
+            for market in ('stock','crypto'):
+                for kind,target in (('entry','plan_net'),('exit','exit_advantage')):
+                    model=result['models']['v7_'+kind+'_'+market]
+                    self.assertEqual(model['target'],target)
+                    self.assertFalse(model['order_authority'])
+                    self.assertFalse(model['auto_promotion'])
+            self.assertFalse(result['order_authority'])
+
 if __name__=='__main__':
     unittest.main()
