@@ -47,3 +47,5 @@ Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og veri
 | 2026-12-07 | [111](https://github.com/aikongen2026/Trading-remote/pull/111) | Freeze full engine universe, bounded indexed sampling probes and separate exact broker buy-fill anchored held observations. 676 tests / 10 workflows. Main 155d029, Render live 15.55.02. PAPER startup verified; no strategy promotion. |
 
 | 2026-12-07 | [112](https://github.com/aikongen2026/Trading-remote/pull/112) | Bounded stock history deadlines, RED/GREEN regression, 677 tests / 10 CI workflows, main aba730d live. New persistent fit completed all planned bounded stock scans; entry/exit validation still insufficient. No order/risk change. |
+
+| 2026-12-07 | [113](https://github.com/aikongen2026/Trading-remote/pull/113) | Four matched V7 plan entry/exit research cohorts, recorded protection and crypto audit coverage; both Codex trailing replay findings corrected. 688 tests / 11 premerge workflows; Codex re-review clean. Main a6fbe7d, deployment started. No order authority or risk change. |
