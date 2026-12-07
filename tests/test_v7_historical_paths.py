@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 from collections import Counter
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from trading_intelligence_v6 import iso, stock_samples, readonly
@@ -20,12 +21,12 @@ def row(t, price=100., *, stamp=None):
 
 def init(root):
     path=Path(root)/'runtime_audit.sqlite'
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute('CREATE TABLE bars(symbol TEXT,ts TEXT,feed TEXT,payload TEXT,PRIMARY KEY(symbol,ts,feed))')
     return path
 
 def store(path,symbol,feed,rows):
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.executemany('INSERT INTO bars VALUES(?,?,?,?)',
                        [(symbol,b['t'],feed,json.dumps(b)) for b in rows])
 
@@ -99,7 +100,7 @@ class ExactV7HistoryTests(unittest.TestCase):
             store(path,'GLD','iex',[row(AT+i*60) for i in range(3)])
             groups={'ENTRY':[],'EXIT':[]};coverage=Counter()
             deadline=time.monotonic()+5
-            with readonly(path,deadline) as db:
+            with closing(readonly(path,deadline)) as db:
                 complete=label_archived_symbol(db,('GLD',),'iex',[candidate()],
                     NOW,groups,coverage,deadline=deadline,memory_ok=lambda:False)
             self.assertFalse(complete)
@@ -125,3 +126,48 @@ class ExactV7HistoryTests(unittest.TestCase):
                 old['sources']['v7_plan_learning']['path_reader']=PATH_READER
                 (root/MODEL_FILE).write_text(json.dumps(old))
                 self.assertEqual(tick(root,NOW)['state'],'CURRENT')
+
+    def test_zero_volume_is_missing(self):
+        from v7_plan_learning import label_archived_symbol
+        with tempfile.TemporaryDirectory() as root:
+            path=init(root)
+            rows=[row(AT+i*60) for i in range(3)]
+            rows[1]['v']=0.
+            store(path,'GLD','iex',rows)
+            groups={'ENTRY':[],'EXIT':[]};coverage=Counter()
+            deadline=time.monotonic()+5
+            with closing(readonly(path,deadline)) as db:
+                self.assertTrue(label_archived_symbol(db,('GLD',),'iex',[candidate()],
+                    NOW,groups,coverage,deadline=deadline))
+            self.assertEqual(groups['ENTRY'],[])
+            self.assertEqual(coverage['ENTRY_missing'],1)
+
+    def test_matching_duplicate_utc_spellings_are_not_conflicts(self):
+        from v7_plan_learning import label_archived_symbol
+        with tempfile.TemporaryDirectory() as root:
+            path=init(root)
+            store(path,'GLD','iex',[row(AT+i*60) for i in range(3)])
+            store(path,'GLD','iex',[row(AT+60,stamp=iso(AT+60).replace('+00:00','Z'))])
+            groups={'ENTRY':[],'EXIT':[]};coverage=Counter()
+            deadline=time.monotonic()+5
+            with closing(readonly(path,deadline)) as db:
+                self.assertTrue(label_archived_symbol(db,('GLD',),'iex',[candidate()],
+                    NOW,groups,coverage,deadline=deadline))
+            self.assertEqual(len(groups['ENTRY']),1)
+            self.assertEqual(coverage['ENTRY_selected'],1)
+
+    def test_mismatched_payload_timestamp_is_missing(self):
+        from v7_plan_learning import label_archived_symbol
+        with tempfile.TemporaryDirectory() as root:
+            path=init(root)
+            store(path,'GLD','iex',[row(AT+i*60) for i in range(3)])
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute('UPDATE bars SET payload=? WHERE ts=?',
+                           (json.dumps(row(AT+180)),iso(AT+60)))
+            groups={'ENTRY':[],'EXIT':[]};coverage=Counter()
+            deadline=time.monotonic()+5
+            with closing(readonly(path,deadline)) as db:
+                self.assertTrue(label_archived_symbol(db,('GLD',),'iex',[candidate()],
+                    NOW,groups,coverage,deadline=deadline))
+            self.assertEqual(groups['ENTRY'],[])
+            self.assertEqual(coverage['ENTRY_missing'],1)
