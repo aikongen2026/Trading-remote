@@ -761,6 +761,7 @@ class IntelligenceEngine:
                        accepted_items=accepted, cached=cached, error=None,
                        next_retry_at=None)
             row.pop("provider_code", None)
+            row.pop("error_code",None)
             self.news_source_last_success[source] = now.isoformat()
             if not cached:
                 rows = list(rows or [])
@@ -788,6 +789,16 @@ class IntelligenceEngine:
             row = self.source_diagnostics.setdefault(source, {})
             row.update(state=state, error=type(exc).__name__, http_status=status,
                        cached=False, next_retry_at=datetime.fromtimestamp(retry_at, UTC).isoformat() if retry_at else None)
+            row.pop('error_code',None)
+            # Only fixed parser/budget codes, never raw exception messages.
+            if isinstance(exc,ValueError) and str(exc) in {
+                'TREASURY_LISTING_UNVERIFIED','TREASURY_MARKUP_DEPTH_BUDGET',
+                'TREASURY_RECORD_BUDGET','TREASURY_RESPONSE_BUDGET',
+                'USGS_FEED_UNVERIFIED','USGS_FEED_INVALID_XML','USGS_FEED_RESPONSE_BUDGET',
+                'rss_no_valid_publication_dates','invalid_rss','rss_response_budget',
+                'gdelt_invalid_article_response','gdelt_response_budget',
+            }:
+                row['error_code']=str(exc)
             if hasattr(exc, "provider_code"):
                 row["provider_code"] = exc.provider_code
             # Do not erase or refresh the last successful payload on a failure.
@@ -1569,8 +1580,21 @@ class IntelligenceEngine:
         if source == "treasury":
             return self._poll_treasury_context(url)
         if source == "usgs":
-            from treasury_source import parse_usgs_listing
-            return self._poll_dated_context("usgs",url,parse_usgs_listing)
+            from treasury_source import parse_usgs_listing,parse_usgs_feed,USGS_FEED_URL
+            # Only a verified format mismatch triggers one alternate official
+            # request; respect provider backoff on HTTP or transport failure.
+            if getattr(self,'_usgs_context_transport',None)!='OFFICIAL_RSS':
+                try:
+                    return self._poll_dated_context('usgs',url,parse_usgs_listing,
+                                                    transport='OFFICIAL_HTML')
+                except ValueError as exc:
+                    if str(exc) not in {'TREASURY_LISTING_UNVERIFIED','TREASURY_MARKUP_DEPTH_BUDGET',
+                                        'TREASURY_RECORD_BUDGET','TREASURY_RESPONSE_BUDGET'}:
+                        raise
+            result=self._poll_dated_context('usgs',USGS_FEED_URL,parse_usgs_feed,
+                                             cache_key='usgs_rss',transport='OFFICIAL_RSS')
+            self._usgs_context_transport='OFFICIAL_RSS'
+            return result
         cache = self.world_http_cache
         headers = cache.get(source, {})
         r = self._provider_get(url, timeout=(4, 10), headers=headers, stream=True)
@@ -1630,9 +1654,10 @@ class IntelligenceEngine:
         from treasury_source import parse_treasury_listing
         return self._poll_dated_context("treasury",url,parse_treasury_listing)
 
-    def _poll_dated_context(self,source,url,parser):
+    def _poll_dated_context(self,source,url,parser,*,cache_key=None,transport=None):
         """Retain official calendar dates without scoring them as timed news."""
-        headers = self.world_http_cache.get(source, {})
+        cache_key=cache_key or source
+        headers=self.world_http_cache.get(cache_key,{})
         response = self._provider_get(url, timeout=(4, 10), headers=headers, stream=True)
         try:
             if response.status_code == 304:
@@ -1673,7 +1698,10 @@ class IntelligenceEngine:
                               latest_published_at=max(row["published_at"] for row in rows),
                               rejected_date_items=len(rows)-len(recent), cached=False, error=None, next_retry_at=None)
             diagnostic.pop("provider_code", None)
-            self.world_http_cache[source] = {key: value for key, value in {
+            diagnostic.pop("error_code",None)
+            if transport is not None:
+                diagnostic["transport"]=transport
+            self.world_http_cache[cache_key] = {key: value for key, value in {
                 "If-None-Match": response.headers.get("ETag"),
                 "If-Modified-Since": response.headers.get("Last-Modified")}.items() if value}
         return new_items

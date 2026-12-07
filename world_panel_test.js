@@ -57,3 +57,15 @@ assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/Ingen ordreautoritet/)
 assert.ok(!nodes.get('worldCryptoDiscovery').innerHTML.includes('<img'));
 
 assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/matchede vinduer/);
+
+
+const staleQuotes=panel.sourceDescription('crypto_analysis','DEGRADED:QUOTE_COVERAGE:5/7',{});
+assert.match(staleQuotes.label,/5 av 7/);
+assert.equal(staleQuotes.level,'warn');
+assert.match(panel.sourceDescription('usgs','DEGRADED:ValueError',{error_code:'USGS_FEED_UNVERIFIED'}).label,/format/);
+assert.match(panel.sourceDescription('sec','DEGRADED:HTTPError',{http_status:403}).label,/Tilgang avvist/);
+assert.match(panel.sourceDescription('gdelt','DEGRADED:HTTPError',{http_status:429}).label,/Kvotegrense/);
+data.world.market_fresh=false;
+panel.render(data,doc,now);
+assert.match(nodes.get('worldStatus').textContent,/Markedskurser.*utdaterte eller ufullstendige/);
+assert.match(nodes.get('worldSources').innerHTML,/Teknisk status/);

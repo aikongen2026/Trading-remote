@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import calendar
 import re
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 from datetime import UTC, date, datetime
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
@@ -42,6 +44,7 @@ def _release_url(href):
 
 
 USGS_LISTING_URL = "https://www.usgs.gov/news/news-releases/national-news-releases"
+USGS_FEED_URL = "https://www.usgs.gov/news/national-news-release/feed"
 
 def _usgs_release_url(href):
     try:
@@ -217,3 +220,80 @@ def parse_treasury_listing(body,now=None,limit=20):
 def parse_usgs_listing(body,now=None,limit=20):
     """Official USGS listing metadata only. No synthesized publication time."""
     return _parse_listing(body,now,limit,release_url=_usgs_release_url,source_name="USGS")
+
+
+def parse_usgs_feed(body,now=None,limit=20):
+    """Official publisher RSS fallback; retain conservative calendar dates.
+
+    Never use update time as publication time, article text or off-origin
+    links. An RSS failure is still an unavailable source, not empty success.
+    """
+    if isinstance(body,str):
+        body=body.encode('utf-8')
+    if not isinstance(body,bytes) or len(body)>MAX_HTML_BYTES:
+        raise ValueError('USGS_FEED_RESPONSE_BUDGET')
+    if b'<!DOCTYPE' in body.upper() or b'<!ENTITY' in body.upper():
+        raise ValueError('USGS_FEED_INVALID_XML')
+    try:
+        root=ET.fromstring(body)
+    except ET.ParseError as exc:
+        raise ValueError('USGS_FEED_INVALID_XML') from exc
+    def tag(node):
+        return node.tag.split('}')[-1].lower()
+    if tag(root) not in {'rss','rdf','feed'}:
+        raise ValueError('USGS_FEED_INVALID_XML')
+    now=now or datetime.now(UTC)
+    if now.tzinfo is None:
+        raise ValueError('USGS_FEED_UNVERIFIED')
+    zone=ZoneInfo('America/New_York')
+    today=now.astimezone(zone).date()
+    rows={}
+    conflicts=set()
+    seen=0
+    for node in root.iter():
+        if tag(node) not in {'item','entry'}:
+            continue
+        seen+=1
+        if seen>200:
+            raise ValueError('USGS_FEED_RESPONSE_BUDGET')
+        def values(*keys):
+            return [_plain(''.join(c.itertext())) for c in node if tag(c) in keys]
+        titles=values('title')
+        publications=values('pubdate','published','date')
+        links=[_usgs_release_url((c.text or '').strip() or c.get('href',''))
+               for c in node if tag(c)=='link' and c.get('rel','alternate')=='alternate']
+        links=set(filter(None,links))
+        if len(titles)!=1 or len(publications)!=1 or len(links)!=1:
+            continue
+        title=_plain(re.sub(r'<[^>]+>',' ',titles[0]))
+        if not 1<=len(title)<=300 or title.casefold() in {'read more','read article','more'}:
+            continue
+        raw=publications[0]
+        try:
+            if re.fullmatch(r'\d{4}-\d{2}-\d{2}',raw):
+                day=date.fromisoformat(raw)
+            else:
+                try:
+                    at=datetime.fromisoformat(raw.replace('Z','+00:00'))
+                except ValueError:
+                    at=parsedate_to_datetime(raw)
+                if at is None or at.tzinfo is None or at>now:
+                    continue
+                day=at.astimezone(zone).date()
+        except (ValueError,TypeError,OverflowError,OSError):
+            continue
+        if day>today:
+            continue
+        url=next(iter(links))
+        row={'title':title,'url':url,'published_at':day.isoformat(),
+             'publication_precision':'DATE','source':'USGS','role':'CONTEXT_ONLY'}
+        if url in conflicts:
+            continue
+        if url in rows and rows[url]!=row:
+            conflicts.add(url)
+            rows.pop(url,None)
+            continue
+        rows[url]=row
+    if not rows:
+        raise ValueError('USGS_FEED_UNVERIFIED')
+    return sorted(rows.values(),key=lambda row:(row['published_at'],row['url']),reverse=True)[:max(1,min(MAX_RECORDS,int(limit)))]
