@@ -170,6 +170,18 @@ class FullStockLearningTests(unittest.TestCase):
             self.assertEqual(rows[0]['position_qty'],1)
             self.assertEqual((archive.read_bytes(),journal.read_bytes()),before)
 
+    def test_explicit_longer_journal_budget_is_not_silently_clamped_to_eight_seconds(self):
+        with tempfile.TemporaryDirectory() as root:
+            path=seed_journal(root)
+            # A simulated slow disk takes nine seconds before the first probe.
+            # Explicitly requested bounded larger budget must remain effective.
+            clock=iter([0.,0.,9.,9.,9.,9.,9.,9.,9.,9.,9.,9.,9.,9.,9.,9.])
+            with patch('stock_learning_universe.time.monotonic',side_effect=lambda:next(clock,9.)):
+                rows,meta=sample_journal(path,NOW,('GLD',),JOURNAL_FIELDS,time_budget=30.)
+            self.assertFalse(meta['partial'])
+            self.assertEqual(meta['entry_rows'],1)
+            self.assertEqual(meta['held_rows'],1)
+
     def test_new_training_plan_requests_fit_without_waiting_six_hours(self):
         from ai_training_worker import tick
         from trading_intelligence_v6 import MODEL_FILE,VERSION
