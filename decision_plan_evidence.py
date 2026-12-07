@@ -257,12 +257,14 @@ def review_stock_paths(ordered,root,now,*,memory_ok=lambda:True,time_budget=5.):
     from zoneinfo import ZoneInfo
     from paper_research import clean_bars, timestamp
     from trading_intelligence_v6 import STOCKS
+    from stock_learning_universe import universe
+    stock_symbols,universe_meta=universe(root,now,STOCKS)
 
     out={'schema':STOCK_SCHEMA,'market':'STOCK','feed':'iex',
          'state':'WAIT_VALID_OBSERVATIONS','order_authority':False,
          'auto_promotion':False,'mode':'RETROSPECTIVE_PRICE_SCENARIOS',
          'opportunities':0,'variants':{},'by_cohort':{},'by_regime':{},
-         'universe':list(STOCKS),'cost_basis':'recorded_round_trip_bps',
+         'universe':list(stock_symbols),**universe_meta,'cost_basis':'recorded_round_trip_bps',
          'stress_extra_bps':STRESS,'fixed_hold_minutes':[15,45],
          'bar_limit_per_symbol':STOCK_BAR_LIMIT,
          'note':'Existing audit IEX bars only, standard New York weekday session bounds; early closes and corporate actions are not independently verified. Gaps remain missing. Revisions may exist. Same scenario variants, not fills, operational calibration or a frozen holdout.'}
@@ -282,7 +284,7 @@ def review_stock_paths(ordered,root,now,*,memory_ok=lambda:True,time_budget=5.):
             return {**out,'state':'RESOURCE_DEFERRED'}
         if market!='STOCK' or event!='SNAPSHOT':
             continue
-        if symbol not in STOCKS:
+        if symbol not in stock_symbols:
             counts['outside_history_universe']+=1;continue
         tp=number(row['take_profit_pct']);sl=number(row['stop_loss_pct'])
         if tp is None or sl is None or not 0<tp<=1 or not 0<sl<1:
@@ -309,7 +311,7 @@ def review_stock_paths(ordered,root,now,*,memory_ok=lambda:True,time_budget=5.):
             db.execute('PRAGMA cache_size=-2048')
             db.execute('PRAGMA mmap_size=0')
             db.set_progress_handler(lambda:int(time.monotonic()>=deadline),1000)
-            for symbol in STOCKS:
+            for symbol in stock_symbols:
                 if symbol not in by_symbol:
                     continue
                 if not guard():
