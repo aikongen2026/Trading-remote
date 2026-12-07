@@ -207,6 +207,9 @@ def register_research(app, state_dir, read_json, same_origin):
                     'edge_diagnostics': edge_diagnostics(root), 'calibration_review': calibration_review(root),
                     'storage_budget': disk_budget(root, refresh=True)}
             raw = json.dumps(data, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+            if len(raw.encode()) > 256 * 1024 and 'recorded_stock_plan_paths' in evidence:
+                evidence['recorded_stock_plan_paths']={'state':'REPORT_SIZE_DEFERRED','order_authority':False,'auto_promotion':False}
+                raw=json.dumps(data,ensure_ascii=False,separators=(',', ':'),allow_nan=False)
             if len(raw.encode()) > 256 * 1024:
                 data['adaptive_v7']={'state':'REPORT_SIZE_DEFERRED','order_authority':False,'auto_promotion':False}
                 raw=json.dumps(data,ensure_ascii=False,separators=(',', ':'),allow_nan=False)
@@ -257,6 +260,9 @@ def register_research(app, state_dir, read_json, same_origin):
             paths=evidence.get('recorded_plan_paths') or {}
             print('PAPER_RECORDED_PLAN_PATHS '+json.dumps({k:paths.get(k) for k in
                 ('state','opportunities','coverage','variants','by_cohort','paired_opportunities','paired_delta_bps','empirical','journal_sample_complete')},sort_keys=True),flush=True)
+            stock_paths=evidence.get('recorded_stock_plan_paths') or {}
+            print('TRADING_V7_STOCK_PATHS '+json.dumps({k:stock_paths.get(k) for k in
+                ('state','market','feed','opportunities','coverage','variants','by_cohort','paired_opportunities','paired_delta_bps','empirical','journal_sample_complete','order_authority')},sort_keys=True),flush=True)
             print('PAPER_RESEARCH_COMPLETE ' + json.dumps({s: {'bars': reports[s]['bars'], 'selection': reports[s]['selection']['state']} for s in SYMBOLS}), flush=True)
         except Exception as exc:
             state['error'] = type(exc).__name__
