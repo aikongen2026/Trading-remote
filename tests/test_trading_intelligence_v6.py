@@ -141,6 +141,26 @@ class V6Tests(unittest.TestCase):
             self.assertEqual(groups['STOCK_EXIT'][0][2],100.)
             self.assertEqual(len(groups['STOCK_EXIT'][0][1]),5)
 
+    def test_held_crypto_exit_is_separate_from_entry_and_uses_15m(self):
+        from trading_intelligence_v6 import CRYPTO_TECHNICAL_FEATURES
+        with tempfile.TemporaryDirectory() as folder:
+            p=Path(folder)/'learning_v3.sqlite'
+            keys=['id','ts','symbol','market','signal','price','position_qty','event_type','quote_age_sec',*JFEATURES,'outcome_60m','outcome_15m','action','expected_value_bps']
+            with sqlite3.connect(p) as db:
+                db.execute('CREATE TABLE decisions('+','.join(keys)+')')
+                t=datetime.fromtimestamp(BASE).astimezone().isoformat()
+                x=[1. if k in CRYPTO_TECHNICAL_FEATURES else None for k in JFEATURES]
+                db.execute('INSERT INTO decisions VALUES('+','.join('?' for _ in keys)+')',
+                    [1,t,'BTC/USD','CRYPTO',-1,100,0.01,'SNAPSHOT',1,*x,.05,-.01,'HOLD',4])
+            original=p.read_bytes()
+            groups,meta=journal_samples(folder,BASE+86400)
+            self.assertEqual(groups['CRYPTO'],[])
+            self.assertEqual(groups['CRYPTO_TECH'],[])
+            self.assertEqual(len(groups['CRYPTO_EXIT']),1)
+            self.assertEqual(groups['CRYPTO_EXIT'][0][2],100.)
+            self.assertEqual(len(groups['CRYPTO_EXIT'][0][1]),len(CRYPTO_TECHNICAL_FEATURES))
+            self.assertEqual(p.read_bytes(),original)
+
     def test_report_and_training_empty_sources(self):
         a=knowledge({'BTC/USD':{'selection':{'state':'NO_VALIDATED_CANDIDATE'}}},{})
         self.assertTrue(a['report_available'])
@@ -148,7 +168,9 @@ class V6Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             result=train(folder,{}, {}, {},now=BASE)
             self.assertEqual(result['trained_models'],0)
-            self.assertEqual(len(result['models']),8)
+            self.assertEqual(len(result['models']),9)
+            self.assertEqual(result['models']['exit_crypto']['target'],'exit_mark')
+            self.assertFalse(result['models']['exit_crypto']['order_authority'])
             self.assertFalse(result['order_authority'])
             self.assertFalse(result['auto_promotion'])
 

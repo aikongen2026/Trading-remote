@@ -1,0 +1,137 @@
+"""Full-universe training and historical sampling regressions."""
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from datetime import datetime, timezone, timedelta
+from unittest.mock import patch
+
+from stock_learning_universe import universe, sample_journal, PLAN
+from trading_intelligence_v6 import JOURNAL_FIELDS, JFEATURES, iso, stock_samples, journal_samples
+from decision_plan_evidence import review_stock_paths
+
+NOW = datetime(2026,12,7,20,0,tzinfo=timezone.utc).timestamp()
+AT = datetime(2026,12,3,16,0,tzinfo=timezone.utc).timestamp()
+
+
+def status(root, symbols):
+    Path(root,'status.json').write_text(json.dumps({'paper':True,'auth_ok':True,
+        'last_update':iso(NOW),'market_chart_universe':{'stock_symbols':symbols,'crypto_symbols':['BTC/USD']}}))
+
+
+def seed_journal(root):
+    path=Path(root,'learning_v3.sqlite')
+    cols=['id INTEGER PRIMARY KEY','ts','symbol','market','signal','price','position_qty',
+          'event_type','quote_age_sec',*JFEATURES,'outcome_60m','outcome_15m','action',
+          'expected_value_bps','take_profit_pct','stop_loss_pct','bot_version']
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE decisions('+','.join(cols)+')')
+        db.execute('CREATE INDEX idx_decisions_sym_ts ON decisions(symbol,ts)')
+        rows=[]
+        for i,s in enumerate(('GLD','TLT','XLP','SPY')):
+            for j in range(2):
+                # Earliest observation has no label; do not select the later winner.
+                rows.append([i*10+j+1,iso(AT+j*60),s,'STOCK',1,100,0,'SNAPSHOT',1,
+                    *([1.]*len(JFEATURES)),None if j==0 else .01,None if j==0 else .01,
+                    'WAIT_EDGE',4,.01,.02,'v4.1'])
+            rows.append([i*10+3,iso(AT+120),s,'STOCK',-1,100,1,'SNAPSHOT',1,
+                *([1.]*len(JFEATURES)),None,-.01,'HOLD',4,.01,.02,'v4.1'])
+        db.executemany('INSERT INTO decisions VALUES('+','.join('?' for _ in cols)+')',rows)
+    return path
+
+
+def seed_bars(root, symbols):
+    path=Path(root,'runtime_audit.sqlite')
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE bars(symbol TEXT,ts TEXT,feed TEXT,payload TEXT,PRIMARY KEY(symbol,ts,feed))')
+        for s in symbols:
+            for i in range(-65,61):
+                b={'t':iso(AT+i*60),'o':100.,'h':101.2,'l':99.8,'c':100.1,'v':100.}
+                db.execute('INSERT INTO bars VALUES(?,?,?,?)',(s,b['t'],'iex',json.dumps(b)))
+    return path
+
+
+class FullStockLearningTests(unittest.TestCase):
+    def test_engine_universe_includes_all_configured_and_discovered_symbols(self):
+        with tempfile.TemporaryDirectory() as root:
+            symbols=['GLD','TLT','XLP','SPY','ABC']+[f'S{i}' for i in range(75)]
+            status(root,symbols+['SPY','BTC/USD'])
+            actual,meta=universe(root,NOW,('QQQ',))
+            self.assertEqual(set(actual),set(symbols))
+            self.assertEqual(meta['universe_source'],'engine_stock_universe')
+            self.assertFalse(meta['universe_truncated'])
+
+    def test_older_regular_session_candidates_and_held_samples_no_label_selection(self):
+        with tempfile.TemporaryDirectory() as root:
+            path=seed_journal(root)
+            before=path.read_bytes()
+            symbols=('GLD','TLT','XLP')
+            rows,meta=sample_journal(path,NOW,symbols,JOURNAL_FIELDS)
+            self.assertEqual(meta['symbols_read'],3)
+            self.assertEqual(meta['entry_rows'],3)
+            self.assertEqual(meta['held_rows'],3)
+            self.assertTrue(all(r['outcome_60m'] is None for r in rows))
+            self.assertFalse(meta['partial'])
+            self.assertEqual(path.read_bytes(),before)
+
+    def test_deferred_journal_is_explicit(self):
+        with tempfile.TemporaryDirectory() as root:
+            rows,meta=sample_journal(seed_journal(root),NOW,('GLD',),JOURNAL_FIELDS,
+                                    memory_ok=lambda:False)
+            self.assertEqual(rows,[])
+            self.assertTrue(meta['partial'])
+
+    def test_full_stock_price_training_reads_noncore_symbols(self):
+        with tempfile.TemporaryDirectory() as root:
+            status(root,['GLD','TLT','XLP','ABC'])
+            path=seed_bars(root,['GLD','TLT','XLP'])
+            before=path.read_bytes()
+            rows,meta=stock_samples(root,NOW)
+            self.assertEqual(meta['sampling_plan'],PLAN)
+            self.assertEqual(set(meta['symbols']),{'GLD','TLT','XLP','ABC'})
+            self.assertGreater(len(rows),0)
+            self.assertEqual(meta['symbols']['ABC']['bars'],0)
+            self.assertFalse(meta['partial'])
+            self.assertEqual(path.read_bytes(),before)
+
+    def test_v7_paths_use_entire_runtime_universe(self):
+        with tempfile.TemporaryDirectory() as root:
+            status(root,['GLD','TLT','SPY'])
+            seed_bars(root,['GLD','TLT'])
+            ordered=[(AT,i,'STOCK',s,'SNAPSHOT','edge_blocked',12.,
+                      {'take_profit_pct':.01,'stop_loss_pct':.02})
+                     for i,s in enumerate(('GLD','TLT'))]
+            result=review_stock_paths(ordered,root,NOW)
+            self.assertEqual(result['opportunities'],2)
+            self.assertEqual(result['variants']['immediate_45m']['measured'],2)
+            self.assertFalse(result['order_authority'])
+
+    def test_existing_training_sample_includes_broader_stock_cohort(self):
+        with tempfile.TemporaryDirectory() as root:
+            status(root,['GLD','TLT','XLP'])
+            seed_journal(root)
+            groups,meta=journal_samples(root,NOW)
+            self.assertEqual(meta['stock_coverage']['symbols_planned'],3)
+            self.assertEqual(meta['stock_coverage']['held_rows'],3)
+            self.assertGreater(len(groups['STOCK_EXIT']),0)
+
+    def test_new_training_plan_requests_fit_without_waiting_six_hours(self):
+        from ai_training_worker import tick
+        from trading_intelligence_v6 import MODEL_FILE,VERSION
+        with tempfile.TemporaryDirectory() as root:
+            status(root,['GLD','TLT'])
+            old={'version':VERSION,'asof':iso(NOW-60),'trained_models':1}
+            Path(root,MODEL_FILE).write_text(json.dumps(old))
+            with patch('ai_training_worker.disk_budget',return_value={'small_research_allowed':False}):
+                self.assertEqual(tick(root,NOW)['state'],'STORAGE_DEFERRED')
+            old['sources']={'stock':{'sampling_plan':PLAN}}
+            Path(root,MODEL_FILE).write_text(json.dumps(old))
+            with patch('ai_training_worker.disk_budget',return_value={'small_research_allowed':False}):
+                result=tick(root,NOW)
+            self.assertEqual(result['state'],'CURRENT')
+            self.assertEqual(result['next_due_epoch'],NOW-60+21600)
+
+
+if __name__=='__main__':
+    unittest.main()

@@ -247,7 +247,7 @@ STOCK_SCHEMA='recorded_stock_plan_paths_v1'
 STOCK_BAR_LIMIT=4800
 
 
-def review_stock_paths(ordered,root,now,*,memory_ok=lambda:True,time_budget=5.):
+def review_stock_paths(ordered,root,now,*,memory_ok=lambda:True,time_budget=12.):
     """Descriptive IEX stock/ETF paths on recorded flat positive snapshots."""
     import json
     import sqlite3
@@ -257,19 +257,21 @@ def review_stock_paths(ordered,root,now,*,memory_ok=lambda:True,time_budget=5.):
     from zoneinfo import ZoneInfo
     from paper_research import clean_bars, timestamp
     from trading_intelligence_v6 import STOCKS
+    from stock_learning_universe import universe
+    stock_symbols,universe_meta=universe(root,now,STOCKS)
 
     out={'schema':STOCK_SCHEMA,'market':'STOCK','feed':'iex',
          'state':'WAIT_VALID_OBSERVATIONS','order_authority':False,
          'auto_promotion':False,'mode':'RETROSPECTIVE_PRICE_SCENARIOS',
          'opportunities':0,'variants':{},'by_cohort':{},'by_regime':{},
-         'universe':list(STOCKS),'cost_basis':'recorded_round_trip_bps',
+         'universe':list(stock_symbols),**universe_meta,'cost_basis':'recorded_round_trip_bps',
          'stress_extra_bps':STRESS,'fixed_hold_minutes':[15,45],
          'bar_limit_per_symbol':STOCK_BAR_LIMIT,
          'note':'Existing audit IEX bars only, standard New York weekday session bounds; early closes and corporate actions are not independently verified. Gaps remain missing. Revisions may exist. Same scenario variants, not fills, operational calibration or a frozen holdout.'}
     path=Path(root)/'runtime_audit.sqlite'
     if not path.is_file():
         return {**out,'state':'AUDIT_UNAVAILABLE'}
-    deadline=time.monotonic()+max(0.,min(5.,float(time_budget)))
+    deadline=time.monotonic()+max(0.,min(12.,float(time_budget)))
     def guard():
         return time.monotonic()<deadline and memory_ok()
     if not guard():
@@ -282,7 +284,7 @@ def review_stock_paths(ordered,root,now,*,memory_ok=lambda:True,time_budget=5.):
             return {**out,'state':'RESOURCE_DEFERRED'}
         if market!='STOCK' or event!='SNAPSHOT':
             continue
-        if symbol not in STOCKS:
+        if symbol not in stock_symbols:
             counts['outside_history_universe']+=1;continue
         tp=number(row['take_profit_pct']);sl=number(row['stop_loss_pct'])
         if tp is None or sl is None or not 0<tp<=1 or not 0<sl<1:
@@ -301,25 +303,38 @@ def review_stock_paths(ordered,root,now,*,memory_ok=lambda:True,time_budget=5.):
         # Reserve the first eligible opportunity without inspecting the bars.
         last[symbol]=t
         by_symbol[symbol].append((t,cohort,tp,sl,cost,start))
+    planned=sum(map(len,by_symbol.values()))
+    out['planned_opportunities']=planned
+    out['symbols_with_candidates']=len(by_symbol)
+    done=set()
+    def partial(reason):
+        if not data:
+            return {**out,'state':'RESOURCE_DEFERRED' if reason=='RESOURCE' else 'AUDIT_UNAVAILABLE',
+                    'partial':True,'symbols_evaluated':len(done)}
+        report=_summarize_paths(out,data,counts)
+        report.update(state='PARTIAL_RESEARCH_ONLY',partial=True,
+                      symbols_evaluated=len(done),error_type=reason)
+        report['empirical']['validation_passed']=False
+        return report
     if not by_symbol:
-        return _summarize_paths(out,data,counts)
+        return {**_summarize_paths(out,data,counts),'partial':False,'symbols_evaluated':0}
     try:
         with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.5)) as db:
             db.execute('PRAGMA query_only=ON')
             db.execute('PRAGMA cache_size=-2048')
             db.execute('PRAGMA mmap_size=0')
             db.set_progress_handler(lambda:int(time.monotonic()>=deadline),1000)
-            for symbol in STOCKS:
+            for symbol in stock_symbols:
                 if symbol not in by_symbol:
                     continue
                 if not guard():
-                    return {**out,'state':'RESOURCE_DEFERRED'}
+                    return partial('RESOURCE')
                 raw=[]
                 for i,(key,payload) in enumerate(db.execute(
                     "SELECT ts,substr(payload,1,2048) FROM bars WHERE symbol=? AND feed='iex' ORDER BY ts DESC LIMIT ?",
                     (symbol,STOCK_BAR_LIMIT))):
                     if i%128==0 and not guard():
-                        return {**out,'state':'RESOURCE_DEFERRED'}
+                        return partial('RESOURCE')
                     try:
                         bar=json.loads(payload)
                         if not isinstance(bar,dict) or timestamp(bar.get('t',bar.get('timestamp')))!=timestamp(key):
@@ -337,12 +352,12 @@ def review_stock_paths(ordered,root,now,*,memory_ok=lambda:True,time_budget=5.):
                 del clean
                 for i,(t,cohort,tp,sl,cost,start) in enumerate(by_symbol[symbol]):
                     if i%32==0 and not guard():
-                        return {**out,'state':'RESOURCE_DEFERRED'}
+                        return partial('RESOURCE')
                     data.append(_recorded_outcome(index,t,cohort,tp,sl,cost,start))
                 del index
+                done.add(symbol)
     except (sqlite3.Error,OSError,ValueError,OverflowError) as exc:
-        return {**out,'state':'RESOURCE_DEFERRED' if not guard() else 'AUDIT_UNAVAILABLE',
-                'error_type':type(exc).__name__}
+        return partial('RESOURCE' if not guard() else type(exc).__name__)
     if not guard():
-        return {**out,'state':'RESOURCE_DEFERRED'}
-    return _summarize_paths(out,data,counts)
+        return partial('RESOURCE')
+    return {**_summarize_paths(out,data,counts),'partial':False,'symbols_evaluated':len(done)}
