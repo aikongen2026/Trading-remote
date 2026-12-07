@@ -15,3 +15,11 @@ Repository: [Trading-remote / main](https://github.com/aikongen2026/Trading-remo
 | Kontroller | tests/, .github/workflows/, JavaScript-regresjonstester |
 
 Eksakt PAPER/SIM-endpoint og kontokontroll. Ekstern Alpaca-kobling kan være begrenset til markedsdata, ikke bevis på samme konto. Valgfrie kilders status skal være synlig. Se [Alpaca review](https://github.com/aikongen2026/Trading-remote/blob/main/docs/ALPACA_DATA_REVIEW.md), [markedsterminal](https://github.com/aikongen2026/Trading-remote/blob/main/docs/MARKET_TERMINAL.md), [lagringskapasitet](https://github.com/aikongen2026/Trading-remote/blob/main/docs/EXPANDED_STATE_CAPACITY.md). Ingen autentiseringsverdier, konto-ID eller private driftsopplysninger.
+
+## Resource/source paths added 2026-12-07
+
+- `ai_training_worker.py`: bounded history page-cache advice, measured admission.
+- `quote_fallback.py`: flat-only, feed/session scoped three-second reuse; bypass any broker exposure/intent/uncertainty.
+- `alpaca_v49.EndpointBudgets`: documented provider-origin scopes, physical attempts through `AlpacaRest._req`, optional reserve preflights.
+- `treasury_source.parse_usgs_feed` + `intelligence_engine` + world panel: official bounded date-only context fallback, precise degraded-source and market-freshness labels.
+

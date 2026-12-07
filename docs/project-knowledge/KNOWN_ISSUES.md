@@ -15,3 +15,16 @@
 | Helhetskontroll | Morgen-/kveldskontroll. Direkte innlogget UI og full meglerregnskapstilgang kan mangle. | Verifiserte funksjonstester og rapport over faktisk sjekket/ikke sjekket. |
 
 Ingen åpne saker gir tillatelse til å svekke risiko eller publisere private data. Oppdater kun etter dokumentert endring.
+
+## Oppfølging etter PR 103–106 (2026-12-07)
+
+| Problem | Nyeste dokumenterte tekniske status | Ferdigkriterium |
+|---|---|---|
+| Treningsminne | PR 103 published; new model training completed. Cache advice still not directly observed. | Successful later comparable training under sustained cache pressure with original reserves, stable trading latency and no OOM. |
+| REST-overbelastning | PR 104 bounded flat-candidate reuse; PR 105 split provider quota scopes and transport counts. Discovery left API-budget pause before regular session. | Actual regular-session scan, fresh quotes and stable per-scope counts; unchanged execution protection. |
+| Kildehelse | PR 106 tested official USGS fallback and precise UI source states; first deployed USGS read still degraded. | Verified official response/format and successful source read; retain GDELT backoff and Saxo denied status until provider entitlement/availability actually changes. |
+| Ordreinngang | Entry validation and data/edge gates remain restrictive. No forced orders or automatic fallback. | Trace real qualifying candidate through all checks, verified PAPER broker response and fill if observed. Distinguish no opportunity from broken execution. |
+| V7 | No repeat shadow pilot. Formal freeze/holdout unchanged, operational integration not approved by evidence. | Independent compatible net-payoff/target-stop-timeout evidence and all original risk/ownership/entry controls. |
+
+See main docs TRAINING_CACHE_HEADROOM.md, FLAT_QUOTE_REST_REUSE.md, ALPACA_QUOTA_SCOPES.md, WORLD_SOURCE_DIAGNOSTICS.md.
+

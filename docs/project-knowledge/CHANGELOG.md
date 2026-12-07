@@ -27,6 +27,11 @@ Utfyllende historikk: [sammenflettede PR-er](https://github.com/aikongen2026/Tra
 
 | 2026-12-06 | [102](https://github.com/aikongen2026/Trading-remote/pull/102) | Tidsavgrenset, frosset V7-skyggeprøve i delt quote-forskning. 622 tester, fire nye, 10 CI-arbeidsflyter bestått. Main 39ea373, Render live 03.27 norsk tid med PAPER/SIM-oppstart. Første faktiske prøvevindu gjenstår å observere. Ingen ordre- eller risikoendring. |
 
+| 2026-12-07 | [103](https://github.com/aikongen2026/Trading-remote/pull/103) | Scoped history cache advice, 628 tests / 10 workflows. Main 38d11ab, Render live 13.29. New model completion observed; sustained cache recovery not measured. |
+| 2026-12-07 | [104](https://github.com/aikongen2026/Trading-remote/pull/104) | Bounded flat-candidate REST reuse and separate budget reasons; 636 tests / 14 workflows. Main 428ffd2, Render live 13.56. Original execution and freshness gates. |
+| 2026-12-07 | [105](https://github.com/aikongen2026/Trading-remote/pull/105) | Provider quota separation and physical REST attempt counting; 642 tests / 14 workflows. Main 9a2fb31, Render live 14.05. Discovery API-budget pause cleared before regular session; full scan not yet verified. |
+| 2026-12-07 | [106](https://github.com/aikongen2026/Trading-remote/pull/106) | Official USGS fallback and accurate source-status labels; 645 tests / 11 workflows. Main 3667f5f, Render live 14.09. USGS, GDELT and Saxo provider problems still observed. No new order authority. |
+
 Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og verifisert resultat. Ikke erstatt historikken. Ingen private logger eller telemetri.
 
 2026-12-05/06: Added a stable continuity skill and a GitHub marketplace source on the documentation branch. Source created only; actual workspace import, installation and synchronization must be confirmed separately. No runtime or strategy change.
