@@ -2,7 +2,6 @@ import tempfile
 import time
 import unittest
 from collections import Counter
-from pathlib import Path
 from unittest.mock import patch
 
 from v7_history_recovery import Recovery,window_index,compatible,fetch_alpaca_window
@@ -105,7 +104,7 @@ class HistoryRecoveryTests(unittest.TestCase):
         with patch.object(AlpacaRest,'_api_budget',object()), \
              patch.object(AlpacaRest,'_req',return_value={'bars':{'GLD':[]}}) as req, \
              patch('v7_history_recovery.time.time',return_value=NOW):
-            self.assertEqual(fetch_alpaca_window(cfg,'iex','GLD',AT,3),[])
+            self.assertEqual(fetch_alpaca_window(cfg,'iex','GLD',int(AT),3),[])
             args,kw=req.call_args
             self.assertEqual(args,('GET','https://data.alpaca.markets/v2/stocks/bars'))
             self.assertEqual(kw['params']['feed'],'iex')
@@ -113,8 +112,8 @@ class HistoryRecoveryTests(unittest.TestCase):
             self.assertEqual(kw['params']['limit'],4)
             self.assertEqual(kw['budget_reserve'],20)
             with self.assertRaises(ValueError):
-                fetch_alpaca_window(cfg,'sip','GLD',AT,3)
+                fetch_alpaca_window(cfg,'sip','GLD',int(AT),3)
             cfg.paper=False
             with self.assertRaises(ValueError):
-                fetch_alpaca_window(cfg,'iex','GLD',AT,3)
+                fetch_alpaca_window(cfg,'iex','GLD',int(AT),3)
             self.assertEqual(req.call_count,1)
