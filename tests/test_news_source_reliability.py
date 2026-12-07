@@ -226,6 +226,56 @@ class NewsSourceReliabilityTests(unittest.TestCase):
         self.assertEqual(len(self.engine.items),0)
         self.assertIsNone(self.engine._source_diagnostics_snapshot()['usgs']['latest_item_age_sec'])
 
+
+    def test_usgs_feed_fallback_preserves_date_only_context_and_endpoint_validators(self):
+        from treasury_source import USGS_FEED_URL
+        now=datetime(2026,12,5,12,tzinfo=UTC)
+        listing=Response('<html><p>Changed listing markup</p></html>',headers={'ETag':'wrong-html'})
+        xml=('<rss><channel><item><title>USGS oil resources update</title>'
+             '<link>https://www.usgs.gov/news/national-news-release/oil-resources-update</link>'
+             '<pubDate>Fri, 04 Dec 2026 22:30:00 GMT</pubDate></item></channel></rss>')
+        feed=Response(xml,headers={'ETag':'feed-v1'})
+        with patch('intelligence_engine.utc_now',return_value=now), \
+             patch('intelligence_engine.PUBLIC_FEEDS',{'usgs':'https://www.usgs.gov/news/news-releases/national-news-releases'}), \
+             patch.object(self.engine,'_provider_get',side_effect=[listing,feed,Response(status=304)]) as get:
+            self.engine._poll_world()
+            self.engine._poll_world()
+        self.assertTrue(listing.closed and feed.closed)
+        self.assertEqual(get.call_count,3)
+        self.assertEqual(get.call_args_list[1].args[0],USGS_FEED_URL)
+        self.assertEqual(get.call_args_list[1].kwargs['headers'],{})
+        self.assertEqual(get.call_args_list[2].args[0],USGS_FEED_URL)
+        self.assertEqual(get.call_args_list[2].kwargs['headers'],{'If-None-Match':'feed-v1'})
+        self.assertEqual(len(self.engine.items),0)
+        self.assertEqual(self.engine.world['dated_context'][0]['published_at'],'2026-12-04')
+        d=self.engine._source_diagnostics_snapshot()['usgs']
+        self.assertEqual(d['transport'],'OFFICIAL_RSS')
+        self.assertEqual(d['publication_precision'],'DATE')
+        self.assertIsNone(d['latest_item_age_sec'])
+        self.assertNotIn('error_code',d)
+
+    def test_usgs_feed_rejects_wrong_origin_future_date_and_updated_only(self):
+        from treasury_source import parse_usgs_feed
+        now=datetime(2026,12,5,12,tzinfo=UTC)
+        for link,tag,when in (
+            ('https://evil.invalid/news/national-news-release/fixture','pubDate','Fri, 04 Dec 2026 22:30:00 GMT'),
+            ('https://www.usgs.gov/news/national-news-release/fixture','pubDate','Sun, 06 Dec 2026 22:30:00 GMT'),
+            ('https://www.usgs.gov/news/national-news-release/fixture','updated','2026-12-04T22:30:00Z')):
+            body='<rss><channel><item><title>Fixture</title><link>'+link+'</link><'+tag+'>'+when+'</'+tag+'></item></channel></rss>'
+            with self.assertRaises(ValueError):
+                parse_usgs_feed(body,now=now)
+        with self.assertRaises(ValueError):
+            parse_usgs_feed('<!DOCTYPE rss [<!ENTITY x "fixture">]><rss/>',now=now)
+
+    def test_source_error_reason_allowlist_never_exposes_raw_exception(self):
+        self.engine._source_failure('usgs',ValueError('USGS_FEED_UNVERIFIED'))
+        self.assertEqual(self.engine.source_diagnostics['usgs']['error_code'],'USGS_FEED_UNVERIFIED')
+        self.engine._source_failure('usgs',ValueError('private fixture'))
+        self.assertNotIn('error_code',self.engine.source_diagnostics['usgs'])
+        self.engine._source_failure('usgs',ValueError('USGS_FEED_UNVERIFIED'))
+        self.engine._source_success('usgs',[])
+        self.assertNotIn('error_code',self.engine.source_diagnostics['usgs'])
+
     def test_gdelt_bounded_json_and_retry_after(self):
         response=Response(json.dumps({'articles':[]}))
         with patch.object(self.engine,'_provider_get',return_value=response):
