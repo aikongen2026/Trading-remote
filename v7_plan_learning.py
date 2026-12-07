@@ -80,6 +80,17 @@ def geometry(market, context, tp, sl):
     return dict(minutes=int(hold//60), tp=tp, sl=sl, trail_activate=ta, trail_stop=ts)
 
 
+def stock_session_path(t, start, minutes):
+    """Shared standard-session constraint; absent early-close bars stay missing."""
+    zone=ZoneInfo('America/New_York')
+    decision=datetime.fromtimestamp(t,zone)
+    end=datetime.fromtimestamp(start+minutes*60,zone)
+    return (decision.weekday()<5 and decision.date()==end.date()
+            and decision.hour*60+decision.minute>=570
+            and end.hour*60+end.minute<=960
+            and not (end.hour==16 and end.minute==0 and end.second!=0))
+
+
 def path_label(bars, start, g, cost, *, held=None):
     """Replay complete later minute bars, adverse ordering for ambiguity.
 
@@ -258,16 +269,9 @@ def candidate_samples(root, ordered, now, *, memory_ok=lambda:True, time_budget=
                         held={'avg_entry':entry,'peak':peak,'minutes':remaining}
                         f.extend(((price/entry-1)*10000,(price/peak-1)*10000,float(remaining)))
                     n=held['minutes'] if held else g['minutes']
-                    if market=='STOCK':
-                        zone=ZoneInfo('America/New_York')
-                        decision=datetime.fromtimestamp(t,zone)
-                        end=datetime.fromtimestamp(at+n*60,zone)
-                        if (decision.weekday()>=5 or decision.date()!=end.date()
-                                or decision.hour*60+decision.minute<570
-                                or end.hour*60+end.minute>960
-                                or (end.hour==16 and end.minute==0 and end.second!=0)):
-                            counts['stock_outside_standard_session']+=1
-                            continue
+                    if market=='STOCK' and not stock_session_path(t,at,n):
+                        counts['stock_outside_standard_session']+=1
+                        continue
                     if at+n*60+120>now:
                         counts[market+'_'+kind+'_not_mature']+=1
                         continue
