@@ -110,7 +110,14 @@ def small_research_allowed(budget):
     return budget.get('telemetry_allowed') is True or budget.get('small_research_allowed') is True
 
 
-def stream_quotes_first(symbols, intelligence, stale_sec, rest_fetch):
+def stream_origin_matches(row, *, feed=None, market=None):
+    """Unknown origin is not eligible when a caller specifies a source."""
+    return ((feed is None or str(row.get('feed') or '').lower() == str(feed).lower())
+            and (market is None or str(row.get('market') or '').upper() == str(market).upper()))
+
+
+def stream_quotes_first(symbols, intelligence, stale_sec, rest_fetch, *,
+                        expected_feed=None, expected_market=None):
     """REST is only used for symbols lacking a fresh, valid stream quote."""
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).timestamp()
@@ -123,6 +130,8 @@ def stream_quotes_first(symbols, intelligence, stale_sec, rest_fetch):
     for symbol in symbols:
         q = live.get(symbol) or {}
         try:
+            if not stream_origin_matches(q, feed=expected_feed, market=expected_market):
+                raise ValueError('wrong_stream_origin')
             stamp = datetime.fromisoformat(str(q['ts']).replace('Z', '+00:00')).timestamp()
             bid, ask = float(q['bid']), float(q['ask'])
             if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask >= bid and -2 <= now - stamp <= stale_sec):
@@ -139,7 +148,7 @@ def stream_quotes_first(symbols, intelligence, stale_sec, rest_fetch):
     return out
 
 
-def merge_stream_bars(cache, symbols, intelligence, limit=160, *, feed=None):
+def merge_stream_bars(cache, symbols, intelligence, limit=160, *, feed=None, expected_market=None):
     """Drain bounded minute-bar history already received over the existing stream.
 
     No REST call and no invented timestamps. Forming bars are excluded.
@@ -159,6 +168,8 @@ def merge_stream_bars(cache, symbols, intelligence, limit=160, *, feed=None):
         valid = []
         for b in bars:
             try:
+                if not stream_origin_matches(b, feed=feed, market=expected_market):
+                    continue
                 bar = canonical_bar(b)
                 if bar is not None and stamp(bar['t']) + 60 <= now:
                     valid.append(bar)

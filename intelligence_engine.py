@@ -1108,7 +1108,7 @@ class IntelligenceEngine:
             self._crypto_thread = threading.Thread(target=self._crypto_stream_loop, name="crypto-stream-v3", daemon=True)
             self._crypto_thread.start()
 
-    def _consume_stream_message(self, m: Dict[str, Any], market: str) -> None:
+    def _consume_stream_message(self, m: Dict[str, Any], market: str, *, feed=None) -> None:
         typ = m.get("T")
         sym = str(m.get("S") or "").upper()
         if not sym:
@@ -1122,6 +1122,8 @@ class IntelligenceEngine:
                 "bid_size": safe_float(m.get("bs")), "ask_size": safe_float(m.get("as")),
                 "ts": str(m.get("t") or utc_now().isoformat()), "market": market,
             }
+            if feed is not None:
+                snap["feed"] = feed
             # An invalid/out-of-order packet must not displace a newer good quote.
             if not (math.isfinite(snap["bid"]) and math.isfinite(snap["ask"]) and 0 < snap["bid"] <= snap["ask"]):
                 return
@@ -1145,6 +1147,9 @@ class IntelligenceEngine:
                 bar = {"t": str(m.get("t") or ""), "o": safe_float(m.get("o")),
                        "h": safe_float(m.get("h")), "l": safe_float(m.get("l")),
                        "c": safe_float(m.get("c")), "v": safe_float(m.get("v"))}
+                if feed is not None:
+                    self.live_bars[key]["feed"] = feed
+                    bar.update(feed=feed, market=market)
                 if bar["t"] and bar["c"] > 0:
                     self.stream_bar_history[key].append(bar)
 
@@ -1180,7 +1185,7 @@ class IntelligenceEngine:
                     msgs = json.loads(raw)
                     if isinstance(msgs, dict): msgs = [msgs]
                     for m in msgs if isinstance(msgs, list) else []:
-                        if isinstance(m, dict): self._consume_stream_message(m, "STOCK")
+                        if isinstance(m, dict): self._consume_stream_message(m, "STOCK", feed=feed)
                 self.source_health["stock_stream"] = "RECONNECTING"
             except Exception as exc:
                 self.source_health["stock_stream"] = f"ERR:{type(exc).__name__}"
@@ -1265,7 +1270,7 @@ class IntelligenceEngine:
                     for message in self._crypto_stream_messages(raw):
                         if message.get("T") == "error":
                             raise RuntimeError("Crypto stream server rejected request")
-                        self._consume_stream_message(message, "CRYPTO")
+                        self._consume_stream_message(message, "CRYPTO", feed="crypto")
                 self.source_health["crypto_stream"] = "RECONNECTING"
             except Exception as exc:
                 # Only error categories: never put credentials or server responses in status.
