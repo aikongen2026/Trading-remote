@@ -241,7 +241,7 @@ def crypto_snapshot_rows(path,now,*,time_budget=4,memory_ok=lambda:True):
 def journal_samples(root,now,time_budget=12,memory_ok=lambda:True):
     """Sample ID windows and a separate bounded crypto cohort, without outcome selection."""
     path=Path(root)/'learning_v3.sqlite'
-    groups={'STOCK':[],'CRYPTO':[],'CRYPTO_TECH':[],'STOCK_TECH':[],'STOCK_EXIT':[]}
+    groups={'STOCK':[],'CRYPTO':[],'CRYPTO_TECH':[],'STOCK_TECH':[],'STOCK_EXIT':[],'CRYPTO_EXIT':[]}
     meta={'state':'UNAVAILABLE','source':'learning_v3.sqlite','rows':0,'windows_read':0,'windows_planned':0,'partial':False,
           'sampling_plan':'FIXED_ID_WINDOWS_64_V1','max_rows':JOURNAL_WINDOWS*JOURNAL_WINDOW_WIDTH,
           'exit_nonoverlap_seconds':EXIT_SAMPLE_EMBARGO}
@@ -304,15 +304,15 @@ def journal_samples(root,now,time_budget=12,memory_ok=lambda:True):
         m=r['market']
         if m not in ('STOCK','CRYPTO'): continue
         t=epoch(r['ts']);age=num(r['quote_age_sec']);q=num(r['position_qty'])
-        if m=='STOCK' and q is not None and q>1e-9: m='STOCK_EXIT'
+        if q is not None and q>1e-9: m=m+'_EXIT'
         c=counts[m];c['raw']+=1
         cost=num(r['estimated_cost_bps']);price=num(r['price'])
         symbol=str(r['symbol'] or '').upper().replace('/','')
         if (t is None or not now-90*86400<=t<=now-EMBARGO or
-                age is None or not 0<=age<=20 or q is None or (m!='STOCK_EXIT' and abs(q)>1e-9) or
+                age is None or not 0<=age<=20 or q is None or (not m.endswith('_EXIT') and abs(q)>1e-9) or
                 price is None or price<=0 or cost is None or not 0<=cost<=2000 or
                 not re.fullmatch(r'[A-Z0-9._-]{1,30}',symbol) or
-                r['event_type']!='SNAPSHOT' or num(r['signal']) is None or (m!='STOCK_EXIT' and num(r['signal'])<=0)):
+                r['event_type']!='SNAPSHOT' or num(r['signal']) is None or (not m.endswith('_EXIT') and num(r['signal'])<=0)):
             c['excluded']+=1;continue
         # Predeclared technical-only cohort is not conditioned on availability
         # of unrelated news, regime or composite features. Missing values remain
@@ -326,6 +326,13 @@ def journal_samples(root,now,time_budget=12,memory_ok=lambda:True):
             else:
                 ordered.append((t,r['id'],lane,symbol,tech,cost,r))
         if m=='STOCK_EXIT':
+            continue
+        if m=='CRYPTO_EXIT':
+            tech=[num(r[k]) for k in CRYPTO_TECHNICAL_FEATURES]
+            if any(v is None or abs(v)>1e5 for v in tech) or tech[-2]<0:
+                counts[m]['missing_features']+=1
+            else:
+                ordered.append((t,r['id'],m,symbol,tech,cost,r))
             continue
         if m=='CRYPTO':
             lane='CRYPTO_TECH'
@@ -346,25 +353,25 @@ def journal_samples(root,now,time_budget=12,memory_ok=lambda:True):
     last={}
     for t,_id,m,symbol,x,cost,r in sorted(ordered,key=lambda x:(x[0],x[1])):
         key=(m,symbol)
-        # A held-stock exit uses a 15m reference label (+2m tolerance),
+        # A held-position exit uses a 15m reference label (+2m tolerance),
         # not a 60m entry label. Keep the longer training/holdout embargo.
-        gap=EXIT_SAMPLE_EMBARGO if m=='STOCK_EXIT' else EMBARGO
+        gap=EXIT_SAMPLE_EMBARGO if m.endswith('_EXIT') else EMBARGO
         if t-last.get(key,-math.inf)<gap:
             counts[m]['overlap']+=1;continue
         last[key]=t
         counts[m]['selected']+=1
-        outcome=num(r['outcome_15m'] if m=='STOCK_EXIT' else r['outcome_60m'])
+        outcome=num(r['outcome_15m'] if m.endswith('_EXIT') else r['outcome_60m'])
         if outcome is None or not -1<outcome<=10:
             counts[m]['missing_label']+=1;continue
         # The exit target is the reference-price advantage of selling now vs
         # waiting 15 minutes; neither is an executed sale. Do not deduct a
         # second full round-trip cost. Apply the same extra 25bp stress later.
-        if m=='STOCK_EXIT':
+        if m.endswith('_EXIT'):
             groups[m].append((t,x,-outcome*10000,None))
         else:
             groups[m].append((t,x,outcome*10000-cost,{'action':r['action'],'ev':num(r['expected_value_bps'])}))
     meta['markets']={m:dict(c) for m,c in counts.items()}
-    meta['note']='Sampled flat positive snapshots; separate technical-only stock and crypto cohorts; separate held-stock 15m exit labels. Crypto coverage uses fixed indexed time buckets and no outcome selection. Legacy session, ownership and feed provenance incomplete. No realized fill claim.'
+    meta['note']='Sampled flat positive snapshots; separate technical-only stock and crypto cohorts; separate held-stock and held-crypto 15m exit labels. Crypto coverage uses fixed indexed time buckets and no outcome selection. Legacy session, ownership and feed provenance incomplete. No realized fill claim.'
     return groups,meta
 
 
@@ -550,6 +557,8 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True):
     models['pilot_stock']=fit(journal['STOCK_TECH'],TECHNICAL_FEATURES,'net_mark')
     models['pilot_stock']['cohort']='PREDECLARED_TECHNICAL_ONLY'
     models['exit_stock']=fit(journal['STOCK_EXIT'],TECHNICAL_FEATURES,'exit_mark')
+    models['exit_crypto']=fit(journal['CRYPTO_EXIT'],CRYPTO_TECHNICAL_FEATURES,'exit_mark')
+    models['exit_crypto'].update(cohort='PREDECLARED_HELD_CRYPTO_TECHNICAL_ONLY',order_authority=False)
     del journal
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
     stock,sources['stock']=stock_samples(root,now,memory_ok=memory_ok)
