@@ -42,13 +42,23 @@ def window_index(rows, at, n, now):
     return index
 
 
+def checked_window(index, observed, at, n):
+    """Return the same complete-window eligibility plus a bounded reason code."""
+    if not index:
+        return None,'empty'
+    if any(t in index and index[t]!=bar for t,bar in observed.items()):
+        return None,'conflict'
+    if any(b['v']<=0 for b in index.values()):
+        return None,'zero_volume'
+    if (len(index)!=n or any(t not in index for t in observed)
+            or any(at+i*60 not in index for i in range(n))):
+        return None,'gap'
+    return [index[at+i*60] for i in range(n)],None
+
+
 def compatible(index, observed, at, n):
     """Compare every observed minute before using an entire alternative path."""
-    if any(t not in index or index[t]!=bar for t,bar in observed.items()):
-        return None
-    if len(index)!=n or any(b['v']<=0 for b in index.values()):
-        return None
-    return [index[at+i*60] for i in range(n)]
+    return checked_window(index,observed,at,n)[0]
 
 
 def fetch_alpaca_window(cfg, feed, symbol, at, n):
@@ -128,8 +138,10 @@ class Recovery:
                         if (data.get('feed'),data.get('symbol'),data.get('start'),data.get('minutes'))!=(feed,symbol,at,n):
                             raise ValueError('history_cache_identity')
                         index=window_index(data.get('bars'),at,n,self.now)
-                        bars=compatible(index,observed,at,n)
+                        bars,reason=checked_window(index,observed,at,n)
                         self.counts['cached_complete' if bars else 'cached_unusable']+=1
+                        if reason:
+                            self.counts['cached_reject_'+reason]+=1
                         return bars
                     if feed=='crypto':
                         rows=db.execute(
@@ -140,11 +152,11 @@ class Recovery:
                             index=window_index([dict(r) for r in rows],at,n,self.now)
                             # Conflicting or non-traded recorded bars cannot be
                             # replaced by a new provider revision.
-                            if (any(t in observed and observed[t]!=b for t,b in index.items())
-                                    or any(b['v']<=0 for b in index.values())):
+                            bars,reason=checked_window(index,observed,at,n)
+                            if reason in ('conflict','zero_volume'):
                                 self.counts['archive_conflict_or_zero_volume']+=1
+                                self.counts['archive_reject_'+reason]+=1
                                 return None
-                            bars=compatible(index,observed,at,n)
                             if bars:
                                 self.counts['existing_rest_archive_complete']+=1
                                 return bars
@@ -193,11 +205,12 @@ class Recovery:
                             'minutes':n,'bars':list(index.values())},immutable=True,now=self.now)
                         responses[key]=index
                     index=responses[key]
-                    bars=compatible(index,observed,at,n)
+                    bars,reason=checked_window(index,observed,at,n)
                     t,_,kind,x,g,cost,held=candidate
                     result=path_label(bars,at,g,cost,held=held) if bars else None
                     if result is None:
                         self.counts['provider_unusable']+=1
+                        self.counts['provider_reject_'+(reason or 'label')]+=1
                         continue
                     market='STOCK' if feed=='iex' else 'CRYPTO'
                     cov=coverage[market]
