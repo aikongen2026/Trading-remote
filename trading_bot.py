@@ -634,6 +634,7 @@ class AlpacaRest:
         json_body: Any | None = None,
         timeout: Tuple[int, int] = (4, 20),
         allow_404: bool = False,
+        budget_reserve: Optional[int] = None,
     ) -> Any:
         if "api.alpaca.markets" in url and not url.startswith("https://paper-api.alpaca.markets/"):
             raise RuntimeError("PAPER_ONLY_BLOCK: live Alpaca endpoint refused")
@@ -642,17 +643,19 @@ class AlpacaRest:
         last_error: Optional[Exception] = None
         # Optional charts retry on the next visible refresh. The trading
         # client's existing transport retry behavior remains unchanged.
-        attempts = 1 if getattr(self, '_chart_budget_reserve', None) is not None else 3
+        reserve=budget_reserve if budget_reserve is not None else getattr(self,'_chart_budget_reserve',None)
+        attempts=1 if reserve is not None else 3
         for attempt in range(attempts):
             # Charge every physical attempt, including retries. A local
             # quota refusal is not a network failure and is not retried.
             budget=self._api_budget
             if budget is not None:
-                reserve=getattr(self,'_chart_budget_reserve',None)
                 if reserve is None:
                     budget.before(url)
                 elif not budget.try_before(url,reserve=reserve):
-                    raise RuntimeError('chart_api_budget')
+                    raise RuntimeError('context_api_budget' if budget_reserve is not None else 'chart_api_budget')
+            elif budget_reserve is not None:
+                raise RuntimeError('context_api_budget')
             try:
                 r = self.s.request(method, url, params=params, json=json_body, timeout=timeout, allow_redirects=False)
                 if r.status_code == 429:
@@ -893,6 +896,32 @@ class AlpacaRest:
                 self._api_budget.note_429(url)
             raise
         return data if isinstance(data, dict) else {}
+
+    def delayed_context_bars(self,symbols,start_iso,end_iso):
+        """One optional, bounded historical SIP request, never for execution."""
+        from world_market_context import context_symbols
+        wanted=list(dict.fromkeys(symbols))
+        if not wanted:
+            return {}
+        if (len(wanted)>25 or not set(wanted)<=set(context_symbols())
+                or self.cfg.paper is not True
+                or self.cfg.trading_base.rstrip('/')!='https://paper-api.alpaca.markets'
+                or self.cfg.data_base.rstrip('/')!='https://data.alpaca.markets'):
+            raise ValueError('CONTEXT_SCOPE')
+        start=parse_any_ts(start_iso)
+        end=parse_any_ts(end_iso)
+        if start is None or end is None or not 0<(end-start).total_seconds()<=5400:
+            raise ValueError('CONTEXT_WINDOW')
+        data=self._req('GET','https://data.alpaca.markets/v2/stocks/bars',
+                       params={'symbols':','.join(wanted),'timeframe':'5Min','limit':500,
+                               'feed':'sip','adjustment':'raw','sort':'desc',
+                               'start':start_iso,'end':end_iso},
+                       timeout=(4,8),budget_reserve=20)
+        if not isinstance(data,dict) or not isinstance(data.get('bars'),dict):
+            raise ValueError('CONTEXT_INVALID_RESPONSE')
+        if data.get('next_page_token'):
+            raise ValueError('CONTEXT_INCOMPLETE_PAGE')
+        return data['bars']
 
     def bars(
         self,
@@ -3138,6 +3167,7 @@ def main() -> None:
 
             mark_phase('stock_telemetry_enqueue')
             # CRYPTO 24/7 -----------------------------------------------------
+            crypto_quotes = {}
             if trade_crypto:
                 if not crypto_symbols:
                     notes.append("Ingen crypto_symbols i control.json.")
@@ -3631,7 +3661,7 @@ def main() -> None:
             if intelligence_enabled and time.monotonic()-last_crypto_context_update>=30:
                 last_crypto_context_update=time.monotonic()
                 try:
-                    context=intelligence.refresh_crypto_context(crypto_bars_cache.research_bars)
+                    context=intelligence.refresh_crypto_context(crypto_bars_cache.research_bars,quotes=crypto_quotes)
                     print("CRYPTO_WORLD_COVERAGE "+json.dumps({k:context[k] for k in (
                         "configured_count","displayed_count","fresh_quotes","complete_returns")},sort_keys=True),flush=True)
                 except Exception as exc:

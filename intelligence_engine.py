@@ -559,6 +559,8 @@ class IntelligenceEngine:
         self.stream_bar_history = defaultdict(lambda: deque(maxlen=180))
         # Read-only world context, separate from execution/stream caches.
         self._crypto_context_bars = {}
+        self._crypto_context_quotes = {}
+        self._market_delayed_context = {}
         self.quote_history: Dict[str, Deque[Dict[str, Any]]] = defaultdict(lambda: deque(maxlen=30))
         self.journal = SignalJournal(os.path.join(state_dir, "learning_v3.sqlite"))
         self.sec_company_names: Dict[str, str] = {}
@@ -1447,11 +1449,21 @@ class IntelligenceEngine:
         market={}
         # Fixed-size context only; never subscribe, trade or fetch here.
         for symbol,raw in list(configured.items())[:64]:
-            q=self.live_quotes.get(symbol) or {}
-            ts=parse_ts(q.get("ts"))
-            bid,ask=safe_float(q.get("bid")),safe_float(q.get("ask"))
-            valid=bool(ts and 0<bid<=ask and math.isfinite(bid) and math.isfinite(ask)
-                       and 0<=(now-ts).total_seconds()<=30 and q.get("market")=="CRYPTO")
+            # Choose the newest real observation from the existing execution
+            # snapshot or stream. Never write this display cache into live_quotes.
+            candidates=[]
+            for source,q0 in (('ENGINE_CACHE',self._crypto_context_quotes.get(symbol) or {}),
+                              ('STREAM',self.live_quotes.get(symbol) or {})):
+                ts0=parse_ts(q0.get('ts'))
+                b,a=safe_float(q0.get('bid')),safe_float(q0.get('ask'))
+                if (ts0 and ts0<=now and 0<b<=a and math.isfinite(b) and math.isfinite(a)
+                        and q0.get('market')=='CRYPTO'):
+                    candidates.append((ts0,source,q0,b,a))
+            if candidates:
+                ts,quote_source,q,bid,ask=max(candidates,key=lambda x:(x[0],x[1]=='STREAM'))
+                valid=0<=(now-ts).total_seconds()<=30
+            else:
+                q,quote_source,bid,ask,valid={},None,0.,0.,False
             # REST-backed minute cache warms the display after restart. Stream
             # revisions win for matching completed timestamps from the same feed.
             marks=dict(bar_marks(self._crypto_context_bars.get(symbol,()),now))
@@ -1466,7 +1478,7 @@ class IntelligenceEngine:
             value=pct(marks[latest-900],marks[latest]) if complete else None
             if value is not None and not math.isfinite(value):
                 complete=False;value=None
-            market[symbol]={"quote_asof":q.get("ts"),"fresh":valid,
+            market[symbol]={"quote_asof":q.get("ts"),"quote_source":quote_source,"fresh":valid,
                 "spread_bps":(ask-bid)/((ask+bid)/2)*10000 if valid else None,
                 "return_15m":value,"return_state":"OK" if complete else "MISSING_BARS",
                 "return_asof":datetime.fromtimestamp(latest,UTC).isoformat() if complete else None,
@@ -1489,13 +1501,25 @@ class IntelligenceEngine:
             state="OK"
         self.source_health["crypto_analysis"]=state
 
-    def refresh_crypto_context(self, bar_reader):
-        """Called by existing engine cadence; no API calls or order authority."""
+    def refresh_crypto_context(self, bar_reader, *, quotes=None):
+        """Reuse existing engine bars/quotes, no API calls or order authority."""
         configured=self._crypto_context_symbols()
         snapshot={key:list(bar_reader(raw,20))[-20:] for key,raw in list(configured.items())[:64]}
+        quote_snapshot={}
+        now=utc_now()
+        for key,raw in list(configured.items())[:64]:
+            q=(quotes.get(raw) or quotes.get(str(raw).upper()) or quotes.get(key)) if isinstance(quotes,dict) else None
+            if not isinstance(q,dict):
+                continue
+            stamp=q.get('t') or q.get('timestamp')
+            ts=parse_ts(stamp) if isinstance(stamp,str) and len(stamp)<=80 else None
+            b,a=safe_float(q.get('bp')),safe_float(q.get('ap'))
+            if ts and ts<=now and 0<b<=a and math.isfinite(b) and math.isfinite(a):
+                quote_snapshot[key]={'ts':stamp,'bid':b,'ask':a,'market':'CRYPTO'}
         with self.lock:
             self._crypto_context_bars=snapshot
-            crypto=self._crypto_market_context(utc_now())
+            self._crypto_context_quotes=quote_snapshot
+            crypto=self._crypto_market_context(now)
             self.world={**self.world,"crypto":{**(self.world.get("crypto") or {}),**crypto}}
             self._set_crypto_health(crypto)
         return crypto
@@ -1514,6 +1538,43 @@ class IntelligenceEngine:
             self.world={**self.world,"crypto":crypto}
             self._set_crypto_health(crypto)
 
+    def _refresh_market_display_context(self):
+        """Ten-minute optional display-only SIP fallback; no trade input changes."""
+        from world_market_context import display_context,context_cutoff,delayed_rows
+        now=utc_now()
+        with self.lock:
+            current=display_context(self.regime_returns,self.market_times,self.market_windows,
+                                    self._market_delayed_context,now,self.cfg.stock_feed)
+        wanted=[s for s,row in current['rows'].items() if row['state']!='CURRENT']
+        source='market_context_sip'
+        if not wanted:
+            self.source_health[source]='OK:CURRENT_SUFFICIENT'
+            return
+        fetch=getattr(self.api,'delayed_context_bars',None)
+        if not callable(fetch):
+            return
+        self._source_attempt(source)
+        try:
+            cut=context_cutoff(now)
+            raw=fetch(wanted,(cut-timedelta(minutes=90)).isoformat(),cut.isoformat())
+            rows=delayed_rows(raw,cut,wanted)
+            with self.lock:
+                # Preserve the last real measurement on a partial/empty response.
+                for sym,row in rows.items():
+                    if row['asof']>=(self._market_delayed_context.get(sym) or {}).get('asof',''):
+                        self._market_delayed_context[sym]=row
+                self.source_health[source]=('OK_DELAYED:'+str(len(rows))+'/'+str(len(wanted))
+                    if rows else 'DEGRADED:NO_CONTEXT_BARS')
+                d=self.source_diagnostics.setdefault(source,{})
+                d.update(kind='MARKET_CONTEXT',state='OK' if rows else 'EMPTY',
+                         last_success_at=utc_now().isoformat(),covered_symbols=len(rows),
+                         requested_symbols=len(wanted),error=None,next_retry_at=None,
+                         http_status=200,cached=False)
+                d.pop('error_code',None)
+        except Exception as exc:
+            self.source_health[source]='DEGRADED:'+type(exc).__name__
+            self._source_failure(source,exc)
+
     def _poll_world(self):
         """One bounded background worker, ten-minute cadence, per-source backoff."""
         for key, url in PUBLIC_FEEDS.items():
@@ -1531,19 +1592,24 @@ class IntelligenceEngine:
                 status = getattr(getattr(exc, "response", None), "status_code", None)
                 self.source_health[key] = "DEGRADED:" + type(exc).__name__ + (":"+str(status) if status else "")
                 self._source_failure(key, exc, self.world_retry[key])
+        self._refresh_market_display_context()
         self._recompute_news_scores()
+        from world_market_context import display_context,upcoming_calendar
         with self.lock:
             self.world = world_snapshot([asdict(x) for x in self.items],
                                         dict(self.regime_returns), self.market_asof,
                                         self.source_health, market_times=dict(self.market_times),
                                         market_windows=dict(self.market_windows))
+            self.world["market_context"]=display_context(
+                self.regime_returns,self.market_times,self.market_windows,
+                self._market_delayed_context,utc_now(),self.cfg.stock_feed)
             self.world["source_diagnostics"] = self._source_diagnostics_snapshot()
             self.world["dated_context"] = sorted(
                 list(self.context_news.get("treasury", []))[:5]+list(self.context_news.get("usgs", []))[:5],
                 key=lambda row:(row["published_at"],row["url"]),reverse=True)[:10]
-            self.world["calendar"] = sorted(
-                [{"at": d.isoformat(), "name": n, "source": "BLS"} for d, n in self.macro_events[:20]]
-                + list(self.extra_calendar), key=lambda e: e["at"])[:30]
+            self.world["calendar"] = upcoming_calendar(
+                [{"at": d.isoformat(), "name": n, "source": "BLS"} for d, n in self.macro_events]
+                + list(self.extra_calendar),utc_now())
             self.world["calendar_status"] = self.source_health.get("bls_calendar", "UNKNOWN")
             self.world["calendar_coverage"] = "BLS + official FOMC dates + EIA schedule; earnings unavailable"
             self.world["crypto"] = self._crypto_analysis()
@@ -1561,6 +1627,7 @@ class IntelligenceEngine:
         print("GLOBAL_MARKET_INTELLIGENCE_V5 " + json.dumps({
             "asof": self.world["asof"], "events": len(self.world["events"]),
             "market_fresh": self.world["market_fresh"],
+            "market_context_coverage":self.world["market_context"]["coverage"],
             "sources": self.world["source_health"], "mode": "PAPER/SIM",
             "coverage": self.world.get("coverage", {}),
             "sector_hypotheses": {k: v.get("hypothesis", 0)
@@ -1725,10 +1792,22 @@ class IntelligenceEngine:
                 self._source_failure(key, exc)
 
     # -------------------- scheduled macro-event radar --------------------
+    def _calendar_success(self,source,rows):
+        from world_market_context import upcoming_calendar
+        now=utc_now()
+        upcoming=upcoming_calendar(rows,now)
+        with self.lock:
+            d=self.source_diagnostics.setdefault(source,{})
+            d.update(kind='CALENDAR',state='OK',last_success_at=now.isoformat(),
+                     calendar_events=len(rows),next_event_at=upcoming[0]['at'] if upcoming else None,
+                     http_status=200,error=None,cached=False,next_retry_at=None)
+            d.pop('error_code',None)
+
     def _poll_extra_calendar(self):
         from economic_calendar import FED_CALENDAR, EIA_CALENDAR, fomc_events, eia_events
         events = []
         for key, url, parser in (("fomc_calendar", FED_CALENDAR, fomc_events), ("eia_calendar", EIA_CALENDAR, eia_events)):
+            self._source_attempt(key)
             try:
                 response = self._provider_get(url, timeout=(4, 10))
                 response.raise_for_status()
@@ -1739,8 +1818,10 @@ class IntelligenceEngine:
                     raise ValueError("NO_VERIFIED_FUTURE_EVENTS")
                 events.extend(rows)
                 self.source_health[key] = "OK:"+str(len(rows))
+                self._calendar_success(key,rows)
             except Exception as exc:
                 self.source_health[key] = "DEGRADED:"+type(exc).__name__
+                self._source_failure(key,exc)
         self.extra_calendar = events
 
     def _poll_bls_calendar(self) -> None:
@@ -1750,6 +1831,7 @@ class IntelligenceEngine:
         guesses the number before publication.
         """
         url = "https://www.bls.gov/schedule/news_release/bls.ics"
+        self._source_attempt('bls_calendar')
         try:
             r = self.session.get(url, timeout=(5, 20))
             r.raise_for_status()
@@ -1785,8 +1867,11 @@ class IntelligenceEngine:
             events.sort(key=lambda x: x[0])
             self.macro_events = events[:80]
             self.source_health["bls_calendar"] = f"OK:{len(self.macro_events)}"
+            self._calendar_success('bls_calendar',[{'at':d.isoformat(),'name':n,'source':'BLS'}
+                                                  for d,n in self.macro_events])
         except Exception as exc:
             self.source_health["bls_calendar"] = f"ERR:{type(exc).__name__}"
+            self._source_failure('bls_calendar',exc)
 
     def _update_event_blackout(self) -> None:
         """Block new entries near major scheduled BLS releases.

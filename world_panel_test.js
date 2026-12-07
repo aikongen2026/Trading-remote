@@ -69,3 +69,17 @@ data.world.market_fresh=false;
 panel.render(data,doc,now);
 assert.match(nodes.get('worldStatus').textContent,/Markedskurser.*utdaterte eller ufullstendige/);
 assert.match(nodes.get('worldSources').innerHTML,/Teknisk status/);
+
+
+data.world.market_context={coverage:{current:0,delayed:1,historical:0,missing:1,total:2},
+  rows:{XLE:{return:.012,asof:'2026-12-01T17:40:00Z',state:'SIP_DELAYED',feed:'sip',window:{minutes:55}}}};
+data.world.proxies={XLE:{return:null,asof:'2026-11-30T20:00:00Z',underlying:'Energy',data_label:'ETF proxy'}};
+data.world.sectors.ENERGY.benchmark='XLE';
+data.world.dated_context=[{source:'US Treasury',title:'Official fixture',published_at:'2026-11-30',url:'https://home.treasury.gov/news/press-releases/fixture'}];
+panel.render(data,doc,now);
+assert.match(nodes.get('worldProxies').innerHTML,/1\.20 %/);
+assert.match(nodes.get('worldProxies').innerHTML,/SIP.*forsinket/);
+assert.match(nodes.get('worldSectors').innerHTML,/forsinket/);
+assert.match(nodes.get('worldStatus').textContent,/1 forsinket/);
+assert.match(nodes.get('worldDatedContext').innerHTML,/Publisert/);
+assert.match(nodes.get('worldDatedContext').innerHTML,/Sist kontrollert/);
