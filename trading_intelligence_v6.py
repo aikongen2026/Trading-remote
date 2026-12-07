@@ -279,7 +279,23 @@ def journal_samples(root,now,time_budget=12,memory_ok=lambda:True):
     meta['base_rows']=len(unique)
     unique.update({r['id']:r for r in extra})
     meta['crypto_additional_rows']=len(unique)-meta['base_rows']
+    from stock_learning_universe import universe, sample_journal
+    stock_symbols,universe_meta=universe(root,now)
+    before=len(unique)
+    if stock_symbols:
+        stock_extra,stock_meta=sample_journal(path,now,stock_symbols,JOURNAL_FIELDS,
+            time_budget=min(8.,max(0.,time_budget)),memory_ok=memory_ok)
+        unique.update({r['id']:r for r in stock_extra})
+        del stock_extra
+    else:
+        stock_meta={'state':'UNIVERSE_UNAVAILABLE','partial':False,'rows':0,
+                    'symbols_planned':0,'symbols_read':0}
+    meta['stock_coverage']={**universe_meta,**stock_meta}
+    meta['stock_additional_rows']=len(unique)-before
+    if stock_meta.get('partial') or universe_meta['universe_truncated']:
+        meta.update(partial=True,state='PARTIAL')
     meta['rows']=len(unique)
+    del rows,extra
     counts={m:Counter() for m in groups};ordered=[]
     for i,r in enumerate(unique.values()):
         if i%512==0 and not memory_ok():
@@ -389,27 +405,37 @@ def candle_examples(bars,cost):
     return out,dict(counts)
 
 
-def stock_samples(root,now,time_budget=8):
+def stock_samples(root,now,time_budget=18,memory_ok=lambda:True):
     from paper_research import clean_bars
     from zoneinfo import ZoneInfo
     path=Path(root)/'runtime_audit.sqlite'
-    meta={'source':'runtime_audit.sqlite/IEX','state':'UNAVAILABLE','symbols':{},'partial':False,'cost_assumption_bps':12}
+    from stock_learning_universe import universe
+    stock_symbols,universe_meta=universe(root,now,STOCKS)
+    meta={'source':'runtime_audit.sqlite/IEX','state':'UNAVAILABLE','symbols':{},'partial':False,'cost_assumption_bps':12,**universe_meta}
     out=[]
     if not path.is_file(): return out,meta
     deadline=time.monotonic()+time_budget
     zone=ZoneInfo('America/New_York')
     try:
         with closing(readonly(path,deadline)) as db:
-            for symbol in STOCKS:
-                if time.monotonic()>deadline: break
+            for symbol in stock_symbols:
+                if time.monotonic()>deadline or not memory_ok():
+                    meta['partial']=True
+                    break
                 raw=[]
-                for row in db.execute("""SELECT substr(payload,1,2048) FROM bars
-                         WHERE symbol=? AND feed='iex' ORDER BY ts DESC LIMIT 4800""",(symbol,)):
+                for i,row in enumerate(db.execute("""SELECT substr(payload,1,2048) FROM bars
+                         WHERE symbol=? AND feed='iex' ORDER BY ts DESC LIMIT 4800""",(symbol,))):
+                    if i%512==0 and time.monotonic()>deadline:
+                        break
                     try:
                         b=json.loads(row[0])
                         if isinstance(b,dict): raw.append(b)
                     except (ValueError,TypeError): pass
+                if time.monotonic()>deadline:
+                    meta['partial']=True
+                    break
                 clean=clean_bars(raw,now=now,limit=4800)
+                del raw
                 regular=[]
                 for b in clean:
                     dt=datetime.fromtimestamp(b['t'],zone)
@@ -418,11 +444,13 @@ def stock_samples(root,now,time_budget=8):
                 rows,counts=candle_examples(regular,12.)
                 out.extend(rows)
                 meta['symbols'][symbol]={'bars':len(regular),**counts}
+                del clean,regular,rows
             meta['state']='SAMPLED'
     except (sqlite3.Error,OSError,ValueError) as exc:
         meta.update(state='PARTIAL' if out else 'UNAVAILABLE',partial=True,error_type=type(exc).__name__)
-    meta['partial']=meta['partial'] or len(meta['symbols'])<len(STOCKS)
-    meta['note']='IEX, regular-hours contiguous paths only; historical revisions and corporate actions not independently verified.'
+    meta['partial']=meta['partial'] or len(meta['symbols'])<len(stock_symbols) or meta['universe_truncated']
+    if meta['partial'] and meta['state']=='SAMPLED': meta['state']='PARTIAL'
+    meta['note']='Current stock/ETF universe, one symbol at a time. IEX regular-hours contiguous paths only; historical revisions and corporate actions not independently verified.'
     return out,meta
 
 
@@ -524,7 +552,8 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True):
     models['exit_stock']=fit(journal['STOCK_EXIT'],TECHNICAL_FEATURES,'exit_mark')
     del journal
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
-    stock,sources['stock']=stock_samples(root,now)
+    stock,sources['stock']=stock_samples(root,now,memory_ok=memory_ok)
+    if not memory_ok(): raise RuntimeError('ai_memory_deferred')
     models['price_stock']=fit(stock,CFEATURES)
     models['target_stock']=fit(stock,CFEATURES,'target_first')
     del stock
