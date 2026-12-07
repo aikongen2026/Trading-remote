@@ -116,6 +116,60 @@ class FullStockLearningTests(unittest.TestCase):
             self.assertEqual(meta['stock_coverage']['held_rows'],3)
             self.assertGreater(len(groups['STOCK_EXIT']),0)
 
+    def test_pinned_universe_survives_status_update_during_fit(self):
+        with tempfile.TemporaryDirectory() as root:
+            status(root,['GLD','TLT','XLP'])
+            pinned=universe(root,NOW)
+            status(root,['SPY'])
+            seed_bars(root,['GLD','TLT','XLP','SPY'])
+            _,meta=stock_samples(root,NOW,stock_selection=pinned)
+            self.assertEqual(set(meta['symbols']),{'GLD','TLT','XLP'})
+            self.assertEqual(meta['universe_source'],'engine_stock_universe')
+
+    def test_dense_window_probe_has_fixed_cap_and_no_label_search(self):
+        from stock_learning_universe import PROBE_LIMIT
+        with tempfile.TemporaryDirectory() as root:
+            path=seed_journal(root)
+            with sqlite3.connect(path) as db:
+                db.execute("DELETE FROM decisions WHERE symbol='GLD'")
+                for i in range(PROBE_LIMIT+10):
+                    db.execute("INSERT INTO decisions VALUES("+','.join('?' for _ in range(25))+")",
+                        [100+i,iso(AT+i),'GLD','STOCK',1,100,0,'SNAPSHOT',1,
+                         *([1.]*len(JFEATURES)),None if i==0 else .01,None,'WAIT_EDGE',4,.01,.02,'v4.1'])
+            rows,meta=sample_journal(path,NOW,('GLD',),JOURNAL_FIELDS)
+            self.assertEqual(meta['probe_capped_windows'],1)
+            self.assertEqual(meta['probed_rows'],PROBE_LIMIT)
+            self.assertEqual(meta['entry_rows'],1)
+            self.assertIsNone(rows[0]['outcome_60m'])
+            self.assertFalse(meta['partial'])
+
+    def test_exact_broker_fill_anchors_held_sample_not_sale_or_manual_order(self):
+        from broker_entry_samples import held_samples
+        with tempfile.TemporaryDirectory() as root:
+            journal=seed_journal(root)
+            archive=Path(root,'broker_history.sqlite')
+            with sqlite3.connect(archive) as db:
+                db.execute('CREATE TABLE activities(id TEXT PRIMARY KEY,payload TEXT)')
+                db.execute('CREATE TABLE orders(id TEXT PRIMARY KEY,payload TEXT)')
+                for i,symbol in enumerate(('GLD','TLT','XLP')):
+                    oid=f'order-{i}'
+                    a={'id':f'fill-{i}','activity_type':'FILL','side':'buy','symbol':symbol,
+                       'order_id':oid,'qty':'1','transaction_time':iso(AT)}
+                    order={'id':oid,'client_order_id':'manual-1' if i==1 else f'tbe-test-{i}',
+                           'asset_class':'us_equity','symbol':symbol,'side':'buy',
+                           'status':'filled','filled_qty':'1','filled_at':iso(AT+60 if i==2 else AT)}
+                    db.execute('INSERT INTO activities VALUES(?,?)',(a['id'],json.dumps(a)))
+                    db.execute('INSERT INTO orders VALUES(?,?)',(oid,json.dumps(order)))
+            before=(archive.read_bytes(),journal.read_bytes())
+            rows,meta=held_samples(root,NOW,JOURNAL_FIELDS)
+            self.assertEqual(meta['state'],'SAMPLED')
+            self.assertEqual(meta['confirmed_buy_orders'],1)
+            self.assertEqual(meta['unmatched_orders'],2)
+            self.assertEqual(meta['stock_snapshots'],1)
+            self.assertEqual(rows[0]['symbol'],'GLD')
+            self.assertEqual(rows[0]['position_qty'],1)
+            self.assertEqual((archive.read_bytes(),journal.read_bytes()),before)
+
     def test_new_training_plan_requests_fit_without_waiting_six_hours(self):
         from ai_training_worker import tick
         from trading_intelligence_v6 import MODEL_FILE,VERSION

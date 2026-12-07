@@ -12,18 +12,19 @@ import time
 from contextlib import closing
 from zoneinfo import ZoneInfo
 
-PLAN = 'full_stock_universe_v1'
+PLAN = 'full_stock_universe_v2'
 MAX_SYMBOLS = 192
 SAMPLE_DAYS = 12
+PROBE_LIMIT = 64
 RECENT_DAYS = 6
 SESSION_WINDOWS = ((9, 30, 11, 30), (12, 30, 14, 30))
 SYMBOL = re.compile(r'[A-Z0-9._-]{1,30}')
 
 
-def universe(root, now, fallback=()):
+def universe(root, now, fallback=(), *, status=None):
     """Prefer fresh broker-engine universe; explicit fallback if unavailable."""
     from trading_intelligence_v6 import read_json, epoch
-    status = read_json(Path(root)/'status.json', 2*1024*1024)
+    status = read_json(Path(root)/'status.json', 2*1024*1024) if status is None else status
     updated = epoch(status.get('last_update'))
     raw = (status.get('market_chart_universe') or {}).get('stock_symbols') if isinstance(status.get('market_chart_universe'), dict) else None
     source = 'engine_stock_universe'
@@ -61,21 +62,25 @@ def _dates(first, mature):
 
 def sample_journal(path, now, symbols, fields, *, memory_ok=lambda:True,
                    time_budget=8., held=True):
-    """One first candidate per cohort/window, breadth-first over symbols.
+    """One first candidate per cohort in a fixed-size indexed probe per window.
 
     The fields string is an internal SQL projection from the calling module,
     never supplied by a user or market data. The existing symbol/time index
     avoids scanning the entire journal. No condition on label availability.
     """
-    from trading_intelligence_v6 import readonly, epoch, iso, EMBARGO
+    from trading_intelligence_v6 import readonly, epoch, iso, EMBARGO, num
     meta = {'state':'UNAVAILABLE','sampling_plan':PLAN,
             'symbols_planned':len(symbols),'symbols_read':0,
             'windows_read':0,'windows_planned':0,
-            'rows':0,'entry_rows':0,'held_rows':0,'partial':False}
+            'rows':0,'entry_rows':0,'held_rows':0,'partial':False,
+            'probe_limit':PROBE_LIMIT,'probe_capped_windows':0,'probed_rows':0}
     rows=[]; touched=set(); plans={}
     deadline=time.monotonic()+max(0.,min(8.,float(time_budget)))
+    checks=0
     def guard():
-        return time.monotonic()<deadline and memory_ok()
+        nonlocal checks
+        checks+=1
+        return time.monotonic()<deadline and (checks%16!=1 or memory_ok())
     if not symbols:
         return rows,{**meta,'state':'EMPTY_UNIVERSE'}
     if not guard():
@@ -115,16 +120,30 @@ def sample_journal(path, now, symbols, fields, *, memory_ok=lambda:True,
                         meta['partial']=True
                         break
                     a,b=windows[j]
-                    for cohort,where in [('entry','signal>0 AND abs(position_qty)<1e-9')]+(
-                            [('held','position_qty>1e-9')] if held else []):
-                        row=db.execute("SELECT "+fields+""" FROM decisions INDEXED BY idx_decisions_sym_ts
-                            WHERE symbol=? AND ts>=? AND ts<? AND market='STOCK'
-                            AND event_type='SNAPSHOT' AND quote_age_sec BETWEEN 0 AND 20
-                            AND estimated_cost_bps BETWEEN 0 AND 2000 AND price>0 AND """+where+
-                            " ORDER BY ts,id LIMIT 1",(symbol,iso(a),iso(b))).fetchone()
-                        if row is not None:
-                            rows.append(row)
-                            meta[cohort+'_rows']+=1
+                    # Bound every indexed probe BEFORE filtering rare held
+                    # positions. This avoids scanning the entire dense window
+                    # once for every symbol without a position. First eligible
+                    # row within a fixed probe, never selected on an outcome.
+                    probe=db.execute("SELECT "+fields+""" FROM decisions INDEXED BY idx_decisions_sym_ts
+                        WHERE symbol=? AND ts>=? AND ts<?
+                        ORDER BY ts,id LIMIT ?""",(symbol,iso(a),iso(b),PROBE_LIMIT+1)).fetchall()
+                    meta['probe_capped_windows']+=int(len(probe)>PROBE_LIMIT)
+                    meta['probed_rows']+=min(PROBE_LIMIT,len(probe))
+                    picked=set()
+                    for row in probe[:PROBE_LIMIT]:
+                        age=num(row['quote_age_sec']);cost=num(row['estimated_cost_bps'])
+                        qty=num(row['position_qty']);price=num(row['price']);signal=num(row['signal'])
+                        if (row['market']!='STOCK' or row['event_type']!='SNAPSHOT'
+                                or age is None or not 0<=age<=20 or cost is None or not 0<=cost<=2000
+                                or qty is None or price is None or price<=0):
+                            continue
+                        cohort='held' if held and qty>1e-9 else 'entry' if abs(qty)<1e-9 and signal is not None and signal>0 else None
+                        if cohort is None or cohort in picked:
+                            continue
+                        picked.add(cohort);rows.append(row);meta[cohort+'_rows']+=1
+                        if len(picked)==(2 if held else 1):
+                            break
+                    del probe
                     touched.add(symbol)
                     meta['windows_read']+=1
                 if meta['partial']:

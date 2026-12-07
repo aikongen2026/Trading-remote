@@ -40,6 +40,8 @@ def ready(data,kind,now):
     source=(data.get('sources') or {}).get('decisions') or {}
     if source.get('partial') is not False or source.get('state')!='SAMPLED':
         return None,'INCOMPLETE_SOURCE'
+    if kind=='EXIT' and (source.get('broker_held_coverage') or {}).get('partial') is True:
+        return None,'INCOMPLETE_EXIT_SOURCE'
     if not isinstance(entry,dict) or entry.get('state')!='TRAINED_SHADOW' or entry.get('target')!=target:
         return None,'INSUFFICIENT_EVIDENCE'
     if entry.get('features')!=list(TECHNICAL_FEATURES): return None,'MODEL_SCHEMA'
