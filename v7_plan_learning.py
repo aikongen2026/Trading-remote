@@ -132,7 +132,7 @@ def stock_session_path(t, start, minutes):
             and not (end.hour==16 and end.minute==0 and end.second!=0))
 
 
-def path_label(bars, start, g, cost, *, held=None):
+def path_label(bars, start, g, cost, *, held=None, bar_seconds=60):
     """Replay complete later minute bars, adverse ordering for ambiguity.
 
     Entry is the next minute open; stop gaps use the adverse open. A trailing
@@ -144,12 +144,19 @@ def path_label(bars, start, g, cost, *, held=None):
     cost = number(cost)
     if not g or cost is None or not 0 <= cost <= 2000:
         return None
-    n = g['minutes'] if held is None else held.get('minutes')
-    if type(n) is not int or not 1 <= n <= g['minutes'] or len(bars) != n:
+    minutes = g['minutes'] if held is None else held.get('minutes')
+    if type(bar_seconds) is not int or bar_seconds not in (60,300):
+        return None
+    step_minutes=bar_seconds//60
+    if (type(minutes) is not int or not 1 <= minutes <= g['minutes']
+            or minutes%step_minutes):
+        return None
+    n=minutes//step_minutes
+    if len(bars)!=n:
         return None
     clean = []
     for i,b in enumerate(bars):
-        if not isinstance(b,dict) or b.get('t') != start+i*60:
+        if not isinstance(b,dict) or b.get('t') != start+i*bar_seconds:
             return None
         v = [number(b.get(k)) for k in ('o','h','l','c','v')]
         if any(x is None for x in v):
@@ -208,7 +215,7 @@ def path_label(bars, start, g, cost, *, held=None):
     else:
         net=(1-price/first)*10000
         basis='sell_now_minus_continue_reference'
-    return {'outcome':kind,'net_bps':round(net,6),'hold_minutes':end,'basis':basis}
+    return {'outcome':kind,'net_bps':round(net,6),'hold_minutes':end*step_minutes,'basis':basis}
 
 
 def balanced_candidate_sample(valid, limit):

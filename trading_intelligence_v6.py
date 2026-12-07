@@ -645,6 +645,9 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
             models['v7_'+kind.lower()+'_'+market.lower()]=fitted
     sources['v7_plan_learning']=v7meta
     del v7
+    from v7_historical_replay import train_replay
+    replay,sources['v7_replay']=train_replay(root,history,now,stock_selection,memory_ok=memory_ok)
+    models.update(replay)
     from market_learning import history_report
     # Reuse the same integrated archive regime evaluation, not a parallel
     # trading model. Retain the ordinary bounded history fallback when absent.
