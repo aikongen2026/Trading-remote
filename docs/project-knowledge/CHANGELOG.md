@@ -62,3 +62,5 @@ Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og veri
 | 2026-12-07 | [119](https://github.com/aikongen2026/Trading-remote/pull/119) | Balanced bounded V7 market/action metadata sampling, guarded revision refresh; 722 unit tests, 20 backup tests, seven pre-merge and three main workflows passed. Main f2e3cea live 22:36:56 Norwegian time; PAPER/SIM and heartbeat verified. New fit evidence remains separate; no authority transfer. |
 
 | 2026-12-07 | [120](https://github.com/aikongen2026/Trading-remote/pull/120) | Recover missing historical paths from explicit REST archive and bounded same-feed Alpaca requests; immutable research response cache, no audit mutation. 728 unit tests, 20 backup tests, ten CI workflows. Main 34a1b52 live 22:52:24 Norwegian time; PAPER/SIM startup confirmed. No order authority transfer. |
+
+| 2026-12-08 | [124](https://github.com/aikongen2026/Trading-remote/pull/124) | Paired advanced signal features and future-only delayed rehearsal through existing worker/archive. 748 unit tests, 20 backup tests, seven premerge workflows. Merged 306f5ea; runtime confirmation pending. No orders or risk changes. |
