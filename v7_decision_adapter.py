@@ -12,7 +12,7 @@ from trading_intelligence_v6 import VERSION, epoch, predict
 from ai_payoff_research import outside_support
 from v7_plan_learning import (
     SCHEMA, STOCK_FEATURES, CRYPTO_FEATURES, PLAN_FEATURES, EXIT_FEATURES,
-    number, geometry, limits, entry_eligible,
+    number, geometry, limits, entry_eligible, stock_session_path,
 )
 
 MAX_AGE=86400
@@ -95,15 +95,18 @@ def _features(row,market,kind,now,policy):
         return None,'INCOMPATIBLE_GEOMETRY'
     f=[*x,g['tp']*10000,g['sl']*10000,g['trail_activate']*10000,
        g['trail_stop']*10000,float(g['minutes'])]
+    start=int(now//60)*60+60
+    remaining=g['minutes']
     if kind=='EXIT':
         entry=number(row.get('avg_entry'));peak=number(d.get('peak_price'));held=number(d.get('held_sec'))
         if entry is None or entry<=0 or peak is None or peak<entry or held is None or held<0:
             return None,'INCOMPATIBLE_GEOMETRY'
-        next_minute=int(now//60)*60+60
-        remaining=int((g['minutes']*60-held-(next_minute-now))//60)
+        remaining=int((g['minutes']*60-held-(start-now))//60)
         if not 1<=remaining<=g['minutes']:
             return None,'NO_REMAINING_PATH'
         f.extend(((price/entry-1)*10000,(price/peak-1)*10000,float(remaining)))
+    if market=='STOCK' and not stock_session_path(now,start,remaining):
+        return None,'OUTSIDE_SESSION'
     if any(not math.isfinite(v) for v in f):
         return None,'INPUT'
     return f,'OK'
@@ -175,3 +178,9 @@ def summarize(data,rows,now,control,*,paper):
             'decisions':{k:dict(v) for k,v in counts.items()},
             'order_authority':False,'activation_ready':False,'auto_promotion':False,
             'note':'Live decision inputs assessed; existing strategy retains authority. No independent validation or executed order claim.'}
+
+
+def read_live_decisions(root,rows,now,control,*,paper):
+    """Read the bounded existing model slot independently of stock pilot opt-in."""
+    from trading_intelligence_v6 import read_current_model
+    return summarize(read_current_model(root),rows,now,control,paper=paper)
