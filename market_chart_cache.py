@@ -1,5 +1,6 @@
 """Read-only, bounded reuse of the engine's already collected minute bars."""
 from trade_health import canonical_bars
+from resource_policy import stream_origin_matches
 
 
 def engine_chart_bars(intelligence, symbol):
@@ -17,7 +18,8 @@ def engine_chart_bars(intelligence, symbol):
     rows = cached['bars'][-600:] if known else []
     key = str(symbol).upper().replace('/', '').replace('-', '')
     with intelligence.lock:
-        stream = [dict(row) for row in intelligence.stream_bar_history.get(key, ())][-600:]
+        stream = [dict(row) for row in intelligence.stream_bar_history.get(key, ())
+                  if stream_origin_matches(row, feed=feed, market='CRYPTO' if crypto else 'STOCK')][-600:]
     rows = canonical_bars(rows + stream, 600)
     return {'source': 'alpaca_' + feed + ('_bot_cache' if known else '_stream'),
             'feed': feed, 'interval': '1m', 'complete_history': False, 'bars': rows}
