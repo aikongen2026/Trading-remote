@@ -238,7 +238,7 @@ def crypto_snapshot_rows(path,now,*,time_budget=4,memory_ok=lambda:True):
     return rows,meta
 
 
-def journal_samples(root,now,time_budget=12,memory_ok=lambda:True):
+def journal_samples(root,now,time_budget=12,memory_ok=lambda:True,stock_selection=None):
     """Sample ID windows and a separate bounded crypto cohort, without outcome selection."""
     path=Path(root)/'learning_v3.sqlite'
     groups={'STOCK':[],'CRYPTO':[],'CRYPTO_TECH':[],'STOCK_TECH':[],'STOCK_EXIT':[],'CRYPTO_EXIT':[]}
@@ -280,7 +280,7 @@ def journal_samples(root,now,time_budget=12,memory_ok=lambda:True):
     unique.update({r['id']:r for r in extra})
     meta['crypto_additional_rows']=len(unique)-meta['base_rows']
     from stock_learning_universe import universe, sample_journal
-    stock_symbols,universe_meta=universe(root,now)
+    stock_symbols,universe_meta=stock_selection if stock_selection is not None else universe(root,now)
     before=len(unique)
     if stock_symbols:
         stock_extra,stock_meta=sample_journal(path,now,stock_symbols,JOURNAL_FIELDS,
@@ -294,8 +294,15 @@ def journal_samples(root,now,time_budget=12,memory_ok=lambda:True):
     meta['stock_additional_rows']=len(unique)-before
     if stock_meta.get('partial') or universe_meta['universe_truncated']:
         meta.update(partial=True,state='PARTIAL')
+    from broker_entry_samples import held_samples
+    before=len(unique)
+    fill_rows,meta['broker_held_coverage']=held_samples(root,now,JOURNAL_FIELDS,memory_ok=memory_ok)
+    unique.update({r['id']:r for r in fill_rows})
+    meta['broker_held_additional_rows']=len(unique)-before
+    # A partial optional broker cohort cannot contaminate entry readiness.
+    # It remains explicitly marked and never counts as verified exit authority.
     meta['rows']=len(unique)
-    del rows,extra
+    del rows,extra,fill_rows
     counts={m:Counter() for m in groups};ordered=[]
     for i,r in enumerate(unique.values()):
         if i%512==0 and not memory_ok():
@@ -412,12 +419,12 @@ def candle_examples(bars,cost):
     return out,dict(counts)
 
 
-def stock_samples(root,now,time_budget=18,memory_ok=lambda:True):
+def stock_samples(root,now,time_budget=18,memory_ok=lambda:True,stock_selection=None):
     from paper_research import clean_bars
     from zoneinfo import ZoneInfo
     path=Path(root)/'runtime_audit.sqlite'
     from stock_learning_universe import universe
-    stock_symbols,universe_meta=universe(root,now,STOCKS)
+    stock_symbols,universe_meta=stock_selection if stock_selection is not None else universe(root,now,STOCKS)
     meta={'source':'runtime_audit.sqlite/IEX','state':'UNAVAILABLE','symbols':{},'partial':False,'cost_assumption_bps':12,**universe_meta}
     out=[]
     if not path.is_file(): return out,meta
@@ -533,12 +540,12 @@ def fit(rows,features,target='net_mark'):
     return out
 
 
-def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True):
+def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_selection=None):
     from paper_research import SYMBOLS,clean_bars,RESEARCH_BARS
     now=time.time() if now is None else now
     models={};sources={}
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
-    journal,sources['decisions']=journal_samples(root,now,memory_ok=memory_ok)
+    journal,sources['decisions']=journal_samples(root,now,memory_ok=memory_ok,stock_selection=stock_selection)
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
     for market in ('STOCK','CRYPTO'):
         if not memory_ok(): raise RuntimeError('ai_memory_deferred')
@@ -561,7 +568,7 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True):
     models['exit_crypto'].update(cohort='PREDECLARED_HELD_CRYPTO_TECHNICAL_ONLY',order_authority=False)
     del journal
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
-    stock,sources['stock']=stock_samples(root,now,memory_ok=memory_ok)
+    stock,sources['stock']=stock_samples(root,now,memory_ok=memory_ok,stock_selection=stock_selection)
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
     models['price_stock']=fit(stock,CFEATURES)
     models['target_stock']=fit(stock,CFEATURES,'target_first')
