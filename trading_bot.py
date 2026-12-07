@@ -3865,7 +3865,8 @@ def main() -> None:
                 "profit_summary": profit_summary,
                 "symbol_pnl": symbol_pnl_meta,
                 "risk_blocked": risk_blocked,
-                "intelligence": intelligence.summary() if intelligence_enabled else {"enabled": False},
+                "intelligence": intelligence.summary(crypto_states=symbols_state if trade_crypto else None)
+                    if intelligence_enabled else {"enabled": False},
                 "paper_ai_stock_pilot":pilot_status,
                 "v7_decision_adapter":v7_decision_status,
                 "independent_market_learning":market_learning.report(),
