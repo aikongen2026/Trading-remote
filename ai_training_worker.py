@@ -1,6 +1,8 @@
 """Isolated bounded training on existing local PAPER evidence."""
 import json
+import os
 import sqlite3
+import stat
 import time
 from pathlib import Path
 
@@ -8,10 +10,94 @@ from memory_runtime import HEAVY_WORK_LOCK, export_memory_status, MIB
 from resource_policy import disk_budget, small_research_allowed
 from trading_intelligence_v6 import MODEL_FILE, VERSION, read_json, read_current_model, publish_runtime_model, train, summary, epoch
 
-def admission():
-    guard=export_memory_status(reserve_mb=192)
+WORKING_RESERVE_MIB = 192
+RAW_RESERVE_BYTES = 128*MIB
+CACHE_KEEP_BYTES = 16*MIB
+CACHE_ADVICE_ATTEMPTS = 2
+# Explicitly scoped history files, never a glob, WAL, SHM or broker state.
+HISTORY_CACHE_FILES = ('learning_v3.sqlite','runtime_audit.sqlite','research_archive.sqlite')
+
+
+def admission(guard=None):
+    guard=export_memory_status(reserve_mb=WORKING_RESERVE_MIB) if guard is None else guard
     raw=guard.get('cgroup_raw_headroom_bytes')
-    return guard['allowed'] and (raw is None or raw>=128*MIB)
+    return guard['allowed'] and (raw is None or raw>=RAW_RESERVE_BYTES)
+
+
+def release_history_cache(root):
+    """Best-effort Linux page-cache advice, not a database write or deletion.
+
+    Preserve both ends of each file; request only the older middle region.
+    No global cache drop, fsync, VACUUM, WAL checkpoint or kernel-limit change.
+    The return value counts advice calls, never claimed bytes reclaimed.
+    """
+    if not all(hasattr(os,k) for k in ('posix_fadvise','POSIX_FADV_DONTNEED','O_NOFOLLOW')):
+        return 0
+    try:
+        page=os.sysconf('SC_PAGESIZE')
+        if page<=0:
+            return 0
+    except (OSError,ValueError,AttributeError):
+        return 0
+    start=((CACHE_KEEP_BYTES+page-1)//page)*page
+    count=0
+    for name in HISTORY_CACHE_FILES:
+        fd=None
+        try:
+            fd=os.open(Path(root)/name,os.O_RDONLY|os.O_NOFOLLOW|
+                       getattr(os,'O_NONBLOCK',0)|getattr(os,'O_CLOEXEC',0))
+            info=os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            end=((info.st_size-CACHE_KEEP_BYTES)//page)*page
+            if end<=start:
+                continue
+            os.posix_fadvise(fd,start,end-start,os.POSIX_FADV_DONTNEED)
+            count+=1
+        except OSError:
+            pass
+        finally:
+            if fd is not None:
+                os.close(fd)
+    return count
+
+
+class TrainingAdmission:
+    """One training attempt under HEAVY_WORK_LOCK; retain both memory gates.
+
+    Only ask for file-cache advice if working-set admission already passes,
+    raw headroom fails and enough inactive file cache is reported. Recheck
+    actual counters, never assume that advice freed memory. Bound attempts.
+    """
+    def __init__(self,root):
+        self.root=Path(root)
+        self.attempts=0
+
+    def __call__(self):
+        before=export_memory_status(reserve_mb=WORKING_RESERVE_MIB)
+        if admission(before):
+            return True
+        raw=before.get('cgroup_raw_headroom_bytes')
+        inactive=before.get('cgroup_inactive_file_bytes')
+        if (not before.get('allowed') or not before.get('available')
+                or type(raw) is not int or type(inactive) is not int
+                or not 0<=raw<RAW_RESERVE_BYTES
+                or inactive<RAW_RESERVE_BYTES-raw
+                or self.attempts>=CACHE_ADVICE_ATTEMPTS):
+            return False
+        self.attempts+=1
+        started=time.monotonic()
+        advised=release_history_cache(self.root)
+        after=export_memory_status(reserve_mb=WORKING_RESERVE_MIB)
+        allowed=admission(after)
+        fields=('cgroup_raw_headroom_bytes','cgroup_working_set_bytes',
+                'cgroup_inactive_file_bytes','oom_events','oom_kills')
+        print('AI_TRAINING_CACHE_ADVICE '+json.dumps({
+            'attempt':self.attempts,'advised_files':advised,'allowed':allowed,
+            'duration_ms':round((time.monotonic()-started)*1000,2),
+            'before':{k:before.get(k) for k in fields},
+            'after':{k:after.get(k) for k in fields}},sort_keys=True),flush=True)
+        return allowed
 
 def runtime_training_allowed(budget):
     # Permit read-only training with an in-process 64 KiB result, NOT extra
@@ -54,24 +140,25 @@ def tick(state_dir, now=None):
     if not HEAVY_WORK_LOCK.acquire(blocking=False):
         return {'state':'HEAVY_WORK_DEFERRED'}
     try:
-        if not admission():
+        memory_ok=TrainingAdmission(root)
+        if not memory_ok():
             return {'state':'MEMORY_DEFERRED','stage':'before_history'}
         history=load_long_history(root)
         live=load_candles(root)
         for s in SYMBOLS:
             history[s]=clean_bars(history.get(s,[])+live.get(s,[]),now=now,limit=RESEARCH_BARS)
         del live
-        if not admission():
+        if not memory_ok():
             return {'state':'MEMORY_DEFERRED','stage':'after_history'}
         prior=read_json(root/'paper_research_results.json')
-        result=train(root,history,prior.get('symbols') or {},prior,now=now,memory_ok=admission)
+        result=train(root,history,prior.get('symbols') or {},prior,now=now,memory_ok=memory_ok)
         raw=json.dumps(result,sort_keys=True,allow_nan=False,separators=(',',':')).encode()
         if len(raw)>64*1024:
             return {'state':'SIZE_DEFERRED'}
         # No persistent writes under disk pressure. The model is shared with
         # the engine in RAM and is retrained after restart if not persisted.
         budget=disk_budget(root,refresh=True)
-        if not admission():
+        if not memory_ok():
             return {'state':'MEMORY_DEFERRED','stage':'before_publish'}
         if not (small_research_allowed(budget) or runtime_training_allowed(budget)):
             return {'state':'STORAGE_DEFERRED'}
@@ -96,6 +183,8 @@ def tick(state_dir, now=None):
             pending.unlink(missing_ok=True)
         return {'state':'COMPLETED','result':summary(result)}
     except Exception as exc:
+        if isinstance(exc,RuntimeError) and str(exc)=='ai_memory_deferred':
+            return {'state':'MEMORY_DEFERRED','stage':'fit'}
         return {'state':'DEFERRED','error_type':type(exc).__name__}
     finally:
         HEAVY_WORK_LOCK.release()
