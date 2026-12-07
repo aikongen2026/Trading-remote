@@ -59,6 +59,32 @@ def _cohort(event, action):
     return 'other_candidate'
 
 
+# Fixed research groups; never export arbitrary historic reason strings.
+_RESEARCH_REASONS = frozenset(('UNIVERSE','CONFIRMATION','SCORE','EDGE'))
+
+
+def _rejection_reason(action):
+    a=str(action or '').strip().upper().split(':',1)[0]
+    if a in ('QUOTE_STALE','WAIT_FRESH_BARS','WAIT_BROKER_DATA') or a.startswith(('QUOTE_','WAIT_DATA_')):
+        return 'DATA'
+    if (a.startswith(('BLOCK','RISK_','STORAGE_','RENDER_','CORPORATE_','COOLDOWN',
+                      'LOSS_','GROUP_LOSS_','OPEN_ORDER'))
+            or a in ('SPREAD_TOO_WIDE','MAX_POSITIONS','GROUP_LIMIT','WAIT_EVENT_BLACKOUT','WAIT_CLOSE')
+            or (a.startswith(('WAIT_EDGE','WAIT_TIER2_EDGE')) and 'SIZE' in a)):
+        return 'PROTECTION'
+    if a=='WAIT_UNIVERSE':
+        return 'UNIVERSE'
+    if a in ('WAIT_ENTRY_CONFIRMATION','WAIT_NEW_SIGNAL'):
+        return 'CONFIRMATION'
+    if a in ('WAIT_INTEL','WAIT_SCORE','WAIT_SECTOR'):
+        return 'SCORE'
+    if a.startswith(('WAIT_EDGE','WAIT_TIER2_EDGE')):
+        return 'EDGE'
+    if a.startswith('WAIT_'):
+        return 'OTHER_WAIT'
+    return None
+
+
 def model_ev_ceiling(market, tp, sl, cost):
     """Current model's algebraic ceiling at directional P(up)=.78.
 
@@ -74,7 +100,7 @@ def model_ev_ceiling(market, tp, sl, cost):
     return (p*tp-(1-p)*sl)*10000-cost
 
 
-def _ordered_candidates(rows,start,end,coverage):
+def _ordered_candidates(rows,start,end,coverage,reason_groups=None):
     # Ascending event time; id resolves ties without using outcomes.
     ordered = []
     for row in rows:
@@ -94,24 +120,37 @@ def _ordered_candidates(rows,start,end,coverage):
         if cohort is None:
             continue
         cov['positive_candidates'] += 1
+        reason=_rejection_reason(row['action']) if event=='SNAPSHOT' else None
+        reason_bucket=(reason_groups[f'{market}:{reason}']
+                       if reason_groups is not None and reason is not None else None)
+        if reason_bucket is not None:
+            reason_bucket['observed']+=1
         age, price, qty = (_number(row[k]) for k in ('quote_age_sec','price','position_qty'))
         symbol = str(row['symbol'] or '').strip().upper().replace('/','')
         if (age is None or not 0<=age<=MAX_QUOTE_AGE_SEC or price is None or price<=0 or
                 not re.fullmatch(r'[A-Z0-9._-]{1,30}',symbol)):
             cov['stale_or_invalid'] += 1
+            if reason_bucket is not None:
+                reason_bucket['invalid_inputs']+=1
             continue
         # Existing inventory snapshots are not fresh long entry opportunities.
         if event == 'SNAPSHOT' and (qty is None or abs(qty)>1e-9):
             cov['position_not_flat_or_unknown'] += 1
+            if reason_bucket is not None:
+                reason_bucket['invalid_inputs']+=1
             continue
         cost = _number(row['estimated_cost_bps'])
         if cost is None or not 0<=cost<=MAX_COST_BPS:
             cov['missing_or_invalid_cost'] += 1
+            if reason_bucket is not None:
+                reason_bucket['invalid_inputs']+=1
             continue
         try:
             identity=int(row['id'])
         except (TypeError,ValueError,OverflowError):
             cov['invalid_identity']+=1
+            if reason_bucket is not None:
+                reason_bucket['invalid_inputs']+=1
             continue
         cov['fresh_candidates'] += 1
         ordered.append((t,identity,market,symbol,event,cohort,cost,row))
@@ -150,7 +189,8 @@ def review_rows(rows, *, asof, history=None, stock_root=None, stock_history_rows
     ceilings = {m:Counter() for m in MARKETS}
     groups = defaultdict(lambda:{'selected':0, 'values':[], 'days':set(),
                                  'symbols':set(), 'versions':set(), 'unknown_version':0})
-    ordered=_ordered_candidates(rows,start,end,coverage)
+    reason_groups=defaultdict(lambda:{'observed':0,'invalid_inputs':0,'selected':0,'values':[]})
+    ordered=_ordered_candidates(rows,start,end,coverage,reason_groups)
     if ordered:
         out['first_eligible_utc'] = datetime.fromtimestamp(ordered[0][0],timezone.utc).isoformat()
         out['last_eligible_utc'] = datetime.fromtimestamp(ordered[-1][0],timezone.utc).isoformat()
@@ -177,6 +217,10 @@ def review_rows(rows, *, asof, history=None, stock_root=None, stock_history_rows
             last[key]=t
             bucket=groups[f'{market}:{period}:{h}m:{cohort}']
             bucket['selected']+=1
+            reason=_rejection_reason(row['action']) if h==60 and event=='SNAPSHOT' else None
+            reason_bucket=reason_groups[f'{market}:{reason}'] if reason is not None else None
+            if reason_bucket is not None:
+                reason_bucket['selected']+=1
             bucket['days'].add(datetime.fromtimestamp(t,timezone.utc).date())
             bucket['symbols'].add(symbol)
             if version:
@@ -195,6 +239,27 @@ def review_rows(rows, *, asof, history=None, stock_root=None, stock_history_rows
             net=outcome*10000-cost
             if math.isfinite(net):
                 bucket['values'].append(net)
+                if reason_bucket is not None and reason in _RESEARCH_REASONS and outcome<=10:
+                    reason_bucket['values'].append(net)
+    out['rejected_reasons']={
+        'schema':'v7_rejected_reason_v1','state':'DESCRIPTIVE_ONLY',
+        'horizon_minutes':60,'nonoverlap_seconds':3720,
+        'order_authority':False,'auto_promotion':False,
+        'note':'Recorded cost-adjusted marks, not fills or causal filter effects. '
+               'Data, protection and unknown reasons are never evaluated as alternative profits.',
+        'groups':{}}
+    for key,b in sorted(reason_groups.items()):
+        research=key.split(':',1)[1] in _RESEARCH_REASONS
+        values=b['values'];n=len(values);selected=b['selected']
+        mean=statistics.mean(values) if n else None
+        out['rejected_reasons']['groups'][key]={
+            'observed':b['observed'],'invalid_inputs':b['invalid_inputs'],
+            'selected':selected,'labeled':n,'missing':selected-n if research else 0,
+            'not_evaluated':0 if research else selected,
+            'mean_net_mark_bps':round(mean,3) if mean is not None else None,
+            'median_net_mark_bps':round(statistics.median(values),3) if n else None,
+            'positive':sum(v>0 for v in values),
+            'mean_extra_25bp':round(mean-25,3) if mean is not None else None}
     for key,b in sorted(groups.items()):
         values=b['values']; n=len(values); selected=b['selected']
         out['groups'][key]={
