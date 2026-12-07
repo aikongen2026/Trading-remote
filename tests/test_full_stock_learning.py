@@ -126,6 +126,34 @@ class FullStockLearningTests(unittest.TestCase):
             self.assertAlmostEqual(exit[0][2],-100.)
             self.assertEqual((journal.read_bytes(),bars.read_bytes()),before)
 
+    def test_v7_recovers_historical_plan_in_existing_journal_and_bars(self):
+        from collections import Counter
+        with tempfile.TemporaryDirectory() as root:
+            status(root,['GLD'])
+            journal=seed_journal(root)
+            bars=seed_bars(root,['GLD'])
+            ctx={'configured_hold_limit_sec':1800,'quote_feed':'iex','bar_feed':'iex',
+                 'bar_timeframe':'1Min',
+                 'probability_model':'directional_calibration_with_unvalidated_barrier_prior',
+                 'debug':{'dynamic_tp_pct':.01,'dynamic_sl_pct':.005}}
+            with sqlite3.connect(journal) as db:
+                for col in ('context_json','avg_entry','held_sec','peak_price'):
+                    db.execute('ALTER TABLE decisions ADD COLUMN '+col)
+                db.execute("UPDATE decisions SET context_json=?,bot_version=?,stop_loss_pct=.005 WHERE symbol='GLD'",
+                           (json.dumps(ctx),'4.20.1+aba730d'))
+            before=(journal.read_bytes(),bars.read_bytes())
+            sink={'candidates':{},'groups':{'STOCK':{'ENTRY':[],'EXIT':[]}},
+                  'coverage':{'STOCK':Counter()}}
+            selection=universe(root,NOW)
+            journal_samples(root,NOW,stock_selection=selection,v7_sink=sink)
+            self.assertEqual(sink['metadata']['selected'],1)
+            self.assertGreater(sink['metadata']['counts']['STOCK_entry_geometry_reconstructed'],0)
+            stock_samples(root,NOW,stock_selection=selection,v7_sink=sink)
+            entry=sink['groups']['STOCK']['ENTRY']
+            self.assertEqual(len(entry),1)
+            self.assertEqual(entry[0][0],AT)
+            self.assertEqual((journal.read_bytes(),bars.read_bytes()),before)
+
     def test_v7_paths_use_entire_runtime_universe(self):
         with tempfile.TemporaryDirectory() as root:
             status(root,['GLD','TLT','SPY'])
