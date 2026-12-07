@@ -571,7 +571,7 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
     now=time.time() if now is None else now
     models={};sources={}
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
-    from v7_plan_learning import SCHEMA,PATH_READER,STOCK_FEATURES,CRYPTO_FEATURES,PLAN_FEATURES,EXIT_FEATURES,crypto_paths
+    from v7_plan_learning import SCHEMA,PATH_READER,SAMPLING_PLAN,STOCK_FEATURES,CRYPTO_FEATURES,PLAN_FEATURES,EXIT_FEATURES,crypto_paths
     v7={'candidates':{},'metadata':{'schema':SCHEMA,'state':'UNAVAILABLE','partial':True,
             'selected':0,'order_authority':False,'auto_promotion':False},
         'groups':{m:{'ENTRY':[],'EXIT':[]} for m in ('STOCK','CRYPTO')},
@@ -621,6 +621,7 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
                             v7['coverage']['CRYPTO'],memory_ok=memory_ok)
     v7meta=v7['metadata']
     v7meta['path_reader']=PATH_READER
+    v7meta['sampling_plan']=SAMPLING_PLAN
     v7meta['partial'] = (v7meta.get('partial') is not False or sources['stock'].get('partial') is not False
                          or (v7meta.get('stock_paths') or {}).get('partial') is not False
                          or crypto_meta['partial'])
