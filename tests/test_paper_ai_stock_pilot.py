@@ -22,6 +22,45 @@ class PilotTests(unittest.TestCase):
         self.assertFalse(enabled(False,False,'https://api.alpaca.markets'))
         with self.assertRaises(RuntimeError): enabled(True,True,'https://api.alpaca.markets')
         with self.assertRaises(RuntimeError): enabled(True,False,'https://paper-api.alpaca.markets')
+    def test_explicit_owner_selected_strict_entry_does_not_depend_on_new_model(self):
+        from paper_ai_stock_pilot import stock_entry_mode, entry_admission
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d:
+            mode=stock_entry_mode('legacy_strict',True,True,'https://paper-api.alpaca.markets')
+            pilot=PaperStockPilot(d,True,entry_mode=mode)
+            candidate=pilot.decide('ENTRY',row(),NOW)
+            self.assertEqual(candidate['state'],'LEGACY_STRICT_CANDIDATE')
+            strict=SimpleNamespace(strict_allowed=True,allowed=True,entry_policy='strict')
+            research=SimpleNamespace(strict_allowed=False,allowed=True,entry_policy='paper_stock_exploration')
+            self.assertTrue(entry_admission(candidate,True,strict))
+            self.assertFalse(entry_admission(candidate,True,research))
+            self.assertFalse(entry_admission(candidate,False,strict))
+            self.assertFalse(entry_admission(candidate,True,None))
+            self.assertFalse(pilot.decide('ENTRY',row(1,1),NOW)['allowed'])
+            self.assertFalse(pilot.decide('ENTRY',row(),NOW+21)['allowed'])
+            self.assertFalse(pilot.decide('EXIT',row(1,-1),NOW)['allowed'])
+            self.assertEqual(pilot.status(NOW)['mode'],'LEGACY_STRICT_PAPER')
+            self.assertEqual(pilot.status(NOW)['max_shares_per_new_entry'],1)
+            self.assertTrue(pilot.status(NOW)['no_legacy_entry_fallback'])
+            a=report();(Path(d)/MODEL_FILE).write_text(json.dumps(a))
+            self.assertTrue(pilot.decide('EXIT',{**row(1,-1),'quote_time':NOW+15},NOW+15)['allowed'])
+
+    def test_explicit_strict_selection_is_paper_only_and_not_automatic(self):
+        from paper_ai_stock_pilot import stock_entry_mode
+        base='https://paper-api.alpaca.markets'
+        self.assertEqual(stock_entry_mode('',True,True,base),'guarded')
+        for mode,active,paper,url in (
+            ('legacy_strict',True,False,base),
+            ('legacy_strict',True,True,'https://api.alpaca.markets'),
+            ('legacy_strict',False,True,base),
+            ('typo',True,True,base)):
+            with self.assertRaises(RuntimeError):
+                stock_entry_mode(mode,active,paper,url)
+        with tempfile.TemporaryDirectory() as d:
+            pilot=PaperStockPilot(d,True)
+            self.assertFalse(pilot.decide('ENTRY',row(),NOW)['allowed'])
+            self.assertEqual(pilot.status(NOW)['mode'],'AI_PAPER_GUARDED')
+
     def test_no_fallback_and_separate_exit(self):
         with tempfile.TemporaryDirectory() as d:
             pilot=PaperStockPilot(d,True);self.assertFalse(pilot.decide('ENTRY',row(),NOW)['allowed'])
