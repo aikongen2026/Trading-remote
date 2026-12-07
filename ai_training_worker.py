@@ -134,14 +134,16 @@ def tick(state_dir, now=None, *, history_fetch=None):
     old_v7=(old.get('sources') or {}).get('v7_plan_learning') or {}
     v7_path_changed=old_v7.get('schema')==SCHEMA and old_v7.get('path_reader')!=PATH_READER
     v7_sampling_changed=old_v7.get('schema')==SCHEMA and old_v7.get('sampling_plan')!=SAMPLING_PLAN
-    from v7_historical_replay import REPLAY_SCHEMA
+    from v7_historical_replay import REPLAY_SCHEMA,REPLAY_COVERAGE_PLAN
     replay_changed=(old_v7.get('schema')==SCHEMA and
         ((old.get('sources') or {}).get('v7_replay') or {}).get('schema')!=REPLAY_SCHEMA)
     from v7_signal_intelligence import SIGNAL_SCHEMA
     old_replay=((old.get('sources') or {}).get('v7_replay') or {})
     signal_changed=(old_replay.get('schema')==REPLAY_SCHEMA and
                     (old_replay.get('signal_research') or {}).get('schema')!=SIGNAL_SCHEMA)
-    current=current and not plan_changed and not v7_path_changed and not v7_sampling_changed and not replay_changed and not signal_changed
+    replay_coverage_changed=(old_replay.get('schema')==REPLAY_SCHEMA and
+                             old_replay.get('coverage_plan')!=REPLAY_COVERAGE_PLAN)
+    current=current and not plan_changed and not v7_path_changed and not v7_sampling_changed and not replay_changed and not signal_changed and not replay_coverage_changed
     budget=disk_budget(root,refresh=True)
     if current:
         if budget.get('telemetry_allowed') is True:
@@ -164,7 +166,7 @@ def tick(state_dir, now=None, *, history_fetch=None):
             return {'state':'MEMORY_DEFERRED','stage':'before_history',
                     'stock_plan_changed':plan_changed,'v7_path_changed':v7_path_changed,
                     'v7_sampling_changed':v7_sampling_changed,'v7_replay_changed':replay_changed,
-                    'v7_signal_changed':signal_changed}
+                    'v7_signal_changed':signal_changed,'v7_replay_coverage_changed':replay_coverage_changed}
         history=load_long_history(root)
         live=load_candles(root)
         for s in SYMBOLS:

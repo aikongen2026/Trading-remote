@@ -17,9 +17,10 @@ import time
 
 from paper_research import aggregate, clean_bars, RESEARCH_BARS
 from v7_plan_learning import path_label, stock_session_path
-from v7_signal_intelligence import SIGNAL_SCHEMA,add_pair,paired_comparison
+from v7_signal_intelligence import SIGNAL_SCHEMA,add_pair,paired_comparison,same_clock_times
 
 REPLAY_SCHEMA='v7_counterfactual_5m_v1'
+REPLAY_COVERAGE_PLAN='observed_asof_buckets_v1'
 BUCKET=300
 PAST=65*60
 HOLD=60
@@ -29,6 +30,9 @@ MAX_STOCK_WINDOWS=1536
 MAX_CRYPTO_WINDOWS=1024
 MAX_OLD_CRYPTO_WINDOWS=224
 MAX_DAYS=90
+MAX_TIMESTAMP_ROWS=400000
+MAX_SYMBOL_TIMESTAMPS=130000
+MAX_CLOCK_WINDOWS=512
 COST={'STOCK':12.,'CRYPTO':64.}
 FEATURES=('return_5m_bps','return_15m_bps','return_60m_bps','volatility_bps',
           'range_position','relative_volume','stop_bps','target_bps',
@@ -45,6 +49,35 @@ def slot_times(lo,hi,market,cap):
     last=math.floor((hi-HOLD*60)/GRID)*GRID
     slots=[at for at in range(first,last+1,GRID)
            if market!='STOCK' or stock_session_path(at-PAST,at-PAST,65+HOLD)]
+    if len(slots)<=cap:
+        return slots
+    if cap==1:
+        return slots[:1]
+    return [slots[round(i*(len(slots)-1)/(cap-1))] for i in range(cap)]
+
+
+def availability_slots(buckets,hi,market,cap):
+    """Research sample based on already observed input coverage, not future labels.
+
+    The 65-minute prefix must be present. Future path presence, prices and
+    payoffs are never checked here. A matured but missing path is still selected
+    and reported missing. Preserve a two-hour minimum separation per symbol.
+    """
+    if cap<=0:
+        return []
+    run=0;prev=None;last=None;slots=[]
+    for t in sorted(set(buckets)):
+        if t%BUCKET:
+            continue
+        at=t+BUCKET
+        if at+HOLD*60>hi:
+            break
+        run=run+1 if prev is not None and t==prev+BUCKET else 1
+        prev=t
+        if (run<PAST//BUCKET or (last is not None and at-last<GRID)
+                or (market=='STOCK' and not stock_session_path(at-PAST,at-PAST,65+HOLD))):
+            continue
+        slots.append(at);last=at
     if len(slots)<=cap:
         return slots
     if cap==1:
@@ -181,7 +214,7 @@ def replay_series(bars,market,now,*,cap=256,memory_ok=lambda:True,signal_rows=No
     index=_index(bars,now)
     if not index:
         return groups,{'slots_planned':0,'slots_read':0,'partial':False}
-    slots=slot_times(min(index),min(max(index)+BUCKET,now),market,cap)
+    slots=availability_slots(index,now,market,cap)
     read=0
     for at in slots:
         if not memory_ok():
@@ -221,6 +254,61 @@ def _archive_window(db,aliases,feed,at,now):
     return archive_range(db,aliases,feed,at-PAST,at+HOLD*60)
 
 
+def _observed_buckets(db,aliases,feed,lo,hi,guard,budget):
+    """Bounded indexed timestamp scan; full payload checks still run later."""
+    from trading_intelligence_v6 import epoch,iso
+    limit=min(MAX_SYMBOL_TIMESTAMPS,max(0,budget))
+    if not limit or not guard():
+        return [],0,False
+    end=int((hi-HOLD*60)//60)*60
+    if end<=lo:
+        return [],0,True
+    minutes=set();read=0
+    for alias in aliases:
+        cursor=db.execute("""SELECT ts FROM bars
+            WHERE symbol=? AND ts>=? AND ts<? AND feed=?
+            ORDER BY ts LIMIT ?""",(alias,iso(lo)[:17],iso(end)[:17],feed,limit-read+1))
+        while True:
+            if not guard():
+                return [],read,False
+            batch=cursor.fetchmany(min(1024,limit-read+1))
+            if not batch:
+                break
+            read+=len(batch)
+            if read>limit:
+                return [],read,False
+            for stamp, in batch:
+                t=epoch(stamp)
+                if t is not None and lo<=t<end and t%60==0:
+                    minutes.add(int(t))
+    buckets=[t for t in minutes if t%BUCKET==0 and all(t+j*60 in minutes for j in range(5))]
+    return buckets,read,True
+
+
+def _clock_context(db,aliases,feed,at,market,history,checked,counts,guard,lo):
+    """Read earlier same-clock buckets directly, rather than require that
+    another selected scenario happened to cover that clock on an earlier day.
+    """
+    entry_times=same_clock_times(at-BUCKET,market)
+    exit_times=same_clock_times(at+CHECKPOINT*60-BUCKET,market)
+    for a,b in zip(entry_times,exit_times):
+        if counts['clock_windows_read']>=MAX_CLOCK_WINDOWS or not guard():
+            break
+        if a<lo or b>=at or (a in history and b in history):
+            continue
+        key=(aliases[0],a,b)
+        if key in checked:
+            continue
+        checked.add(key)
+        start=min(a,b);end=max(a,b)+BUCKET
+        counts['clock_windows_read']+=1
+        prior=_index(archive_range(db,aliases,feed,start,end),end)
+        for t in (a,b):
+            if t in prior:
+                history[t]=prior[t]
+    return history
+
+
 def archive_replay(root,market,symbols,now,*,before=None,memory_ok=lambda:True,time_budget=12.,signal_rows=None):
     """Read indexed exact windows across the available historical date span.
 
@@ -231,55 +319,62 @@ def archive_replay(root,market,symbols,now,*,before=None,memory_ok=lambda:True,t
     path=Path(root)/'runtime_audit.sqlite'
     groups={'ENTRY':[],'EXIT':[]};counts=Counter()
     meta={'source':'runtime_audit.sqlite/'+('iex' if market=='STOCK' else 'crypto'),
-          'slots_planned':0,'slots_read':0,'symbols_read':0,'partial':False}
+          'coverage_plan':REPLAY_COVERAGE_PLAN,'slots_planned':0,'slots_read':0,
+          'symbols_indexed':0,'symbols_read':0,'timestamp_rows_read':0,'partial':False}
     if not path.is_file() or not symbols:
         return groups,meta
-    deadline=time.monotonic()+max(0.,min(12.,float(time_budget)))
+    budget=max(0.,min(12.,float(time_budget)))
+    started=time.monotonic()
+    deadline=started+budget
+    scan_deadline=started+budget*.55
     guard=lambda:time.monotonic()<deadline and memory_ok()
+    scan_guard=lambda:time.monotonic()<scan_deadline and guard()
     total=MAX_STOCK_WINDOWS if market=='STOCK' else MAX_OLD_CRYPTO_WINDOWS
     cap=min(64,max(1,total//len(symbols)))
     feed='iex' if market=='STOCK' else 'crypto'
     plans=[]
     try:
         with closing(readonly(path,deadline)) as db:
+            lower=now-MAX_DAYS*86400
             for symbol in symbols:
-                if not guard():
+                if not scan_guard() or meta['timestamp_rows_read']>=MAX_TIMESTAMP_ROWS:
                     meta['partial']=True;break
                 hi=min(now,(before or {}).get(symbol,now))
                 aliases=tuple(dict.fromkeys((symbol,symbol.replace('/',''))))
-                lower=now-MAX_DAYS*86400
-                starts=[];ends=[]
-                for alias in aliases:
-                    for order,target in (('ASC',starts),('DESC',ends)):
-                        row=db.execute("SELECT ts FROM bars WHERE symbol=? AND ts>=? AND ts<? AND feed=? ORDER BY ts "+order+" LIMIT 1",
-                                       (alias,iso(lower)[:17],iso(hi)[:17],feed)).fetchone()
-                        if row is not None and epoch(row[0]) is not None:
-                            target.append(epoch(row[0]))
-                if not starts or not ends:
+                buckets,read,complete=_observed_buckets(
+                    db,aliases,feed,lower,hi,scan_guard,MAX_TIMESTAMP_ROWS-meta['timestamp_rows_read'])
+                meta['timestamp_rows_read']+=read
+                if not complete:
+                    meta['partial']=True
                     continue
-                slots=slot_times(min(starts),min(hi,max(ends)+60),market,cap)
+                meta['symbols_indexed']+=1
+                counts['observed_complete_timestamp_buckets']+=len(buckets)
+                slots=availability_slots(buckets,hi,market,cap)
                 if slots:
                     plans.append((aliases,slots))
             meta['slots_planned']=sum(len(s) for _,s in plans)
             touched=set()
             clock_history={}
+            clock_checked=set()
             benchmarks={}
+            stopped=False
             for j in range(max((len(s) for _,s in plans),default=0)):
                 for aliases,slots in plans:
                     if j>=len(slots):
                         continue
                     if not guard():
-                        meta['partial']=True;break
+                        stopped=True;break
                     at=slots[j]
                     rows=_archive_window(db,aliases,feed,at,now)
                     if not guard():
-                        meta['partial']=True;break
+                        stopped=True;break
                     index=_index(rows,at+HOLD*60)
                     history=clock_history.setdefault(aliases[0],{}) if signal_rows is not None else None
                     bench={}
-                    if signal_rows is not None:
-                        # Reuse a bounded reference window across symbols.
-                        # Only earlier sampled same-source clock buckets are retained.
+                    if signal_rows is not None and entry_inputs(_slice(index,at-PAST,13),market) is not None:
+                        # Read exact earlier clock buckets, within the existing
+                        # bounded training deadline and a shared query budget.
+                        _clock_context(db,aliases,feed,at,market,history,clock_checked,counts,guard,lower)
                         if at not in benchmarks and len(benchmarks)<64 and guard():
                             ref=('SPY',) if market=='STOCK' else ('BTC/USD','BTCUSD')
                             benchmarks[at]=_index(archive_range(db,ref,feed,at-PAST,at+CHECKPOINT*60),
@@ -295,7 +390,8 @@ def archive_replay(root,market,symbols,now,*,before=None,memory_ok=lambda:True,t
                         while len(history)>128:
                             del history[min(history)]
                     meta['slots_read']+=1;touched.add(aliases[0])
-                if meta['partial']:
+                if stopped:
+                    meta['partial']=True
                     break
             meta['symbols_read']=len(touched)
     except (sqlite3.Error,OSError,ValueError,TypeError,OverflowError) as exc:
@@ -352,7 +448,7 @@ def train_replay(root,history,now,stock_selection=None,*,memory_ok=lambda:True):
             fitted.update(cohort=REPLAY_SCHEMA,note=NOTE,activation_ready=False,
                           order_authority=False,auto_promotion=False)
             models['v7_replay_'+kind.lower()+'_'+market.lower()]=fitted
-    return models,{'schema':REPLAY_SCHEMA,'state':'REHEARSAL_ONLY',
+    return models,{'schema':REPLAY_SCHEMA,'coverage_plan':REPLAY_COVERAGE_PLAN,'state':'REHEARSAL_ONLY',
                    'signal_research':{'schema':SIGNAL_SCHEMA,'cohorts':comparisons,
                                       'order_authority':False,'auto_promotion':False},
                    'stock':stock_meta,'crypto_rolling':dict(rolling),'crypto_older':old_meta,
