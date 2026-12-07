@@ -42,7 +42,8 @@ from execution_guard import ExecutionGuard
 from adaptive_edge import AdaptiveRouter, ShadowLab, dynamic_universe, sector_confirmation
 from runtime_audit import RuntimeAudit, EntryConfirmation, supervise_stocks, epoch
 from broker_history import BrokerHistory
-from paper_ai_stock_pilot import PaperStockPilot, enabled as ai_pilot_enabled, owned_pilot_position
+from paper_ai_stock_pilot import (PaperStockPilot, enabled as ai_pilot_enabled, owned_pilot_position,
+                                  stock_entry_mode, entry_admission)
 from symbol_pnl_view import dashboard_symbol_pnl
 from market_discovery_integration import expand_stock_universe, reconcile_discovery_exposure
 from state_storage import resolve_state_dir, health as backup_health
@@ -1776,7 +1777,9 @@ def main() -> None:
         )
         raise RuntimeError("PAPER_ONLY_BLOCK: set ALPACA_PAPER=true; V4.12 refuses live trading")
     ai_stock_enabled = ai_pilot_enabled(to_bool_env(_env_value("TRADINGBOT_PAPER_AI_STOCK_PILOT", default="false"), False),cfg.paper,cfg.trading_base)
-    ai_stock = PaperStockPilot(STATE_DIR,ai_stock_enabled)
+    ai_entry_mode = stock_entry_mode(_env_value("TRADINGBOT_PAPER_STOCK_ENTRY_MODE", default="guarded"),
+                                     ai_stock_enabled,cfg.paper,cfg.trading_base)
+    ai_stock = PaperStockPilot(STATE_DIR,ai_stock_enabled,entry_mode=ai_entry_mode)
     print("PAPER_AI_STOCK_PILOT " + json.dumps(ai_stock.status(time.time())),flush=True)
     api = AlpacaRest(cfg)
     try:
@@ -2939,7 +2942,7 @@ def main() -> None:
                             or sym in cached_corporate_actions['covered_symbols'])
                         candidate_ok = candidate_ok and discovery_covered
                         if ai_stock_enabled:
-                            candidate_ok = candidate_ok and ai_entry['allowed'] and regular_market_open and profit_plan is not None and profit_plan.strict_allowed
+                            candidate_ok = candidate_ok and entry_admission(ai_entry,regular_market_open,profit_plan)
                         _sector_ctx = intel.get("sector_confirmation") or {}
                         confirmed = entry_confirmation.ready(
                             sym, effective_strategy, candidate_ok, now_ts,
@@ -3033,7 +3036,7 @@ def main() -> None:
                                 st["action"] = "QUOTE_STALE"
                             elif ai_stock_enabled and not ai_entry['allowed']:
                                 st['action']=ai_entry['state']
-                            elif ai_stock_enabled and (not regular_market_open or profit_plan is None or not profit_plan.strict_allowed):
+                            elif ai_stock_enabled and not entry_admission(ai_entry,regular_market_open,profit_plan):
                                 st['action']='WAIT_AI_STRICT_PAPER_ENTRY'
                             elif not confirmed:
                                 st["action"] = "WAIT_ENTRY_CONFIRMATION"
@@ -3072,9 +3075,10 @@ def main() -> None:
                                     continue
                                 if ai_stock_enabled:
                                     # Final AI check after the existing control/quote/risk checks.
-                                    # No new API path or legacy fallback; limit each new entry to one share.
+                                    # Explicit policy selection, never automatic fallback.
+                                    # Both paths retain the strict plan and one-share cap.
                                     ai_entry=ai_stock.decide('ENTRY',st,time.time())
-                                    if not ai_entry['allowed'] or not regular_market_open or profit_plan is None or not profit_plan.strict_allowed:
+                                    if not entry_admission(ai_entry,regular_market_open,profit_plan):
                                         st['action']=ai_entry['state'] if not ai_entry['allowed'] else 'WAIT_AI_STRICT_PAPER_ENTRY'
                                         symbols_state[sym]=st
                                         continue
@@ -3085,7 +3089,9 @@ def main() -> None:
                                     "qty": qty, "expected_value_bps": None, "probability_up_pct": None,
                                 }
                                 if ai_stock_enabled:
-                                    plan_to_save.update(qty=qty,ai_stock_pilot={'mode':'AI_PAPER_GUARDED','model_id':ai_entry['model_id'],'p':ai_entry['p']})
+                                    plan_to_save.update(qty=qty,stock_entry_mode=ai_entry_mode)
+                                    if ai_entry_mode=='guarded':
+                                        plan_to_save.update(ai_stock_pilot={'mode':'AI_PAPER_GUARDED','model_id':ai_entry['model_id'],'p':ai_entry['p']})
                                 broker_bracket = False
                                 # Use a unique client id for audit/reconciliation, while the persistent latch
                                 # prevents a filled/quickly-closed trade from re-entering on the same stale signal.
