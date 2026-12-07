@@ -135,6 +135,8 @@ class V7PlanLearningTests(unittest.TestCase):
             result=train(folder,{}, {}, {},now=T)
             self.assertEqual(result['sources']['v7_plan_learning']['schema'],
                              'v7_recorded_plan_payoff_v1')
+            from v7_plan_learning import SAMPLING_PLAN
+            self.assertEqual(result['sources']['v7_plan_learning']['sampling_plan'],SAMPLING_PLAN)
             for market in ('stock','crypto'):
                 for kind,target in (('entry','plan_net'),('exit','exit_advantage')):
                     model=result['models']['v7_'+kind+'_'+market]
@@ -142,6 +144,55 @@ class V7PlanLearningTests(unittest.TestCase):
                     self.assertFalse(model['order_authority'])
                     self.assertFalse(model['auto_promotion'])
             self.assertFalse(result['order_authority'])
+
+class V7BalancedSamplingTests(unittest.TestCase):
+    def test_rare_cohorts_retained_at_existing_cap(self):
+        from v7_plan_learning import balanced_candidate_sample, MAX_RECORDS
+        rows=[(i,i,'STOCK','ENTRY') for i in range(10000)]
+        rows[1]=(1,1,'STOCK','EXIT')
+        rows[2]=(2,2,'CRYPTO','EXIT')
+        rows[3]=(3,3,'CRYPTO','ENTRY')
+        old=[rows[round(i*(len(rows)-1)/(MAX_RECORDS-1))] for i in range(MAX_RECORDS)]
+        self.assertLess(len({r[2:4] for r in old}),4)
+        got=balanced_candidate_sample(rows,MAX_RECORDS)
+        self.assertEqual({r[2:4] for r in got}, {r[2:4] for r in rows})
+        self.assertEqual(len(got),MAX_RECORDS)
+        self.assertEqual(len(set(got)),MAX_RECORDS)
+        self.assertEqual(got,sorted(got,key=lambda r:(r[0],r[1])))
+        self.assertEqual(got,balanced_candidate_sample(rows,MAX_RECORDS))
+
+    def test_single_cohort_preserves_original_spacing(self):
+        from v7_plan_learning import balanced_candidate_sample
+        rows=[(i,i,'STOCK','ENTRY') for i in range(20)]
+        self.assertEqual(balanced_candidate_sample(rows,0),[])
+        self.assertEqual(balanced_candidate_sample(rows,1),rows[:1])
+        self.assertEqual(balanced_candidate_sample(rows,2),[rows[0],rows[-1]])
+        self.assertEqual(balanced_candidate_sample(rows,7),
+                         [rows[round(i*(len(rows)-1)/6)] for i in range(7)])
+        self.assertEqual(balanced_candidate_sample(rows,30),rows)
+
+    def test_unused_quota_redistributed_and_chronology_retained(self):
+        from v7_plan_learning import balanced_candidate_sample
+        rows=[(i,i,'STOCK','ENTRY') for i in range(50)]
+        rows.append((50,50,'CRYPTO','EXIT'))
+        got=balanced_candidate_sample(rows,16)
+        self.assertEqual(len(got),16)
+        self.assertIn(rows[-1],got)
+        self.assertIn(rows[0],got)
+        self.assertIn(rows[-2],got)
+
+    def test_all_small_budgets_and_outcome_independence(self):
+        from v7_plan_learning import balanced_candidate_sample
+        rows=[(i,i,('STOCK','CRYPTO')[i%2],('ENTRY','EXIT')[(i//2)%2])
+              for i in range(19)]
+        for n in range(25):
+            got=balanced_candidate_sample(rows,n)
+            self.assertEqual(len(got),min(n,len(rows)))
+            self.assertEqual(len(set(got)),len(got))
+            self.assertEqual(got,sorted(got))
+            altered=[r+(float(i),) for i,r in enumerate(rows)]
+            self.assertEqual([r[:4] for r in balanced_candidate_sample(altered,n)],got)
+
 
 if __name__=='__main__':
     unittest.main()
