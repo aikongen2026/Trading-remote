@@ -74,36 +74,7 @@ def model_ev_ceiling(market, tp, sl, cost):
     return (p*tp-(1-p)*sl)*10000-cost
 
 
-def review_rows(rows, *, asof, history=None, stock_root=None, memory_ok=lambda:True):
-    """Chronological observed cohorts; fixed 35d window and 7d recent slice.
-
-    Do not rank models on recent results. The recent slice is descriptive
-    until a candidate is frozen prospectively. The 2-minute label tolerance
-    is included in both the embargo and nonoverlap interval.
-    """
-    if asof.tzinfo is None:
-        raise ValueError('aware_asof_required')
-    end = asof.timestamp()
-    start = (asof-timedelta(days=35)).timestamp()
-    split = (asof-timedelta(days=7)).timestamp()
-    out = {'version': MODEL_VERSION, 'mode': 'SHADOW_ONLY',
-           'auto_promotion': False, 'production_model_changed': False,
-           'asof': asof.isoformat(), 'window_days':35, 'recent_days':7,
-           'quote_age_limit_sec':MAX_QUOTE_AGE_SEC, 'sample_limit':MAX_ROWS,
-           'recorded_rows': len(rows), 'sample_capped':len(rows)>=MAX_ROWS,
-           'source': 'learning_v3.sqlite recorded forward marks',
-           'limitations': [
-               'Reference-price marks less frozen estimated round-trip friction; not broker P/L or executable fills.',
-               'Older observations may have missing feed, strategy or version provenance.',
-               'Recent slice is descriptive, not an independently frozen prospective holdout.',
-               'Separate by market and submitted/blocked cohorts; these are not causal filter comparisons.',
-               'Repeated symbols and market-wide shocks remain correlated; no IID confidence claim.',
-               'No missing outcomes are treated as zero. No policy is promoted.'],
-           'markets':{}, 'groups':{}, 'barrier_ceiling':{}}
-    coverage = {m:Counter() for m in MARKETS}
-    ceilings = {m:Counter() for m in MARKETS}
-    groups = defaultdict(lambda:{'selected':0, 'values':[], 'days':set(),
-                                 'symbols':set(), 'versions':set(), 'unknown_version':0})
+def _ordered_candidates(rows,start,end,coverage):
     # Ascending event time; id resolves ties without using outcomes.
     ordered = []
     for row in rows:
@@ -145,6 +116,41 @@ def review_rows(rows, *, asof, history=None, stock_root=None, memory_ok=lambda:T
         cov['fresh_candidates'] += 1
         ordered.append((t,identity,market,symbol,event,cohort,cost,row))
     ordered.sort(key=lambda item:(item[0],item[1]))
+    return ordered
+
+
+def review_rows(rows, *, asof, history=None, stock_root=None, stock_history_rows=(),
+                stock_history_meta=None, memory_ok=lambda:True):
+    """Chronological observed cohorts; fixed 35d window and 7d recent slice.
+
+    Do not rank models on recent results. The recent slice is descriptive
+    until a candidate is frozen prospectively. The 2-minute label tolerance
+    is included in both the embargo and nonoverlap interval.
+    """
+    if asof.tzinfo is None:
+        raise ValueError('aware_asof_required')
+    end = asof.timestamp()
+    start = (asof-timedelta(days=35)).timestamp()
+    split = (asof-timedelta(days=7)).timestamp()
+    out = {'version': MODEL_VERSION, 'mode': 'SHADOW_ONLY',
+           'auto_promotion': False, 'production_model_changed': False,
+           'asof': asof.isoformat(), 'window_days':35, 'recent_days':7,
+           'quote_age_limit_sec':MAX_QUOTE_AGE_SEC, 'sample_limit':MAX_ROWS,
+           'recorded_rows': len(rows), 'sample_capped':len(rows)>=MAX_ROWS,
+           'source': 'learning_v3.sqlite recorded forward marks',
+           'limitations': [
+               'Reference-price marks less frozen estimated round-trip friction; not broker P/L or executable fills.',
+               'Older observations may have missing feed, strategy or version provenance.',
+               'Recent slice is descriptive, not an independently frozen prospective holdout.',
+               'Separate by market and submitted/blocked cohorts; these are not causal filter comparisons.',
+               'Repeated symbols and market-wide shocks remain correlated; no IID confidence claim.',
+               'No missing outcomes are treated as zero. No policy is promoted.'],
+           'markets':{}, 'groups':{}, 'barrier_ceiling':{}}
+    coverage = {m:Counter() for m in MARKETS}
+    ceilings = {m:Counter() for m in MARKETS}
+    groups = defaultdict(lambda:{'selected':0, 'values':[], 'days':set(),
+                                 'symbols':set(), 'versions':set(), 'unknown_version':0})
+    ordered=_ordered_candidates(rows,start,end,coverage)
     if ordered:
         out['first_eligible_utc'] = datetime.fromtimestamp(ordered[0][0],timezone.utc).isoformat()
         out['last_eligible_utc'] = datetime.fromtimestamp(ordered[-1][0],timezone.utc).isoformat()
@@ -220,7 +226,15 @@ def review_rows(rows, *, asof, history=None, stock_root=None, memory_ok=lambda:T
         out['recorded_plan_paths']=review_paths(ordered,history,end,memory_ok=memory_ok)
     if stock_root is not None:
         from decision_plan_evidence import review_stock_paths
-        out['recorded_stock_plan_paths']=review_stock_paths(ordered,stock_root,end,memory_ok=memory_ok)
+        stock_ordered=ordered
+        if stock_history_meta is not None:
+            extra=_ordered_candidates(stock_history_rows,start,end,{m:Counter() for m in MARKETS})
+            by_id={r[1]:r for r in ordered if r[2]=='STOCK'}
+            by_id.update({r[1]:r for r in extra if r[2]=='STOCK'})
+            stock_ordered=sorted(by_id.values(),key=lambda r:(r[0],r[1]))
+        out['recorded_stock_plan_paths']=review_stock_paths(stock_ordered,stock_root,end,memory_ok=memory_ok)
+        if stock_history_meta is not None:
+            out['recorded_stock_plan_paths']['historical_stock_sample']=stock_history_meta
     return out
 
 
@@ -284,7 +298,23 @@ def decision_evidence_review(root, *, asof=None, memory_ok=lambda:True, time_bud
     try:
         if not memory_ok():
             return unavailable('MEMORY_GUARD','MEMORY_DEFERRED')
-        result=review_rows(rows,asof=asof,history=history,stock_root=root if history is not None else None,memory_ok=memory_ok)
+        stock_rows=[];stock_meta=None
+        if history is not None:
+            from stock_learning_universe import universe, sample_journal
+            symbols,universe_meta=universe(root,asof.timestamp())
+            if symbols:
+                fields="""id,substr(ts,1,80) AS ts,substr(symbol,1,40) AS symbol,
+                    substr(market,1,10) AS market,signal,price,position_qty,
+                    substr(event_type,1,20) AS event_type,substr(action,1,100) AS action,
+                    substr(bot_version,1,80) AS bot_version,quote_age_sec,estimated_cost_bps,
+                    take_profit_pct,stop_loss_pct,outcome_15m,outcome_60m"""
+                stock_rows,stock_meta=sample_journal(path,asof.timestamp(),symbols,fields,
+                    memory_ok=memory_ok,time_budget=6.,held=False)
+                stock_meta.update(universe_meta)
+        result=review_rows(rows,asof=asof,history=history,
+                           stock_root=root if history is not None else None,
+                           stock_history_rows=stock_rows,stock_history_meta=stock_meta,
+                           memory_ok=memory_ok)
     except (ValueError,TypeError,OSError,OverflowError) as exc:
         return unavailable('REVIEW_'+type(exc).__name__)
     result.update(sample_read_complete=read_error is None,
@@ -292,6 +322,8 @@ def decision_evidence_review(root, *, asof=None, memory_ok=lambda:True, time_bud
     for key in ('recorded_plan_paths','recorded_stock_plan_paths'):
         if key in result:
             result[key]['journal_sample_complete']=read_error is None and len(rows)<MAX_ROWS
+            if key=='recorded_stock_plan_paths' and stock_meta is not None:
+                result[key]['journal_sample_complete'] &= not stock_meta.get('partial') and not stock_meta.get('universe_truncated')
     if read_error:
         result.update(state='PARTIAL_EVIDENCE',error=read_error,sample_capped=False)
         result['limitations'].append('The bounded read stopped early; coverage is a partial newest-ID prefix, not the full requested sample.')
