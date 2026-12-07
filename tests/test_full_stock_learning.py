@@ -95,6 +95,37 @@ class FullStockLearningTests(unittest.TestCase):
             self.assertFalse(meta['partial'])
             self.assertEqual(path.read_bytes(),before)
 
+    def test_v7_plan_reuses_earliest_compatible_record_even_without_old_mark(self):
+        from collections import Counter
+        with tempfile.TemporaryDirectory() as root:
+            status(root,['GLD'])
+            journal=seed_journal(root)
+            bars=seed_bars(root,['GLD'])
+            ctx={'configured_hold_limit_sec':1800,'quote_feed':'iex','bar_feed':'iex',
+                 'bar_timeframe':'1Min','trail_activate_pct':0.,'trail_stop_pct':0.,
+                 'plan_source':'planned_entry'}
+            with sqlite3.connect(journal) as db:
+                for col in ('context_json','avg_entry','held_sec','peak_price'):
+                    db.execute('ALTER TABLE decisions ADD COLUMN '+col)
+                db.execute("UPDATE decisions SET context_json=? WHERE symbol='GLD'",
+                           (json.dumps(ctx),))
+                db.execute("UPDATE decisions SET context_json=?,avg_entry=100,held_sec=60,peak_price=100 WHERE id=3",
+                           (json.dumps({**ctx,'plan_source':'saved_entry'}),))
+            before=(journal.read_bytes(),bars.read_bytes())
+            sink={'candidates':{},'groups':{'STOCK':{'ENTRY':[],'EXIT':[]}},
+                  'coverage':{'STOCK':Counter()}}
+            selection=universe(root,NOW)
+            _,meta=journal_samples(root,NOW,stock_selection=selection,v7_sink=sink)
+            self.assertEqual(sink['metadata']['selected'],2)
+            stock_samples(root,NOW,stock_selection=selection,v7_sink=sink)
+            entry=sink['groups']['STOCK']['ENTRY']
+            exit=sink['groups']['STOCK']['EXIT']
+            self.assertEqual(entry[0][0],AT)
+            self.assertAlmostEqual(entry[0][2],99.)
+            self.assertEqual(entry[0][3],'TARGET')
+            self.assertAlmostEqual(exit[0][2],-100.)
+            self.assertEqual((journal.read_bytes(),bars.read_bytes()),before)
+
     def test_v7_paths_use_entire_runtime_universe(self):
         with tempfile.TemporaryDirectory() as root:
             status(root,['GLD','TLT','SPY'])
