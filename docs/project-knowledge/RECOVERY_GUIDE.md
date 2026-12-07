@@ -14,3 +14,7 @@ Behold aktiv SQLite på eksisterende permanent disk. OneDrive er arkiv/backup, i
 Offentlig RSA-nøkkel krypterer, ikke dekrypterer. Privat nøkkel skal beholdes i sikkert autorisert miljø, aldri i GitHub, logger eller chat. Ikke flytt nøkkelen til server for å omgå manglende tilgang. Prøvearkiv, filhash og vellykket syntetisk test beviser ikke gjenoppretting av den faktiske databasen. Ingen sletting/automatisk produksjonsrestore.
 
 Se [gjeldende kryptert arkivprotokoll](https://github.com/aikongen2026/Trading-remote/blob/main/docs/AUTOMATIC_ENCRYPTED_ONEDRIVE_ARCHIVE.md) og [offline verifikator](https://github.com/aikongen2026/Trading-remote/blob/main/archive_restore_verify.py). Rapporter separat hva som er kontrollert og hva som mangler, uten å publisere private arkiv-ID-er eller nøkler.
+
+## V7: historikk først
+
+Søk prosjektets tidligere samtaler, prosjektfiler, Library og autoriserte OneDrive-kilder før brukeren bes om ny fil. Ikke stans historisk modellutvikling fordi ekstern backup er utilgjengelig. Gjenbruk aktiv `learning_v3.sqlite`, eksisterende brokerhistorikk og auditbarer lesbart og avgrenset; ikke overskriv kildene. Kartlegg tidligere skjema og ordreidentitet, registrer dokumentert provenance og skill ukjente verdier fra rekonstruerbare. Ukrypterte kunnskaps-JSON er ikke rå handels- eller læringsdatabase. Ikke be om hemmeligheter i chat. Faktisk lokalisering av privat arkiv/eksport, integritetsbevis og eventuelle tilgangsproblemer holdes i autorisert prosjektkontekst, ikke offentlig GitHub.
