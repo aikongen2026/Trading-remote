@@ -53,3 +53,5 @@ Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og veri
 | 2026-12-07 | [114](https://github.com/aikongen2026/Trading-remote/pull/114) | Explicit PAPER-only strict stock strategy selection, retaining one-share cap, strict plan and original protection. 690 tests / 14 CI workflows; Codex clean. Main 9f419eb, live 18.04.15. Selector and heartbeat verified; no confirmed new fill. |
 
 | 2026-12-07 | [115](https://github.com/aikongen2026/Trading-remote/pull/115) | V7 candidate input bridge, shared session rule and exact recoverable historical entry protection from four verified revisions. 700 tests / 11 premerge workflows; final Codex clean. Main 3407987, Render build initiated. No order authority or risk change. |
+
+| 2026-12-07 | [116](https://github.com/aikongen2026/Trading-remote/pull/116) | Explicitly restored earlier bounded PAPER stock exploration; 701 standard-library tests, 20 backup tests, 14 CI checks, Codex review clean. Main 6fb934e, selected configuration live 19:34 Norwegian time. Broker-derived execution activity resumed. No profitability or V7-authority claim. |
