@@ -1,0 +1,283 @@
+"""V7 decision-compatible historical price scenarios. No order interface.
+
+Match the current entry policy before looking at outcomes, retain explicit
+missing data, and replay recorded protection geometry. Historical bars are
+price scenarios, not executable quotes, actual fills, or independent proof
+of a profitable strategy. No automatic promotion.
+"""
+from collections import Counter, defaultdict
+from datetime import datetime
+from pathlib import Path
+from contextlib import closing
+from zoneinfo import ZoneInfo
+import json
+import math
+import sqlite3
+import time
+
+SCHEMA = 'v7_recorded_plan_payoff_v1'
+MAX_MINUTES = 60
+MAX_RECORDS = 2048
+MAX_CONTEXT = 16384
+STOCK_FEATURES = ('technical','mtf','relative','spread_bps','estimated_cost_bps')
+CRYPTO_FEATURES = ('technical','mtf','spread_bps','estimated_cost_bps')
+PLAN_FEATURES = ('take_profit_bps','stop_loss_bps','trail_activate_bps',
+                 'trail_stop_bps','hold_minutes')
+EXIT_FEATURES = ('entry_distance_bps','peak_distance_bps','remaining_minutes')
+
+
+def number(x):
+    if x is None or isinstance(x, bool):
+        return None
+    try:
+        n = float(x)
+        return n if math.isfinite(n) else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def limits(control):
+    """Snapshot existing control limits; never write or widen them."""
+    keys = {'max_spread_bps':8., 'max_spread_usd':.10,
+            'crypto_max_spread_bps':25.}
+    out = {}
+    for key, default in keys.items():
+        v = number(control.get(key, default))
+        if v is None or v < 0:
+            return None
+        out[key] = v
+    return out
+
+
+def entry_eligible(market, price, spread, policy):
+    price, spread = number(price), number(spread)
+    if not policy or price is None or price <= 0 or spread is None or spread < 0:
+        return False
+    if market == 'STOCK':
+        bps, usd = policy['max_spread_bps'], policy['max_spread_usd']
+        return (not bps or spread <= bps) and (not usd or price*spread/10000 <= usd+1e-12)
+    if market == 'CRYPTO':
+        bps = policy['crypto_max_spread_bps']
+        return not bps or spread <= bps
+    return False
+
+
+def geometry(market, context, tp, sl):
+    """Do not substitute forecast horizon or unrecorded protection settings."""
+    if not isinstance(context, dict) or market not in ('STOCK','CRYPTO'):
+        return None
+    feeds = ('iex','iex') if market == 'STOCK' else ('alpaca_crypto_us','crypto')
+    if (context.get('bar_timeframe') != '1Min' or
+            (context.get('quote_feed'), context.get('bar_feed')) != feeds):
+        return None
+    hold = number(context.get('configured_hold_limit_sec'))
+    tp, sl, ta, ts = (number(x) for x in (tp, sl, context.get('trail_activate_pct'),
+                                          context.get('trail_stop_pct')))
+    if (hold is None or hold%60 or not 60 <= hold <= MAX_MINUTES*60 or
+            tp is None or sl is None or not 0 < tp <= 1 or not 0 < sl < 1 or
+            ta is None or ts is None or not 0 <= ta <= 1 or not 0 <= ts < 1):
+        return None
+    return dict(minutes=int(hold//60), tp=tp, sl=sl, trail_activate=ta, trail_stop=ts)
+
+
+def path_label(bars, start, g, cost, *, held=None):
+    """Replay complete later minute bars, adverse ordering for ambiguity.
+
+    Entry is the next minute open; stop gaps use the adverse open. A trailing
+    stop can use the prior peak or a potentially reached same-bar peak, never
+    a later bar. Held-position labels compare selling at the next open to
+    continuing the recorded plan. Both hypothetical exits use an equal cost
+    assumption; they are not realized P/L or an entry target.
+    """
+    cost = number(cost)
+    if not g or cost is None or not 0 <= cost <= 2000:
+        return None
+    n = g['minutes'] if held is None else held.get('minutes')
+    if type(n) is not int or not 1 <= n <= g['minutes'] or len(bars) != n:
+        return None
+    clean = []
+    for i,b in enumerate(bars):
+        if not isinstance(b,dict) or b.get('t') != start+i*60:
+            return None
+        v = [number(b.get(k)) for k in ('o','h','l','c','v')]
+        if any(x is None for x in v):
+            return None
+        o,h,l,c,volume = v
+        if not 0 < l <= min(o,c) <= max(o,c) <= h or volume <= 0:
+            return None
+        clean.append((o,h,l,c))
+    first = clean[0][0]
+    entry = first if held is None else number(held.get('avg_entry'))
+    peak = first if held is None else number(held.get('peak'))
+    if entry is None or entry <= 0 or peak is None or peak < entry:
+        return None
+    hard = entry*(1-g['sl'])
+    target = entry*(1+g['tp'])
+    kind, price, end = 'TIMEOUT', clean[-1][3], n
+    for i,(o,h,l,c) in enumerate(clean):
+        # Hard protection first, including adverse opening gaps. The known
+        # previous peak is sufficient for an opening trailing stop.
+        old_trail = (peak*(1-g['trail_stop'])
+                     if g['trail_activate'] > 0 and g['trail_stop'] > 0 and
+                     peak >= entry*(1+g['trail_activate']) else None)
+        if l <= hard:
+            kind,price,end='STOP',min(o,hard),i+1
+            break
+        if old_trail is not None and o <= old_trail:
+            kind,price,end='TRAIL',o,i+1
+            break
+        peak = max(peak,h)
+        trail = (peak*(1-g['trail_stop'])
+                 if g['trail_activate'] > 0 and g['trail_stop'] > 0 and
+                 peak >= entry*(1+g['trail_activate']) else None)
+        if trail is not None and l <= trail:
+            # If the peak and adverse exit can occur in the same minute,
+            # assume the unfavorable ordering. Never use a price below an
+            # actual opening gap merely because of a later high.
+            kind,price,end='TRAIL',min(trail,max(o,l)) if old_trail is None else min(trail,o),i+1
+            break
+        if h >= target:
+            kind,price,end='TARGET',target,i+1
+            break
+    if held is None:
+        net=(price/first-1)*10000-cost
+        basis='entry_plan_reference_net'
+    else:
+        net=(1-price/first)*10000
+        basis='sell_now_minus_continue_reference'
+    return {'outcome':kind,'net_bps':round(net,6),'hold_minutes':end,'basis':basis}
+
+
+def candidate_samples(root, ordered, now, *, memory_ok=lambda:True, time_budget=8.):
+    """Read only metadata of already sampled IDs; selection never uses labels.
+
+    Earlier rows without recorded hold, feed or trailing values remain
+    unknown. Do not reconstruct historical settings from today's defaults.
+    Separate the legacy reference-mark evidence from this compatible cohort.
+    """
+    from trading_intelligence_v6 import readonly, read_json, epoch
+    root=Path(root)
+    policy=limits(read_json(root/'control.json',256*1024))
+    meta={'schema':SCHEMA,'state':'UNAVAILABLE','policy':policy,
+          'entry_policy_basis':'current_config_research_counterfactual',
+          'partial':False,'order_authority':False,'auto_promotion':False,
+          'counts':{},'selected':0}
+    out=defaultdict(list)
+    if not policy:
+        return out,meta
+    deadline=time.monotonic()+max(0.,min(8.,float(time_budget)))
+    def guard():
+        return time.monotonic()<deadline and memory_ok()
+    counts=Counter()
+    # The existing sampler already validates positive signal, quote age,
+    # price, cost and position sign. Only the predeclared technical lanes
+    # enter this path. Exits never inherit the flat-entry spread restriction.
+    valid=[]
+    for i,(t,identity,lane,symbol,x,cost,row) in enumerate(ordered):
+        if i%512==0 and not guard():
+            meta['partial']=True
+            break
+        if lane not in ('STOCK_TECH','CRYPTO_TECH','STOCK_EXIT','CRYPTO_EXIT'):
+            continue
+        market=lane.split('_')[0];kind='EXIT' if lane.endswith('EXIT') else 'ENTRY'
+        counts[market+'_'+kind+'_raw']+=1
+        if kind=='ENTRY' and not entry_eligible(market,row['price'],x[-2],policy):
+            counts[market+'_entry_spread_excluded']+=1
+            continue
+        valid.append((t,identity,market,kind,symbol,x,cost,row['price']))
+    valid.sort(key=lambda x:(x[0],x[1]))
+    # Bounded, equally spaced sample over the chronological eligible prefix.
+    # Keep earliest and latest observations; never select on outcome.
+    if len(valid)>MAX_RECORDS:
+        counts['bounded_candidates_excluded']=len(valid)-MAX_RECORDS
+        valid=[valid[round(i*(len(valid)-1)/(MAX_RECORDS-1))] for i in range(MAX_RECORDS)]
+    if not valid:
+        return out,{**meta,'state':'PARTIAL' if meta['partial'] else 'NO_COMPATIBLE_CANDIDATES',
+                    'counts':dict(counts)}
+    last={}
+    try:
+        with closing(readonly(root/'learning_v3.sqlite',deadline)) as db:
+            cols={r[1] for r in db.execute('PRAGMA table_info(decisions)')}
+            required={'context_json','take_profit_pct','stop_loss_pct',
+                      'avg_entry','held_sec','peak_price'}
+            if not required<=cols:
+                return out,{**meta,'state':'LEGACY_SCHEMA','counts':dict(counts)}
+            for start in range(0,len(valid),128):
+                if not guard():
+                    meta['partial']=True
+                    break
+                batch=valid[start:start+128]
+                by_id={r['id']:r for r in db.execute(
+                    "SELECT id,take_profit_pct,stop_loss_pct,avg_entry,held_sec,peak_price,"
+                    "CASE WHEN length(context_json)<=? THEN context_json END AS context "
+                    "FROM decisions WHERE id IN ("+','.join('?' for _ in batch)+")",
+                    (MAX_CONTEXT,*[v[1] for v in batch]))}
+                for t,identity,market,kind,symbol,x,cost,price in batch:
+                    row=by_id.get(identity)
+                    try:
+                        ctx=json.loads(row['context']) if row and row['context'] else None
+                    except (ValueError,TypeError):
+                        ctx=None
+                    g=geometry(market,ctx,row['take_profit_pct'],row['stop_loss_pct']) if row else None
+                    if g is None:
+                        counts[market+'_'+kind+'_unknown_geometry']+=1
+                        continue
+                    if market=='STOCK':
+                        zone=ZoneInfo('America/New_York')
+                        at=datetime.fromtimestamp(t,zone)
+                        end=datetime.fromtimestamp(t+60+g['minutes']*60,zone)
+                        if (at.weekday()>=5 or at.date()!=end.date() or
+                                at.hour*60+at.minute<570 or end.hour*60+end.minute>=960):
+                            counts['stock_outside_standard_session']+=1
+                            continue
+                    at=int(t//60)*60+60
+                    held=None
+                    f=[*x,g['tp']*10000,g['sl']*10000,g['trail_activate']*10000,
+                       g['trail_stop']*10000,float(g['minutes'])]
+                    if kind=='EXIT':
+                        entry,peak,age=(number(row[k]) for k in ('avg_entry','peak_price','held_sec'))
+                        if (ctx.get('plan_source')!='saved_entry' or entry is None or entry<=0
+                                or peak is None or peak<entry or age is None or age<0):
+                            counts[market+'_exit_unknown_saved_plan']+=1
+                            continue
+                        remaining=int((g['minutes']*60-age-(at-t))//60)
+                        if not 1<=remaining<=g['minutes']:
+                            counts[market+'_exit_no_remaining_path']+=1
+                            continue
+                        held={'avg_entry':entry,'peak':peak,'minutes':remaining}
+                        f.extend(((price/entry-1)*10000,(price/peak-1)*10000,float(remaining)))
+                    n=held['minutes'] if held else g['minutes']
+                    if at+n*60+120>now:
+                        counts[market+'_'+kind+'_not_mature']+=1
+                        continue
+                    key=(market,kind,symbol)
+                    if t-last.get(key,-math.inf)<62*60:
+                        counts['overlap']+=1
+                        continue
+                    # Reserve the first compatible opportunity before loading
+                    # future bars; missing bars cannot select a later winner.
+                    last[key]=t
+                    out[(market,symbol)].append((t,at,kind,f,g,cost,held))
+                    meta['selected']+=1
+        meta['state']='PARTIAL' if meta['partial'] else 'SAMPLED'
+    except (sqlite3.Error,OSError,ValueError,TypeError,OverflowError) as exc:
+        meta.update(state='PARTIAL' if out else 'UNAVAILABLE',partial=True,
+                    error_type=type(exc).__name__)
+    meta['counts']=dict(counts)
+    return out,meta
+
+
+def label_symbol(candidates,bars,groups,coverage):
+    """Reuse the existing homogeneous price-cache read, one symbol at a time."""
+    if not candidates:
+        return
+    index={b['t']:b for b in bars}
+    for t,at,kind,x,g,cost,held in candidates:
+        n=held['minutes'] if held else g['minutes']
+        result=path_label([index.get(at+i*60) for i in range(n)],at,g,cost,held=held)
+        coverage[kind+'_selected']+=1
+        if result is None:
+            coverage[kind+'_missing']+=1
+            continue
+        coverage[kind+'_'+result['outcome']]+=1
+        groups[kind].append((t,x,result['net_bps'],result['outcome']))
