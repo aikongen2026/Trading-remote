@@ -605,6 +605,9 @@ class AlpacaApiError(RuntimeError):
 
 
 class AlpacaRest:
+    _transport_budget_aware = True
+    _api_budget = None  # Shared cloud budget injected before client startup.
+
     def __init__(self, cfg: BotCfg) -> None:
         if not cfg.paper or cfg.trading_base.rstrip("/") != "https://paper-api.alpaca.markets":
             raise RuntimeError("PAPER_ONLY_BLOCK: live Alpaca endpoint refused")
@@ -641,9 +644,20 @@ class AlpacaRest:
         # client's existing transport retry behavior remains unchanged.
         attempts = 1 if getattr(self, '_chart_budget_reserve', None) is not None else 3
         for attempt in range(attempts):
+            # Charge every physical attempt, including retries. A local
+            # quota refusal is not a network failure and is not retried.
+            budget=self._api_budget
+            if budget is not None:
+                reserve=getattr(self,'_chart_budget_reserve',None)
+                if reserve is None:
+                    budget.before(url)
+                elif not budget.try_before(url,reserve=reserve):
+                    raise RuntimeError('chart_api_budget')
             try:
                 r = self.s.request(method, url, params=params, json=json_body, timeout=timeout, allow_redirects=False)
                 if r.status_code == 429:
+                    if budget is not None:
+                        budget.note_429(url)
                     from corporate_backoff import retry_seconds
                     delay = max(60.0, retry_seconds(r.headers.get("Retry-After")))
                     self._cooldowns[url] = time.monotonic() + delay
@@ -869,7 +883,15 @@ class AlpacaRest:
         if types:
             params["types"] = ",".join(types)
         from corporate_backoff import corporate_get
-        data = corporate_get(self.s, f"{self.cfg.data_base}/v1/corporate-actions", params)
+        url=f"{self.cfg.data_base}/v1/corporate-actions"
+        if self._api_budget is not None:
+            self._api_budget.before(url)
+        try:
+            data=corporate_get(self.s,url,params)
+        except Exception as exc:
+            if self._api_budget is not None and getattr(getattr(exc,"response",None),"status_code",None)==429:
+                self._api_budget.note_429(url)
+            raise
         return data if isinstance(data, dict) else {}
 
     def bars(

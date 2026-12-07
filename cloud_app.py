@@ -67,7 +67,7 @@ import hmac
 # Install monkey-patches before the engine constructs AlpacaRest / IntelligenceEngine.
 # The sidecar itself starts only after persistent state has been restored.
 ALPACA_EDGE = install_v49(trading_bot)
-app.extensions['market_chart_api_budget'] = ALPACA_EDGE.budget.summary
+app.extensions['market_chart_api_budget'] = lambda: ALPACA_EDGE.budget.summary_for('https://data.alpaca.markets/v2/stocks/bars')
 
 
 def market_chart_live_bars(symbol):
@@ -313,6 +313,7 @@ def memory_monitor() -> None:
                         print('TRADING_AI_V6_REVIEW '+json.dumps(ai,sort_keys=True),flush=True)
             except Exception as exc:
                 print('TRADING_AI_V6_REVIEW_DEFERRED '+type(exc).__name__,flush=True)
+        print("ALPACA_API_BUDGET "+json.dumps(ALPACA_EDGE.budget.summary(),sort_keys=True),flush=True)
         if MARKET_DISCOVERY is not None:
             try:
                 summary = MARKET_DISCOVERY.status()
@@ -334,8 +335,9 @@ def start_market_discovery() -> None:
             return trading_bot.AlpacaRest(cfg)
         MARKET_DISCOVERY = MarketDiscovery(
             trading_bot.STATE_DIR, api_factory=api_factory,
-            budget_provider=ALPACA_EDGE.budget.summary,
+            budget_provider=lambda: ALPACA_EDGE.budget.summary_for("https://data.alpaca.markets/v2/stocks/snapshots"),
             budget_reserver=ALPACA_EDGE.budget.try_before,
+            budget_rate_limited=ALPACA_EDGE.budget.note_429,
             status_provider=lambda: safe_read_json(STATUS_PATH, {}),
             core_symbols_provider=lambda: trading_bot.symbol_universe(
                 safe_read_json(trading_bot.CONTROL_PATH, {})),

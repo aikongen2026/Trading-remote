@@ -282,7 +282,7 @@ class AlpacaReadSource:
         with self.session.get(url,params=params,stream=True,timeout=(3,8),allow_redirects=False) as r:
             if r.status_code==429:
                 from corporate_backoff import retry_seconds
-                self.budget.note_429()
+                self.budget.note_429(url)
                 raise ResearchDeferred("PROVIDER_429",max(60,retry_seconds(r.headers.get("Retry-After"))))
             if r.status_code!=200:
                 raise ResearchDeferred("HTTP_"+str(r.status_code),300)
