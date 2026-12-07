@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from zoneinfo import ZoneInfo
+from urllib.parse import urlsplit
 
 import requests
 
@@ -110,7 +111,7 @@ class ApiBudget:
                 wait = max(0.05, 60.0 - (now - self.calls[0]) + 0.05)
             time.sleep(min(wait, 2.0))
 
-    def note_429(self) -> None:
+    def note_429(self, url: str = '') -> None:
         with self.lock:
             self.rate_limited += 1
             self.last_429_utc = iso_now()
@@ -137,6 +138,60 @@ class ApiBudget:
                 "http_429_count": self.rate_limited,
                 "last_429_utc": self.last_429_utc,
             }
+
+
+class EndpointBudgets:
+    """Separate documented Trading API and Market Data API quotas.
+
+    Keep a conservative <=175/min ceiling per documented origin, even if
+    the configured value is higher. Unknown origins share the trading
+    bucket; they never open a third allowance. All clients share this
+    instance within the process, not one allowance per caller.
+    """
+    def __init__(self,soft_limit_per_min=175):
+        self.soft_limit=max(30,min(175,int(soft_limit_per_min)))
+        self.trading=ApiBudget(self.soft_limit)
+        self.market_data=ApiBudget(self.soft_limit)
+
+    @staticmethod
+    def scope(url):
+        try:
+            parsed=urlsplit(str(url or ''))
+            if (parsed.scheme=='https' and parsed.hostname=='data.alpaca.markets'
+                    and parsed.port in (None,443) and parsed.username is None
+                    and parsed.password is None):
+                return 'market_data'
+        except (ValueError,TypeError):
+            pass
+        return 'trading'
+
+    def _bucket(self,url):
+        return self.market_data if self.scope(url)=='market_data' else self.trading
+
+    def before(self,url=''):
+        self._bucket(url).before(url)
+
+    def try_before(self,url='',*,reserve=10):
+        return self._bucket(url).try_before(url,reserve=reserve)
+
+    def note_429(self,url=''):
+        self._bucket(url).note_429(url)
+
+    def summary_for(self,url):
+        return {**self._bucket(url).summary(),'scope':self.scope(url)}
+
+    def summary(self):
+        trading=self.trading.summary()
+        data=self.market_data.summary()
+        last=[s['last_429_utc'] for s in (trading,data) if s['last_429_utc']]
+        return {'scope':'busiest_provider_quota',
+                'calls_last_60s':max(trading['calls_last_60s'],data['calls_last_60s']),
+                'total_calls_last_60s':trading['calls_last_60s']+data['calls_last_60s'],
+                'soft_limit_per_min':self.soft_limit,
+                'total_calls':trading['total_calls']+data['total_calls'],
+                'http_429_count':trading['http_429_count']+data['http_429_count'],
+                'last_429_utc':max(last) if last else None,
+                'trading':trading,'market_data':data}
 
 
 class EventRecorder:
@@ -675,9 +730,15 @@ class CorporateActionGuard:
         for i in range(0, len(symbols), 45):
             params = dict(params_base)
             params["symbols"] = ",".join(symbols[i:i+45])
-            self.budget.before("corporate-actions")
+            url="https://data.alpaca.markets/v1/corporate-actions"
+            self.budget.before(url)
             from corporate_backoff import corporate_get
-            data = corporate_get(self.s, "https://data.alpaca.markets/v1/corporate-actions", params)
+            try:
+                data=corporate_get(self.s,url,params)
+            except Exception as exc:
+                if getattr(getattr(exc,'response',None),'status_code',None)==429:
+                    self.budget.note_429(url)
+                raise
             if not isinstance(data, dict):
                 continue
             for bucket, arr in data.items():
@@ -742,10 +803,11 @@ class SessionAuthority:
         self._last_calendar_fetch = 0.0
 
     def _get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Any:
-        self.budget.before(path)
-        r = self.s.get(self.base + path, params=params, timeout=(4, 15))
-        if r.status_code == 429:
-            self.budget.note_429()
+        url=self.base+path
+        self.budget.before(url)
+        r=self.s.get(url,params=params,timeout=(4,15))
+        if r.status_code==429:
+            self.budget.note_429(url)
         r.raise_for_status()
         return r.json() if r.text.strip() else None
 
@@ -821,14 +883,15 @@ class OvernightShadow:
         if not symbols:
             self.health.update(state="NO_SYMBOLS")
             return
-        self.budget.before("overnight-snapshots")
+        url="https://data.alpaca.markets/v2/stocks/snapshots"
+        self.budget.before(url)
         r = self.s.get(
-            "https://data.alpaca.markets/v2/stocks/snapshots",
+            url,
             params={"symbols": ",".join(symbols), "feed": "overnight"},
             timeout=(4, 20),
         )
         if r.status_code == 429:
-            self.budget.note_429()
+            self.budget.note_429(url)
         if r.status_code in (401, 403):
             self.health.update(state="UNAVAILABLE", last_error=f"HTTP_{r.status_code}")
             return
@@ -864,7 +927,7 @@ class AlpacaEdgeV49:
         self.secret = str(os.getenv("ALPACA_SECRET") or os.getenv("APCA_API_SECRET_KEY") or "").strip()
         self.paper = str(os.getenv("ALPACA_PAPER", "true")).lower() in {"1", "true", "yes", "y", "on"}
         self.trading_base = "https://paper-api.alpaca.markets" if self.paper else "https://api.alpaca.markets"
-        self.budget = ApiBudget(int(os.getenv("ALPACA_REST_SOFT_LIMIT", "175")))
+        self.budget = EndpointBudgets(int(os.getenv("ALPACA_REST_SOFT_LIMIT", "175")))
         self.recorder: Optional[EventRecorder] = None
         self.news: Optional[LiveNews] = None
         self.corporate: Optional[CorporateActionGuard] = None
@@ -948,12 +1011,18 @@ class AlpacaEdgeV49:
         except Exception:
             pass
 
-        # Budget all logical Trading API/data REST calls through a shared soft ceiling.
+        # Real AlpacaRest reserves each physical attempt inside _req. Retain
+        # the wrapper for compatible alternate/fixture clients.
         try:
             orig_req = self.tb.AlpacaRest._req
             supervisor = self
 
+            if getattr(self.tb.AlpacaRest,'_transport_budget_aware',False):
+                self.tb.AlpacaRest._api_budget=supervisor.budget
+
             def budgeted_req(api_self: Any, method: str, url: str, **kwargs: Any) -> Any:
+                if getattr(api_self,'_transport_budget_aware',False):
+                    return orig_req(api_self,method,url,**kwargs)
                 # Local circuit refusals consume no API quota and must not delay
                 # position protection or inflate the real HTTP 429 counter.
                 if time.monotonic() < api_self._cooldowns.get(url, 0):
@@ -967,8 +1036,8 @@ class AlpacaEdgeV49:
                     return orig_req(api_self, method, url, **kwargs)
                 except Exception as exc:
                     status = getattr(exc, "status_code", None)
-                    if status == 429 or "429" in str(exc):
-                        supervisor.budget.note_429()
+                    if status == 429:
+                        supervisor.budget.note_429(url)
                     raise
 
             self.tb.AlpacaRest._req = budgeted_req

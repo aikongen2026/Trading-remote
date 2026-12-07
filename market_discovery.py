@@ -169,13 +169,14 @@ def snapshot_record(symbol, raw, now):
 class MarketDiscovery:
     def __init__(self, state_dir, api_factory, budget_provider=None, budget_reserver=None,
                  status_provider=None, core_symbols_provider=None, enabled_provider=None,
-                 memory_provider=None, disk_provider=None):
+                 memory_provider=None, disk_provider=None, budget_rate_limited=None):
         self.root = Path(state_dir)
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "market_discovery.sqlite"
         self.api_factory = api_factory
         self.budget_provider = budget_provider
         self.budget_reserver = budget_reserver
+        self.budget_rate_limited=budget_rate_limited
         self.status_provider = status_provider or (lambda: self._json("status.json"))
         self.core_symbols_provider = core_symbols_provider or (lambda: self._json("control.json").get("symbols", []))
         self.enabled_provider = enabled_provider or (lambda: self._json("control.json").get("market_discovery_enabled", True))
@@ -320,6 +321,8 @@ class MarketDiscovery:
                                  "exchange": ",".join(sorted(EXCHANGES))},
                                  stream=True, timeout=(3, 10), allow_redirects=False)
             if response.status_code == 429:
+                if self.budget_rate_limited is not None:
+                    self.budget_rate_limited(ASSETS_URL)
                 from corporate_backoff import retry_seconds
                 raise DiscoveryDeferred("provider_rate_limited", max(60, retry_seconds(response.headers.get("Retry-After"))))
             if response.status_code != 200:
