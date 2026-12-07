@@ -440,7 +440,7 @@ def stock_samples(root,now,time_budget=45,memory_ok=lambda:True,stock_selection=
             selected={k:rows for k,rows in v7_sink['candidates'].items()
                       if k[0]=='STOCK' and k[1] in allowed}
             paths=stock_paths(root,selected,now,v7_sink['groups']['STOCK'],
-                              v7_sink['coverage']['STOCK'],memory_ok=memory_ok)
+                              v7_sink['coverage']['STOCK'],memory_ok=memory_ok,recovery=v7_sink.get('recovery'))
             v7_sink.setdefault('metadata',{})['stock_paths']=paths
     if not path.is_file():
         read_v7_paths()
@@ -566,13 +566,15 @@ def fit(rows,features,target='net_mark'):
     return out
 
 
-def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_selection=None):
+def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_selection=None,history_fetch=None):
     from paper_research import SYMBOLS,clean_bars,RESEARCH_BARS
     now=time.time() if now is None else now
     models={};sources={}
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
     from v7_plan_learning import SCHEMA,PATH_READER,SAMPLING_PLAN,STOCK_FEATURES,CRYPTO_FEATURES,PLAN_FEATURES,EXIT_FEATURES,crypto_paths
-    v7={'candidates':{},'metadata':{'schema':SCHEMA,'state':'UNAVAILABLE','partial':True,
+    from v7_history_recovery import Recovery
+    recovery=Recovery(root,now,history_fetch,memory_ok=memory_ok)
+    v7={'recovery':recovery,'candidates':{},'metadata':{'schema':SCHEMA,'state':'UNAVAILABLE','partial':True,
             'selected':0,'order_authority':False,'auto_promotion':False},
         'groups':{m:{'ENTRY':[],'EXIT':[]} for m in ('STOCK','CRYPTO')},
         'coverage':{m:Counter() for m in ('STOCK','CRYPTO')}}
@@ -618,8 +620,9 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
     del crypto
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
     crypto_meta=crypto_paths(root,v7['candidates'],now,history,v7['groups']['CRYPTO'],
-                            v7['coverage']['CRYPTO'],memory_ok=memory_ok)
+                            v7['coverage']['CRYPTO'],memory_ok=memory_ok,recovery=recovery)
     v7meta=v7['metadata']
+    v7meta['path_recovery']=recovery.apply(v7['groups'],v7['coverage'])
     v7meta['path_reader']=PATH_READER
     v7meta['sampling_plan']=SAMPLING_PLAN
     v7meta['partial'] = (v7meta.get('partial') is not False or sources['stock'].get('partial') is not False

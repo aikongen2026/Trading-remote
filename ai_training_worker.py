@@ -107,11 +107,12 @@ def runtime_training_allowed(budget):
     return (budget.get('new_entries_blocked') is False and
             type(remaining) is int and remaining>=16*MIB)
 
-def tick(state_dir, now=None):
+def tick(state_dir, now=None, *, history_fetch=None):
     """Run at most every six hours per completed model report; retry deferrals.
 
     Called synchronously by the independent scheduler, never the trading loop.
-    No network, new API requests, order authority or full journal load.
+    Optional exact-window research data reads use existing resource/API gates.
+    No order authority or full journal load.
     """
     from paper_research import SYMBOLS, RESEARCH_BARS, clean_bars, load_candles, load_long_history
     root=Path(state_dir)
@@ -165,7 +166,8 @@ def tick(state_dir, now=None):
             return {'state':'MEMORY_DEFERRED','stage':'after_history'}
         prior=read_json(root/'paper_research_results.json')
         result=train(root,history,prior.get('symbols') or {},prior,now=now,memory_ok=memory_ok,
-                     stock_selection=(symbols,universe_meta) if symbols else None)
+                     stock_selection=(symbols,universe_meta) if symbols else None,
+                     **({'history_fetch':history_fetch} if history_fetch is not None else {}))
         raw=json.dumps(result,sort_keys=True,allow_nan=False,separators=(',',':')).encode()
         if len(raw)>64*1024:
             return {'state':'SIZE_DEFERRED'}

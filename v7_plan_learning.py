@@ -395,11 +395,11 @@ def label_symbol(candidates,bars,groups,coverage):
 
 
 # Version only the historical path reader, not the locked evaluation protocol.
-PATH_READER = 'indexed_exact_utc_windows_v1'
+PATH_READER = 'indexed_exact_utc_windows_v2'
 
 
 def label_archived_symbol(db, symbols, feed, candidates, now, groups, coverage,
-                          *, deadline, memory_ok=lambda:True):
+                          *, deadline, memory_ok=lambda:True,recovery=None):
     """Read the whole preselected path, independent of its price outcome.
 
     The archive primary key starts with (symbol, ts). UTC minute prefixes
@@ -453,11 +453,18 @@ def label_archived_symbol(db, symbols, feed, candidates, now, groups, coverage,
                     invalid=True
         if time.monotonic()>=deadline or not memory_ok():
             return False
-        label_symbol([candidate],[] if invalid else list(index.values()),groups,coverage)
+        bars=[] if invalid else list(index.values())
+        if not invalid and recovery is not None and len(index)<n:
+            recovered=recovery.offer(feed,symbols[0],candidate,index,deadline)
+            if recovered is not None:
+                bars=recovered
+        if time.monotonic()>=deadline or not memory_ok():
+            return False
+        label_symbol([candidate],bars,groups,coverage)
     return True
 
 
-def stock_paths(root,candidates,now,groups,coverage,*,memory_ok=lambda:True,time_budget=8.):
+def stock_paths(root,candidates,now,groups,coverage,*,memory_ok=lambda:True,time_budget=8.,recovery=None):
     """Only existing selected stock windows; independent bounded read budget."""
     from trading_intelligence_v6 import readonly
     path=Path(root)/'runtime_audit.sqlite'
@@ -474,7 +481,7 @@ def stock_paths(root,candidates,now,groups,coverage,*,memory_ok=lambda:True,time
         with closing(readonly(path,deadline)) as db:
             for symbol,rows in selected:
                 if not label_archived_symbol(db,(symbol,),'iex',rows,now,groups,coverage,
-                                             deadline=deadline,memory_ok=memory_ok):
+                                             deadline=deadline,memory_ok=memory_ok,recovery=recovery):
                     meta['partial']=True
                     break
                 meta['symbols_read']+=1
@@ -483,7 +490,7 @@ def stock_paths(root,candidates,now,groups,coverage,*,memory_ok=lambda:True,time
     return meta
 
 
-def crypto_paths(root,candidates,now,history,groups,coverage,*,memory_ok=lambda:True,time_budget=8.):
+def crypto_paths(root,candidates,now,history,groups,coverage,*,memory_ok=lambda:True,time_budget=8.,recovery=None):
     """Read exact selected windows, keeping the original source separation."""
     from trading_intelligence_v6 import readonly
     from paper_research import clean_bars,RESEARCH_BARS
@@ -515,7 +522,7 @@ def crypto_paths(root,candidates,now,history,groups,coverage,*,memory_ok=lambda:
                     if archived:
                         meta['audit_symbols']+=1
                         complete=label_archived_symbol(db,aliases,'crypto',rows,now,groups,coverage,
-                                                       deadline=deadline,memory_ok=memory_ok)
+                                                       deadline=deadline,memory_ok=memory_ok,recovery=recovery)
                         if not complete:
                             meta['partial']=True
                             continue
@@ -532,6 +539,18 @@ def crypto_paths(root,candidates,now,history,groups,coverage,*,memory_ok=lambda:
             else:
                 bars=[]
                 meta['missing_symbols']+=1
-            label_symbol(rows,bars,groups,coverage)
+            if recovery is None:
+                label_symbol(rows,bars,groups,coverage)
+            else:
+                index={b['t']:b for b in bars}
+                for candidate in rows:
+                    if time.monotonic()>=deadline or not memory_ok():
+                        meta['partial']=True
+                        break
+                    _,at,_,_,g,_,held=candidate
+                    n=held['minutes'] if held else g['minutes']
+                    observed={at+i*60:index[at+i*60] for i in range(n) if at+i*60 in index}
+                    recovered=recovery.offer('crypto',pair,candidate,observed,deadline)
+                    label_symbol([candidate],recovered if recovered is not None else list(observed.values()),groups,coverage)
         meta['symbols_read']+=1
     return meta
