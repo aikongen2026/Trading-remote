@@ -18,6 +18,7 @@ import time
 SCHEMA = 'v7_recorded_plan_payoff_v1'
 MAX_MINUTES = 60
 MAX_RECORDS = 2048
+SAMPLING_PLAN = 'balanced_market_action_v1'
 MAX_CONTEXT = 16384
 STOCK_FEATURES = ('technical','mtf','relative','spread_bps','estimated_cost_bps')
 CRYPTO_FEATURES = ('technical','mtf','spread_bps','estimated_cost_bps')
@@ -210,6 +211,43 @@ def path_label(bars, start, g, cost, *, held=None):
     return {'outcome':kind,'net_bps':round(net,6),'hold_minutes':end,'basis':basis}
 
 
+def balanced_candidate_sample(valid, limit):
+    """Allocate a bounded metadata budget across market/action cohorts.
+
+    Input is chronological and already policy eligible. Only market,
+    action, time and ID determine selection; future outcomes are unread.
+    Sparse cohorts retain their unused-share redistribution.
+    """
+    if limit <= 0:
+        return []
+    if len(valid) <= limit:
+        return list(valid)
+    groups = defaultdict(list)
+    for row in valid:
+        groups[(row[2], row[3])].append(row)
+    keys = sorted(groups)
+    quota = {k: 0 for k in keys}
+    remaining = limit
+    while remaining:
+        active = [k for k in keys if quota[k] < len(groups[k])]
+        share = max(1, remaining // len(active))
+        for k in active:
+            n = min(share, remaining, len(groups[k]) - quota[k])
+            quota[k] += n
+            remaining -= n
+            if not remaining:
+                break
+    sampled = []
+    for k in keys:
+        rows, n = groups[k], quota[k]
+        if n == 1:
+            sampled.append(rows[0])
+        elif n > 1:
+            sampled.extend(rows[round(i * (len(rows) - 1) / (n - 1))]
+                           for i in range(n))
+    return sorted(sampled, key=lambda row: (row[0], row[1]))
+
+
 def candidate_samples(root, ordered, now, *, memory_ok=lambda:True, time_budget=8., stock_symbols=None):
     """Read only metadata of already sampled IDs; selection never uses labels.
 
@@ -256,11 +294,13 @@ def candidate_samples(root, ordered, now, *, memory_ok=lambda:True, time_budget=
         counts[market+'_'+kind+'_policy_eligible']+=1
         valid.append((t,identity,market,kind,symbol,x,cost,number(row['price'])))
     valid.sort(key=lambda x:(x[0],x[1]))
-    # Bounded, equally spaced sample over the chronological eligible prefix.
-    # Keep earliest and latest observations; never select on outcome.
+    # Reserve the same bounded metadata budget across the four distinct
+    # market/action populations. Keep chronology within each cohort.
     if len(valid)>MAX_RECORDS:
         counts['bounded_candidates_excluded']=len(valid)-MAX_RECORDS
-        valid=[valid[round(i*(len(valid)-1)/(MAX_RECORDS-1))] for i in range(MAX_RECORDS)]
+        valid=balanced_candidate_sample(valid,MAX_RECORDS)
+    for row in valid:
+        counts[row[2]+'_'+row[3]+'_metadata_sampled']+=1
     if not valid:
         return out,{**meta,'state':'PARTIAL' if meta['partial'] else 'NO_COMPATIBLE_CANDIDATES',
                     'counts':dict(counts)}
