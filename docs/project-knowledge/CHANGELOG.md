@@ -64,3 +64,5 @@ Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og veri
 | 2026-12-07 | [120](https://github.com/aikongen2026/Trading-remote/pull/120) | Recover missing historical paths from explicit REST archive and bounded same-feed Alpaca requests; immutable research response cache, no audit mutation. 728 unit tests, 20 backup tests, ten CI workflows. Main 34a1b52 live 22:52:24 Norwegian time; PAPER/SIM startup confirmed. No order authority transfer. |
 
 | 2026-12-08 | [124](https://github.com/aikongen2026/Trading-remote/pull/124) | Paired advanced signal features and future-only delayed rehearsal through existing worker/archive. 748 unit tests, 20 backup tests, seven premerge workflows. Merged 306f5ea; runtime confirmation pending. No orders or risk changes. |
+
+| 2026-12-08 | [125](https://github.com/aikongen2026/Trading-remote/pull/125) | Availability-aware as-of replay selection and bounded earlier same-clock RVOL lookup. 752 unit tests, safety test, seven premerge and six observed postmerge workflows. Main 6b91360 live 00:22:55; new fit 00:24:06. No risk/order changes. |
