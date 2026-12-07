@@ -168,7 +168,7 @@ class V6Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             result=train(folder,{}, {}, {},now=BASE)
             self.assertEqual(result['trained_models'],0)
-            self.assertEqual(len(result['models']),9)
+            self.assertEqual(len(result['models']),13)
             self.assertEqual(result['models']['exit_crypto']['target'],'exit_mark')
             self.assertFalse(result['models']['exit_crypto']['order_authority'])
             self.assertFalse(result['order_authority'])
