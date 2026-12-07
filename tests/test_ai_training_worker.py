@@ -79,3 +79,99 @@ class TrainingWorkerTests(unittest.TestCase):
         self.assertFalse(runtime_training_allowed({'new_entries_blocked':False}))
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(read_current_model(Path(d)),{})
+
+
+class TrainingCacheRecoveryTests(unittest.TestCase):
+    def guard(self, raw, *, allowed=True, inactive=340):
+        return {'allowed':allowed,'available':True,
+                'cgroup_raw_headroom_bytes':raw*1048576,
+                'cgroup_inactive_file_bytes':inactive*1048576,
+                'cgroup_working_set_headroom_bytes':(raw+inactive)*1048576,
+                'oom_kills':0}
+
+    def test_cache_pressure_remeasured_before_admission(self):
+        from ai_training_worker import TrainingAdmission
+        before=self.guard(4)
+        after=self.guard(160,inactive=184)
+        with tempfile.TemporaryDirectory() as root, \
+             patch('ai_training_worker.export_memory_status',side_effect=[before,after]) as status, \
+             patch('ai_training_worker.release_history_cache',return_value=1) as release:
+            self.assertTrue(TrainingAdmission(root)())
+            release.assert_called_once_with(Path(root))
+            self.assertEqual(status.call_count,2)
+            for call in status.call_args_list:
+                self.assertEqual(call.kwargs['reserve_mb'],192)
+
+    def test_unsuccessful_advice_never_waives_raw_reserve(self):
+        from ai_training_worker import TrainingAdmission
+        low=self.guard(4)
+        with tempfile.TemporaryDirectory() as root, \
+             patch('ai_training_worker.export_memory_status',return_value=low), \
+             patch('ai_training_worker.release_history_cache',return_value=1) as release:
+            check=TrainingAdmission(root)
+            for _ in range(10):
+                self.assertFalse(check())
+            self.assertEqual(release.call_count,2)
+
+    def test_true_working_set_pressure_and_unknown_state_do_not_reclaim(self):
+        from ai_training_worker import TrainingAdmission
+        with tempfile.TemporaryDirectory() as root, \
+             patch('ai_training_worker.release_history_cache') as release:
+            for low in (self.guard(4,allowed=False,inactive=20),
+                        {'allowed':False,'available':False},
+                        self.guard(4,inactive=20)):
+                with patch('ai_training_worker.export_memory_status',return_value=low):
+                    self.assertFalse(TrainingAdmission(root)())
+            release.assert_not_called()
+
+    def test_already_healthy_does_not_evict_history(self):
+        from ai_training_worker import TrainingAdmission
+        with tempfile.TemporaryDirectory() as root, \
+             patch('ai_training_worker.export_memory_status',return_value=self.guard(128,inactive=80)), \
+             patch('ai_training_worker.release_history_cache') as release:
+            self.assertTrue(TrainingAdmission(root)())
+            release.assert_not_called()
+
+    def test_advice_only_on_known_regular_history_file_not_wal_or_symlink(self):
+        import os
+        from ai_training_worker import release_history_cache
+        if not all(hasattr(os,k) for k in ('posix_fadvise','POSIX_FADV_DONTNEED','O_NOFOLLOW')):
+            self.skipTest('Linux file advice unavailable')
+        mib=1048576
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            db=root/'learning_v3.sqlite'
+            with db.open('wb') as f:
+                f.write(b'header')
+                f.truncate(48*mib)
+            wal=root/'learning_v3.sqlite-wal'
+            wal.write_bytes(b'preserve WAL')
+            unrelated=root/'unrelated'
+            unrelated.write_bytes(b'preserve unrelated')
+            (root/'runtime_audit.sqlite').symlink_to(unrelated)
+            (root/'research_archive.sqlite').mkdir()
+            before=db.stat().st_size
+            observed=[]
+            def advice(fd,offset,length,flag):
+                self.assertEqual(os.fstat(fd).st_ino,db.stat().st_ino)
+                observed.append((offset,length,flag))
+            with patch('ai_training_worker.os.posix_fadvise',side_effect=advice):
+                self.assertEqual(release_history_cache(root),1)
+            self.assertEqual(observed,[(16*mib,16*mib,os.POSIX_FADV_DONTNEED)])
+            self.assertEqual(db.stat().st_size,before)
+            with db.open('rb') as f:
+                self.assertEqual(f.read(6),b'header')
+            self.assertEqual(wal.read_bytes(),b'preserve WAL')
+            self.assertEqual(unrelated.read_bytes(),b'preserve unrelated')
+
+    def test_failed_file_advice_is_best_effort(self):
+        import os
+        from ai_training_worker import release_history_cache
+        if not all(hasattr(os,k) for k in ('posix_fadvise','POSIX_FADV_DONTNEED','O_NOFOLLOW')):
+            self.skipTest('Linux file advice unavailable')
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            with (root/'learning_v3.sqlite').open('wb') as f:
+                f.truncate(48*1048576)
+            with patch('ai_training_worker.os.posix_fadvise',side_effect=OSError('fixture')):
+                self.assertEqual(release_history_cache(root),0)
