@@ -35,6 +35,7 @@ import requests
 from intelligence_engine import IntelligenceEngine, group_for_symbol
 from research_worker import ResearchWorker
 from profit_engine import ProfitEngine
+from v7_policy_coordinator import V7PolicyCoordinator
 from resource_policy import disk_budget, merge_stream_bars, stream_quotes_first, stream_origin_matches
 from quote_fallback import FlatQuoteFallback, priority_symbols
 from paper_research import persist_candles, SYMBOLS as RESEARCH_SYMBOLS
@@ -1880,6 +1881,7 @@ def main() -> None:
     intelligence.chart_crypto_bars = crypto_bars_cache.chart_snapshot
     profit_engine = ProfitEngine(STATE_DIR)
     adaptive_router = AdaptiveRouter(intelligence)
+    v7_policy = V7PolicyCoordinator(intelligence,profit_engine,adaptive_router,ai_stock)
     shadow_lab = ShadowLab(STATE_DIR)
     trade_plans = load_trade_plans()
     execution_guard = ExecutionGuard(STATE_DIR)
@@ -2489,7 +2491,7 @@ def main() -> None:
                         router_debug: Dict[str, Any] = {"mode": strategy_mode, "reason": "manual"}
                         if adaptive_router_enabled and intelligence_enabled:
                             try:
-                                effective_strategy, router_debug = adaptive_router.route(sym, strategy_mode)
+                                effective_strategy, router_debug = v7_policy.route_stock(sym, strategy_mode)
                             except Exception as e:
                                 st["debug"]["router_error"] = str(e)
                         st["debug"]["router"] = router_debug
@@ -2500,45 +2502,14 @@ def main() -> None:
                         st["debug"].update(dbg)
                         st["signal"] = sig
 
-                        intel = {"score": 50.0, "entry_allowed": bool(sig > 0), "exit_bias": False, "reason": "intelligence disabled"}
-                        if intelligence_enabled:
-                            try:
-                                intel = intelligence.score_symbol(sym, "STOCK", closes, sig, st["debug"], activity_profile)
-                                # Control.json can override thresholds without cluttering the UI.
-                                sector = sector_confirmation(intelligence, sym) if sector_confirmation_enabled else {"ok": True, "score": 0.0, "group": group_for_symbol(sym), "benchmark": ""}
-                                intel["sector_confirmation"] = sector
-                                intel["sector_score"] = sector.get("score", 0.0)
-                                intel["score"] = round(max(0.0, min(100.0, float(intel.get("score", 0)) + float(sector.get("score", 0)) * 0.45)), 1)
-                                sector_gate = bool(sector.get("ok", True)) or effective_strategy == "meanrev"
-                                intel["entry_allowed"] = bool(
-                                    sig > 0
-                                    and float(intel.get("score", 0)) >= intelligence_entry_score
-                                    and sector_gate
-                                    and not bool(intel.get("event_blackout"))
-                                    and not bool(intel.get("risk_veto"))
-                                )
-                                intel["exit_bias"] = bool(float(intel.get("score", 50)) <= intelligence_exit_score)
-                                st["debug"]["sector_confirmation"] = sector
-                                st["debug"]["intel_score"] = intel.get("score")
-                                st["debug"]["technical_score"] = intel.get("technical")
-                                st["debug"]["mtf_score"] = intel.get("mtf")
-                                st["debug"]["intel_reason"] = intel.get("reason")
-                                st["debug"]["news_score"] = intel.get("news")
-                                st["debug"]["regime_score"] = intel.get("regime")
-                                st["debug"]["global_risk"] = intel.get("global_risk")
-                                st["debug"]["relative_strength"] = intel.get("relative")
-                                st["debug"]["micro_score"] = intel.get("micro")
-                                st["debug"]["event_blackout"] = intel.get("event_blackout")
-                                st["debug"]["risk_veto"] = intel.get("risk_veto")
-                            except Exception as e:
-                                st["debug"]["intel_error"] = str(e)
-                                intel["entry_allowed"] = False
-
-                        intel["entry_threshold"] = intelligence_entry_score
+                        intel = v7_policy.score("STOCK",sym,closes,sig,st["debug"],activity_profile,
+                            enabled=intelligence_enabled,entry_threshold=intelligence_entry_score,
+                            exit_threshold=intelligence_exit_score,sector_enabled=sector_confirmation_enabled,
+                            strategy=effective_strategy)
                         profit_plan = None
                         if profit_engine_enabled and st.get("price") and not quote_is_stale_early:
                             try:
-                                profit_plan = profit_engine.plan(
+                                profit_plan = v7_policy.plan(
                                     market="STOCK", symbol=sym, price=float(st["price"]), closes=closes,
                                     spread_bps=float(st["debug"]["spread_bps"]),
                                     intelligence=intel, strategy=effective_strategy, profile=activity_profile,
@@ -2613,8 +2584,7 @@ def main() -> None:
                     if tier == 2:
                         qualified_stock_symbols.add(sym)
                 if paper_edge_research:
-                    from trade_health import paper_stock_research_selection
-                    selected_research, stock_research_target = paper_stock_research_selection(analysis_rows)
+                    selected_research, stock_research_target = v7_policy.select_stock_research(analysis_rows)
                     for sym, row in list(analysis_rows.items()):
                         st, pos, closes, strategy, sig, intel, plan, stale = row
                         if plan is None or plan.entry_policy != "paper_stock_exploration" or sig <= 0 or st.get("pos_qty", 0) > 0 or sym in selected_research:
@@ -2627,8 +2597,8 @@ def main() -> None:
                             rank_tiers[sym] = 1
                         qualified_stock_symbols.discard(sym)
                 if dynamic_universe_enabled:
-                    active_universe, universe_scores = dynamic_universe(
-                        stocks, closes_map, quotes_by_sym, intelligence,
+                    active_universe, universe_scores = v7_policy.rank_universe(
+                        stocks, closes_map, quotes_by_sym,
                         top_n=dynamic_universe_top_n, positions=positions_map,
                         eligible_symbols=eligible_stock_symbols, priority_symbols=priority_stock_symbols,
                         qualified_symbols=qualified_stock_symbols,
@@ -2639,11 +2609,8 @@ def main() -> None:
                 entry_confirmation.retain(analysis_rows)
                 mark_phase('stock_ranking')
                 # Existing positions first, then qualified candidates within the cap.
-                ai_entries = {s:ai_stock.decide('ENTRY',row[0],time.time()) for s,row in analysis_rows.items()} if ai_stock_enabled else {}
-                decision_order = sorted(analysis_rows, key=lambda s: (
-                    bool(analysis_rows[s][1]), s in active_universe_set,
-                    bool(ai_entries.get(s,{}).get('allowed')),
-                    ai_entries.get(s,{}).get('p') or 0., rank_tiers.get(s, 0)), reverse=True)
+                ai_entries = {s:v7_policy.stock_pilot_decide('ENTRY',row[0],time.time()) for s,row in analysis_rows.items()} if ai_stock_enabled else {}
+                decision_order = v7_policy.stock_decision_order(analysis_rows,active_universe_set,ai_entries,rank_tiers)
                 for sym in decision_order:
                     st, pos, closes, effective_strategy, sig, intel, profit_plan, quote_is_stale_early = analysis_rows[sym]
                     now_ts = time.time()
@@ -2797,15 +2764,12 @@ def main() -> None:
                                 exit_reason = "TRAILING_STOP"
                             elif not exit_reason and max_hold_sec > 0 and held_sec >= max_hold_sec:
                                 exit_reason = "MAX_HOLD"
-                            elif (not exit_reason and ai_stock_enabled and broker_fresh and regular_market_open and not quote_is_stale
-                                  and owned_pilot_position(sym,pos or {},saved_plan,orders,cached_open_orders.get('value') or [])
-                                  and (ai_exit:=ai_stock.decide('EXIT',st,now_ts))['allowed']):
-                                st['debug']['ai_stock_exit']=ai_exit
-                                soft_reason = 'AI_EXIT'
-                            elif not exit_reason and intelligence_enabled and bool(intel.get("exit_bias")):
-                                soft_reason = "INTELLIGENCE_EXIT"
-                            elif not exit_reason and sig < 0:
-                                soft_reason = "SIGNAL_FLIP"
+                            elif not exit_reason:
+                                pilot = (lambda: v7_policy.stock_pilot_decide('EXIT',st,now_ts)) if (
+                                    ai_stock_enabled and broker_fresh and regular_market_open and not quote_is_stale
+                                    and owned_pilot_position(sym,pos or {},saved_plan,orders,cached_open_orders.get('value') or [])) else None
+                                soft_reason = v7_policy.soft_exit_reason("STOCK",intel,sig,intelligence_enabled,
+                                                                         pilot=pilot,debug=st["debug"])
 
                             # V4.8.2: a soft exit needs independent confirmation. The last
                             # analysis showed several losing market exits that recovered soon after,
@@ -2943,7 +2907,7 @@ def main() -> None:
                             or sym in cached_corporate_actions['covered_symbols'])
                         candidate_ok = candidate_ok and discovery_covered
                         if ai_stock_enabled:
-                            candidate_ok = candidate_ok and entry_admission(ai_entry,regular_market_open,profit_plan,entry_mode=ai_entry_mode)
+                            candidate_ok = candidate_ok and v7_policy.stock_admission(ai_entry,regular_market_open,profit_plan,entry_mode=ai_entry_mode)
                         _sector_ctx = intel.get("sector_confirmation") or {}
                         confirmed = entry_confirmation.ready(
                             sym, effective_strategy, candidate_ok, now_ts,
@@ -3037,7 +3001,7 @@ def main() -> None:
                                 st["action"] = "QUOTE_STALE"
                             elif ai_stock_enabled and not ai_entry['allowed']:
                                 st['action']=ai_entry['state']
-                            elif ai_stock_enabled and not entry_admission(ai_entry,regular_market_open,profit_plan,entry_mode=ai_entry_mode):
+                            elif ai_stock_enabled and not v7_policy.stock_admission(ai_entry,regular_market_open,profit_plan,entry_mode=ai_entry_mode):
                                 st['action']=('WAIT_PAPER_PLAN' if ai_entry_mode=='legacy_paper_research' else 'WAIT_AI_STRICT_PAPER_ENTRY')
                             elif not confirmed:
                                 st["action"] = "WAIT_ENTRY_CONFIRMATION"
@@ -3078,8 +3042,8 @@ def main() -> None:
                                     # Final AI check after the existing control/quote/risk checks.
                                     # Explicit policy selection, never automatic fallback.
                                     # All modes retain the selected plan, one-share cap and existing order guards.
-                                    ai_entry=ai_stock.decide('ENTRY',st,time.time())
-                                    if not entry_admission(ai_entry,regular_market_open,profit_plan,entry_mode=ai_entry_mode):
+                                    ai_entry=v7_policy.stock_pilot_decide('ENTRY',st,time.time())
+                                    if not v7_policy.stock_admission(ai_entry,regular_market_open,profit_plan,entry_mode=ai_entry_mode):
                                         st['action']=ai_entry['state'] if not ai_entry['allowed'] else ('WAIT_PAPER_PLAN' if ai_entry_mode=='legacy_paper_research' else 'WAIT_AI_STRICT_PAPER_ENTRY')
                                         symbols_state[sym]=st
                                         continue
@@ -3352,37 +3316,13 @@ def main() -> None:
                             st["debug"]["crypto_tier"] = crypto_tier
                             st["debug"]["tier_score_threshold"] = tier_score_threshold
 
-                            intel = {"score": 50.0, "entry_allowed": bool(sig > 0), "exit_bias": False, "reason": "intelligence disabled"}
-                            if intelligence_enabled:
-                                try:
-                                    intel = intelligence.score_symbol(sym, "CRYPTO", closes, sig, st["debug"], activity_profile)
-                                    intel["entry_allowed"] = bool(
-                                        sig > 0
-                                        and float(intel.get("score", 0)) >= tier_score_threshold
-                                        and not bool(intel.get("event_blackout"))
-                                        and not bool(intel.get("risk_veto"))
-                                    )
-                                    intel["exit_bias"] = bool(float(intel.get("score", 50)) <= intelligence_exit_score)
-                                    st["debug"]["intel_score"] = intel.get("score")
-                                    st["debug"]["intel_reason"] = intel.get("reason")
-                                    st["debug"]["technical_score"] = intel.get("technical")
-                                    st["debug"]["mtf_score"] = intel.get("mtf")
-                                    st["debug"]["news_score"] = intel.get("news")
-                                    st["debug"]["regime_score"] = intel.get("regime")
-                                    st["debug"]["global_risk"] = intel.get("global_risk")
-                                    st["debug"]["relative_strength"] = intel.get("relative")  # preserve existing observed feature
-                                    st["debug"]["micro_score"] = intel.get("micro")
-                                    st["debug"]["event_blackout"] = intel.get("event_blackout")
-                                    st["debug"]["risk_veto"] = intel.get("risk_veto")
-                                except Exception as e:
-                                    st["debug"]["intel_error"] = str(e)
-                                    intel["entry_allowed"] = False
-
-                            intel["entry_threshold"] = tier_score_threshold
+                            intel = v7_policy.score("CRYPTO",sym,closes,sig,st["debug"],activity_profile,
+                                enabled=intelligence_enabled,entry_threshold=tier_score_threshold,
+                                exit_threshold=intelligence_exit_score)
                             profit_plan = None
                             if profit_engine_enabled and st.get("price") and not quote_is_stale and bh["fresh"]:
                                 try:
-                                    profit_plan = profit_engine.plan(
+                                    profit_plan = v7_policy.plan(
                                         market="CRYPTO", symbol=sym, price=float(st["price"]), closes=closes,
                                         spread_bps=float(st["debug"].get("spread_bps", 0.0) or 0.0),
                                         intelligence=intel, strategy=crypto_strategy_mode, profile=activity_profile,
@@ -3527,10 +3467,8 @@ def main() -> None:
                                     exit_reason = "TRAILING_STOP"
                                 elif crypto_max_hold_sec > 0 and held_sec >= crypto_max_hold_sec:
                                     exit_reason = "MAX_HOLD"
-                                elif not exit_reason and intelligence_enabled and bool(intel.get("exit_bias")):
-                                    soft_reason = "INTELLIGENCE_EXIT"
-                                elif not exit_reason and sig < 0:
-                                    soft_reason = "SIGNAL_FLIP"
+                                elif not exit_reason:
+                                    soft_reason = v7_policy.soft_exit_reason("CRYPTO",intel,sig,intelligence_enabled)
 
                                 soft_key = f"CRYPTO:{sym}"
                                 if soft_reason and not exit_reason:
@@ -3869,6 +3807,7 @@ def main() -> None:
                     if intelligence_enabled else {"enabled": False},
                 "paper_ai_stock_pilot":pilot_status,
                 "v7_decision_adapter":v7_decision_status,
+                "v7_policy_coordinator":v7_policy.status(),
                 "independent_market_learning":market_learning.report(),
                 "profit_engine": {
                     "enabled": bool(profit_engine_enabled),
@@ -3975,6 +3914,7 @@ def main() -> None:
                     allow_nan=False,separators=(",",":")),flush=True)
                 print("PAPER_AI_STOCK_PILOT " + json.dumps(out["paper_ai_stock_pilot"]),flush=True)
                 print("TRADING_V7_DECISION_ADAPTER "+json.dumps(v7_decision_status,allow_nan=False,sort_keys=True),flush=True)
+                print("TRADING_V7_POLICY_COORDINATOR "+json.dumps(out["v7_policy_coordinator"],allow_nan=False,sort_keys=True),flush=True)
                 print("REST_QUOTE_REUSE "+json.dumps(out["market_data"]["quote_rest_reuse"],sort_keys=True),flush=True)
                 print("SYMBOL_PNL_STATUS " + json.dumps(symbol_pnl_meta), flush=True)
                 _learning=out["independent_market_learning"]

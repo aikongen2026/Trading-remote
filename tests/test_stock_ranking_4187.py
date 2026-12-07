@@ -51,6 +51,8 @@ class QualifiedRankingTests(unittest.TestCase):
         stock = source.index("# Bars: backfill")
         crypto = source.index("# CRYPTO 24/7")
         self.assertLess(stock, source.index("pool.submit(stream_quotes_first", stock))
-        self.assertLess(source.index("profit_engine.plan(", stock), source.index("qualified_symbols=qualified_stock_symbols", stock))
+        self.assertLess(source.index("v7_policy.plan(", stock), source.index("qualified_symbols=qualified_stock_symbols", stock))
+        from v7_policy_coordinator import V7PolicyCoordinator
+        self.assertIn("self.profit_engine.plan(market=market, **kwargs)", inspect.getsource(V7PolicyCoordinator.plan))
         self.assertLess(source.index("crypto_bars_cache.replace", crypto), source.index("crypto_quotes.update(stream_quotes_first", crypto))
         self.assertLess(source.index("entry_response = api.submit_bracket_order", stock), source.index("# Evidence capture follows", stock))
