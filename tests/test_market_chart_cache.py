@@ -23,7 +23,9 @@ def minute_bars(count=160):
 class SharedChartCacheTests(unittest.TestCase):
     def engine(self, cache, stream=None, feed='iex'):
         return SimpleNamespace(cfg=SimpleNamespace(stock_feed=feed), lock=threading.Lock(),
-                               stream_bar_history=stream or {}, chart_stock_bars=cache.chart_snapshot)
+                               stream_bar_history={k: [{**row, 'market': 'STOCK', 'feed': feed}
+                                                      for row in rows] for k, rows in (stream or {}).items()},
+                               chart_stock_bars=cache.chart_snapshot)
 
     def test_view_reuses_bounded_engine_list_but_returned_rows_are_independent(self):
         cache = BarsCache()
@@ -58,7 +60,7 @@ class SharedChartCacheTests(unittest.TestCase):
         rows = minute_bars()
         cache.replace('XLP', rows[:-1], 160, timeframe='1Min', feed='iex')
         engine = self.engine(cache, {'XLP': rows[-1:]})
-        merge_stream_bars(cache, ['XLP'], engine, 160, feed='iex')
+        merge_stream_bars(cache, ['XLP'], engine, 160, feed='iex', expected_market='STOCK')
         self.assertEqual(cache.chart_snapshot('XLP')['bars'], cache.get_bars('XLP'))
         self.assertEqual(len(cache.chart_snapshot('XLP')['bars']), 160)
 
@@ -78,6 +80,15 @@ class SharedChartCacheTests(unittest.TestCase):
         result = engine_chart_bars(self.engine(cache, {'XLP': rows[-1:]}), 'XLP')
         self.assertEqual(result['source'], 'alpaca_iex_stream')
         self.assertEqual(len(result['bars']), 1)
+
+    def test_wrong_stream_origin_cannot_enter_chart(self):
+        cache = BarsCache()
+        rows = minute_bars()
+        cache.replace('XLP', rows[:-1], 160, timeframe='1Min', feed='iex')
+        engine = self.engine(cache)
+        engine.stream_bar_history = {'XLP': [{**rows[-1], 'feed':'sip','market':'STOCK'}]}
+        result = engine_chart_bars(engine, 'XLP')
+        self.assertEqual(len(result['bars']), 159)
 
     def test_full_budget_unsubscribed_xlp_five_minute_chart_uses_no_network(self):
         cache = BarsCache()
