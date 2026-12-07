@@ -51,3 +51,5 @@ Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og veri
 | 2026-12-07 | [113](https://github.com/aikongen2026/Trading-remote/pull/113) | Four matched V7 plan entry/exit research cohorts, recorded protection and crypto audit coverage; both Codex trailing replay findings corrected. 688 tests / 11 premerge workflows; Codex re-review clean. Main a6fbe7d, deployment started. No order authority or risk change. |
 
 | 2026-12-07 | [114](https://github.com/aikongen2026/Trading-remote/pull/114) | Explicit PAPER-only strict stock strategy selection, retaining one-share cap, strict plan and original protection. 690 tests / 14 CI workflows; Codex clean. Main 9f419eb, live 18.04.15. Selector and heartbeat verified; no confirmed new fill. |
+
+| 2026-12-07 | [115](https://github.com/aikongen2026/Trading-remote/pull/115) | V7 candidate input bridge, shared session rule and exact recoverable historical entry protection from four verified revisions. 700 tests / 11 premerge workflows; final Codex clean. Main 3407987, Render build initiated. No order authority or risk change. |
