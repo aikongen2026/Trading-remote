@@ -115,30 +115,39 @@ def path_label(bars, start, g, cost, *, held=None):
     target = entry*(1+g['tp'])
     kind, price, end = 'TIMEOUT', clean[-1][3], n
     for i,(o,h,l,c) in enumerate(clean):
-        # Hard protection first, including adverse opening gaps. The known
-        # previous peak is sufficient for an opening trailing stop.
+        # Opening gaps have a known order; only later intrabar events
+        # have ambiguous ordering. Use the adverse feasible exit first.
         old_trail = (peak*(1-g['trail_stop'])
                      if g['trail_activate'] > 0 and g['trail_stop'] > 0 and
                      peak >= entry*(1+g['trail_activate']) else None)
-        if l <= hard:
-            kind,price,end='STOP',min(o,hard),i+1
+        if o <= hard:
+            kind,price,end='STOP',o,i+1
             break
         if old_trail is not None and o <= old_trail:
             kind,price,end='TRAIL',o,i+1
             break
-        peak = max(peak,h)
-        trail = (peak*(1-g['trail_stop'])
-                 if g['trail_activate'] > 0 and g['trail_stop'] > 0 and
-                 peak >= entry*(1+g['trail_activate']) else None)
-        if trail is not None and l <= trail:
-            # If the peak and adverse exit can occur in the same minute,
-            # assume the unfavorable ordering. Never use a price below an
-            # actual opening gap merely because of a later high.
-            kind,price,end='TRAIL',min(trail,max(o,l)) if old_trail is None else min(trail,o),i+1
+        if o >= target:
+            kind,price,end='TARGET',target,i+1
+            break
+        if l <= hard:
+            kind,price,end='STOP',hard,i+1
+            break
+        if old_trail is not None and l <= old_trail:
+            kind,price,end='TRAIL',old_trail,i+1
+            break
+        # The current high can activate a trail before a later low, but
+        # a peak beyond an already-hit target cannot be used for that exit.
+        possible_peak=max(peak,min(h,target))
+        activation=entry*(1+g['trail_activate'])
+        if (g['trail_activate']>0 and g['trail_stop']>0 and
+                possible_peak>=activation and l<=possible_peak*(1-g['trail_stop'])):
+            trail_floor=max(peak,activation)*(1-g['trail_stop'])
+            kind,price,end='TRAIL',max(l,trail_floor),i+1
             break
         if h >= target:
             kind,price,end='TARGET',target,i+1
             break
+        peak=max(peak,h)
     if held is None:
         net=(price/first-1)*10000-cost
         basis='entry_plan_reference_net'
@@ -148,14 +157,14 @@ def path_label(bars, start, g, cost, *, held=None):
     return {'outcome':kind,'net_bps':round(net,6),'hold_minutes':end,'basis':basis}
 
 
-def candidate_samples(root, ordered, now, *, memory_ok=lambda:True, time_budget=8.):
+def candidate_samples(root, ordered, now, *, memory_ok=lambda:True, time_budget=8., stock_symbols=None):
     """Read only metadata of already sampled IDs; selection never uses labels.
 
     Earlier rows without recorded hold, feed or trailing values remain
     unknown. Do not reconstruct historical settings from today's defaults.
     Separate the legacy reference-mark evidence from this compatible cohort.
     """
-    from trading_intelligence_v6 import readonly, read_json, epoch
+    from trading_intelligence_v6 import readonly, read_json
     root=Path(root)
     policy=limits(read_json(root/'control.json',256*1024))
     meta={'schema':SCHEMA,'state':'UNAVAILABLE','policy':policy,
@@ -173,6 +182,9 @@ def candidate_samples(root, ordered, now, *, memory_ok=lambda:True, time_budget=
     # price, cost and position sign. Only the predeclared technical lanes
     # enter this path. Exits never inherit the flat-entry spread restriction.
     valid=[]
+    from market_learning import UNIVERSE
+    crypto_symbols={s.replace('/','') for s in UNIVERSE}
+    stock_symbols=set(stock_symbols) if stock_symbols is not None else None
     for i,(t,identity,lane,symbol,x,cost,row) in enumerate(ordered):
         if i%512==0 and not guard():
             meta['partial']=True
@@ -181,10 +193,15 @@ def candidate_samples(root, ordered, now, *, memory_ok=lambda:True, time_budget=
             continue
         market=lane.split('_')[0];kind='EXIT' if lane.endswith('EXIT') else 'ENTRY'
         counts[market+'_'+kind+'_raw']+=1
+        if ((market=='STOCK' and stock_symbols is not None and symbol not in stock_symbols)
+                or (market=='CRYPTO' and symbol not in crypto_symbols)):
+            counts[market+'_outside_current_universe']+=1
+            continue
         if kind=='ENTRY' and not entry_eligible(market,row['price'],x[-2],policy):
             counts[market+'_entry_spread_excluded']+=1
             continue
-        valid.append((t,identity,market,kind,symbol,x,cost,row['price']))
+        counts[market+'_'+kind+'_policy_eligible']+=1
+        valid.append((t,identity,market,kind,symbol,x,cost,number(row['price'])))
     valid.sort(key=lambda x:(x[0],x[1]))
     # Bounded, equally spaced sample over the chronological eligible prefix.
     # Keep earliest and latest observations; never select on outcome.
@@ -222,14 +239,6 @@ def candidate_samples(root, ordered, now, *, memory_ok=lambda:True, time_budget=
                     if g is None:
                         counts[market+'_'+kind+'_unknown_geometry']+=1
                         continue
-                    if market=='STOCK':
-                        zone=ZoneInfo('America/New_York')
-                        at=datetime.fromtimestamp(t,zone)
-                        end=datetime.fromtimestamp(t+60+g['minutes']*60,zone)
-                        if (at.weekday()>=5 or at.date()!=end.date() or
-                                at.hour*60+at.minute<570 or end.hour*60+end.minute>=960):
-                            counts['stock_outside_standard_session']+=1
-                            continue
                     at=int(t//60)*60+60
                     held=None
                     f=[*x,g['tp']*10000,g['sl']*10000,g['trail_activate']*10000,
@@ -247,6 +256,16 @@ def candidate_samples(root, ordered, now, *, memory_ok=lambda:True, time_budget=
                         held={'avg_entry':entry,'peak':peak,'minutes':remaining}
                         f.extend(((price/entry-1)*10000,(price/peak-1)*10000,float(remaining)))
                     n=held['minutes'] if held else g['minutes']
+                    if market=='STOCK':
+                        zone=ZoneInfo('America/New_York')
+                        decision=datetime.fromtimestamp(t,zone)
+                        end=datetime.fromtimestamp(at+n*60,zone)
+                        if (decision.weekday()>=5 or decision.date()!=end.date()
+                                or decision.hour*60+decision.minute<570
+                                or end.hour*60+end.minute>960
+                                or (end.hour==16 and end.minute==0 and end.second!=0)):
+                            counts['stock_outside_standard_session']+=1
+                            continue
                     if at+n*60+120>now:
                         counts[market+'_'+kind+'_not_mature']+=1
                         continue
@@ -281,3 +300,59 @@ def label_symbol(candidates,bars,groups,coverage):
             continue
         coverage[kind+'_'+result['outcome']]+=1
         groups[kind].append((t,x,result['net_bps'],result['outcome']))
+
+
+def crypto_paths(root,candidates,now,history,groups,coverage,*,memory_ok=lambda:True,time_budget=8.):
+    """Read each existing crypto pair separately; unknown paths remain missing."""
+    from trading_intelligence_v6 import readonly,epoch
+    from paper_research import clean_bars,RESEARCH_BARS
+    from market_learning import UNIVERSE
+    path=Path(root)/'runtime_audit.sqlite'
+    deadline=time.monotonic()+max(0.,min(8.,float(time_budget)))
+    meta={'partial':False,'symbols_read':0,'symbols_with_candidates':0,
+          'audit_symbols':0,'rolling_history_symbols':0,'missing_symbols':0}
+    for pair in UNIVERSE:
+        symbol=pair.replace('/','')
+        rows=candidates.get(('CRYPTO',symbol),())
+        if not rows:
+            continue
+        meta['symbols_with_candidates']+=1
+        if time.monotonic()>=deadline or not memory_ok():
+            meta['partial']=True
+            continue
+        raw=[]
+        if path.is_file():
+            try:
+                with closing(readonly(path,deadline)) as db:
+                    for i,r in enumerate(db.execute(
+                        "SELECT ts,substr(payload,1,2048) AS payload FROM bars "
+                        "WHERE symbol IN (?,?) AND feed='crypto' ORDER BY ts DESC LIMIT 4800",
+                        (pair,symbol))):
+                        if i%512==0 and (time.monotonic()>=deadline or not memory_ok()):
+                            meta['partial']=True
+                            break
+                        try:
+                            bar=json.loads(r['payload'])
+                            if isinstance(bar,dict) and epoch(bar.get('t',bar.get('timestamp')))==epoch(r['ts']):
+                                raw.append(bar)
+                        except (ValueError,TypeError,OverflowError):
+                            continue
+            except (sqlite3.Error,OSError,ValueError):
+                meta['partial']=True
+        if meta['partial'] and (time.monotonic()>=deadline or not memory_ok()):
+            continue
+        # Never merge incompatible origins or silently fill gaps. If there
+        # are archived bars use only those; rolling core history is an
+        # explicitly weaker retrospective source when no audit exists.
+        if raw:
+            bars=clean_bars(raw,now=now,limit=4800)
+            meta['audit_symbols']+=1
+        elif history.get(pair):
+            bars=clean_bars(history[pair],now=now,limit=RESEARCH_BARS)
+            meta['rolling_history_symbols']+=1
+        else:
+            bars=[]
+            meta['missing_symbols']+=1
+        label_symbol(rows,bars,groups,coverage)
+        meta['symbols_read']+=1
+    return meta
