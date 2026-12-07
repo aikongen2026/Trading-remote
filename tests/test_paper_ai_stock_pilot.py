@@ -118,3 +118,38 @@ class PilotTests(unittest.TestCase):
             self.assertTrue(pilot.decide('EXIT',row(1,-1),NOW)['allowed'])
             self.assertEqual(pilot.status(NOW)['model_storage'],'VOLATILE_RAM_ONLY')
             self.assertFalse((root/MODEL_FILE).exists())
+
+    def test_explicit_legacy_paper_research_restores_existing_one_share_policy(self):
+        from paper_ai_stock_pilot import stock_entry_mode, entry_admission
+        from types import SimpleNamespace
+        base='https://paper-api.alpaca.markets'
+        with tempfile.TemporaryDirectory() as d:
+            mode=stock_entry_mode('legacy_paper_research',True,True,base)
+            pilot=PaperStockPilot(d,True,entry_mode=mode)
+            candidate=pilot.decide('ENTRY',row(),NOW)
+            self.assertEqual(candidate['state'],'LEGACY_PAPER_RESEARCH_CANDIDATE')
+            self.assertEqual(pilot.status(NOW)['entry_readiness'],'LEGACY_PAPER_RESEARCH_SELECTED')
+            self.assertEqual(pilot.status(NOW)['max_shares_per_new_entry'],1)
+            self.assertTrue(pilot.status(NOW)['no_legacy_entry_fallback'])
+            strict=SimpleNamespace(strict_allowed=True,allowed=True,entry_policy='strict')
+            research=dict(strict_allowed=False,allowed=True,entry_policy='paper_stock_exploration',market='STOCK',qty=1.)
+            self.assertTrue(entry_admission(candidate,True,strict,entry_mode=mode))
+            self.assertTrue(entry_admission(candidate,True,SimpleNamespace(**research),entry_mode=mode))
+            for changes in ({'allowed':False},{'market':'CRYPTO'},{'qty':2.},{'qty':0.},{'qty':float('nan')},{'qty':True},{'entry_policy':'unknown'},{'strict_allowed':True}):
+                self.assertFalse(entry_admission(candidate,True,SimpleNamespace(**{**research,**changes}),entry_mode=mode))
+            for other_mode in ('guarded','legacy_strict'):
+                self.assertFalse(entry_admission(candidate,True,SimpleNamespace(**research),entry_mode=other_mode))
+            self.assertFalse(entry_admission({'allowed':True,'state':'AI_ENTRY_CANDIDATE'},True,SimpleNamespace(**research),entry_mode=mode))
+            self.assertFalse(entry_admission(candidate,False,SimpleNamespace(**research),entry_mode=mode))
+            self.assertFalse(entry_admission(candidate,True,None,entry_mode=mode))
+            self.assertFalse(pilot.decide('ENTRY',row(),NOW+21)['allowed'])
+            self.assertFalse(pilot.decide('ENTRY',row(1,1),NOW)['allowed'])
+            self.assertFalse(pilot.decide('ENTRY',row(0,-1),NOW)['allowed'])
+            self.assertFalse(pilot.decide('EXIT',row(1,-1),NOW)['allowed'])
+            a=report();(Path(d)/MODEL_FILE).write_text(json.dumps(a))
+            self.assertTrue(pilot.decide('EXIT',{**row(1,-1),'quote_time':NOW+15},NOW+15)['allowed'])
+        for active,paper,url in ((False,True,base),(True,False,base),(True,True,'https://api.alpaca.markets')):
+            with self.assertRaises(RuntimeError):
+                stock_entry_mode('legacy_paper_research',active,paper,url)
+        with self.assertRaises(RuntimeError):
+            PaperStockPilot('.',False,entry_mode='legacy_paper_research')

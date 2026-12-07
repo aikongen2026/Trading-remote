@@ -13,6 +13,8 @@ FIELDS=('technical_score','mtf_score','relative_strength','spread_bps','estimate
 MAX_AGE=24*3600
 MIN_SELECTED=30
 MIN_DAYS=5
+ENTRY_MODES=('guarded','legacy_strict','legacy_paper_research')
+MANUAL_ENTRY_MODES=('legacy_strict','legacy_paper_research')
 
 def enabled(requested,paper,base):
     if requested and (paper is not True or str(base).rstrip('/')!=PAPER_BASE):
@@ -22,19 +24,30 @@ def enabled(requested,paper,base):
 def stock_entry_mode(requested,active,paper,base):
     """Manual policy selection, never an automatic fallback on a failed fit."""
     mode=str(requested or 'guarded').strip().lower()
-    if mode not in ('guarded','legacy_strict'):
+    if mode not in ENTRY_MODES:
         raise RuntimeError('UNKNOWN_STOCK_ENTRY_MODE')
-    if mode=='legacy_strict' and (active is not True or paper is not True
-                                  or str(base).rstrip('/')!=PAPER_BASE):
-        raise RuntimeError('LEGACY_STRICT_PAPER_ONLY')
+    if mode in MANUAL_ENTRY_MODES and (active is not True or paper is not True
+                                        or str(base).rstrip('/')!=PAPER_BASE):
+        raise RuntimeError('MANUAL_STOCK_ENTRY_PAPER_ONLY')
     return mode
 
 
-def entry_admission(candidate,regular_market_open,plan):
-    """The existing strict plan and regular session are mandatory in both modes."""
-    return (candidate.get('allowed') is True and regular_market_open is True
-            and plan is not None and plan.strict_allowed is True
-            and plan.allowed is True and plan.entry_policy=='strict')
+def entry_admission(candidate,regular_market_open,plan,*,entry_mode='guarded'):
+    """Explicit strategy selection; preserve regular session and existing plan gates."""
+    if (entry_mode not in ENTRY_MODES or candidate.get('allowed') is not True
+            or regular_market_open is not True or plan is None or plan.allowed is not True):
+        return False
+    if plan.strict_allowed is True and plan.entry_policy=='strict':
+        return True
+    # Only the explicitly selected original bounded PAPER research policy.
+    # Its full ProfitEngine checks and downstream order controls still apply.
+    # Never use an unvalidated AI prediction to grant this permission.
+    qty=getattr(plan,'qty',None)
+    return (entry_mode=='legacy_paper_research'
+            and candidate.get('state')=='LEGACY_PAPER_RESEARCH_CANDIDATE'
+            and plan.strict_allowed is False and plan.entry_policy=='paper_stock_exploration'
+            and getattr(plan,'market',None)=='STOCK'
+            and type(qty) in (float,int) and math.isfinite(qty) and qty==1)
 
 
 def wait(reason,p=None):
@@ -103,7 +116,7 @@ def validation_detail(data,kind):
 
 class PaperStockPilot:
     def __init__(self,root,active,*,entry_mode='guarded'):
-        if entry_mode not in ('guarded','legacy_strict') or (entry_mode=='legacy_strict' and active is not True):
+        if entry_mode not in ENTRY_MODES or (entry_mode in MANUAL_ENTRY_MODES and active is not True):
             raise RuntimeError('INVALID_STOCK_ENTRY_MODE')
         self.root=Path(root);self.active=active;self.entry_mode=entry_mode
         self.data={};self.last_read=-math.inf
@@ -116,10 +129,12 @@ class PaperStockPilot:
     def status(self,now):
         if not self.active: return {'mode':'LEGACY','requested':False}
         self.refresh(now)
-        manual=self.entry_mode=='legacy_strict'
-        return {'mode':'LEGACY_STRICT_PAPER' if manual else 'AI_PAPER_GUARDED',
+        manual=self.entry_mode in MANUAL_ENTRY_MODES
+        modes={'legacy_strict':'LEGACY_STRICT_PAPER','legacy_paper_research':'LEGACY_PAPER_RESEARCH','guarded':'AI_PAPER_GUARDED'}
+        readiness={'legacy_strict':'LEGACY_STRICT_SELECTED','legacy_paper_research':'LEGACY_PAPER_RESEARCH_SELECTED'}
+        return {'mode':modes[self.entry_mode],
                 'requested':True,'entry_mode':self.entry_mode,
-                'entry_readiness':'LEGACY_STRICT_SELECTED' if manual else ready(self.data,'ENTRY',now)[1],
+                'entry_readiness':readiness[self.entry_mode] if manual else ready(self.data,'ENTRY',now)[1],
                 'research_entry_readiness':ready(self.data,'ENTRY',now)[1],
                 'exit_readiness':ready(self.data,'EXIT',now)[1],
                 'fitted_version':self.data.get('version'),'model_id':self.data.get('model_id'),
@@ -131,15 +146,16 @@ class PaperStockPilot:
         if not self.active: return {'allowed':True,'state':'LEGACY','p':None}
         if kind not in ('ENTRY','EXIT'):
             return wait('INPUT')
-        if kind=='ENTRY' and self.entry_mode=='legacy_strict':
+        if kind=='ENTRY' and self.entry_mode in MANUAL_ENTRY_MODES:
             qty=num(row.get('pos_qty')); sig=num(row.get('signal')); qt=epoch(row.get('quote_time'))
             dbg=row.get('debug') or {}; age=num(dbg.get('quote_age_sec'))
             if (qty is None or abs(qty)>1e-9 or sig is None or sig<=0 or qt is None
                     or not -2<=now-qt<=20 or age is None or not 0<=age<=20):
                 return wait('INPUT')
-            # Only a candidate for the original strict engine. Not an AI
-            # approval, not an order, and never selected on model failure.
-            return {'allowed':True,'state':'LEGACY_STRICT_CANDIDATE','p':None}
+            # Explicit original strategy candidate, not a model approval or order.
+            state=('LEGACY_PAPER_RESEARCH_CANDIDATE' if self.entry_mode=='legacy_paper_research'
+                   else 'LEGACY_STRICT_CANDIDATE')
+            return {'allowed':True,'state':state,'p':None}
         self.refresh(now)
         prepared,reason=ready(self.data,kind,now)
         if prepared is None: return wait(reason)

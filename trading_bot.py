@@ -2943,7 +2943,7 @@ def main() -> None:
                             or sym in cached_corporate_actions['covered_symbols'])
                         candidate_ok = candidate_ok and discovery_covered
                         if ai_stock_enabled:
-                            candidate_ok = candidate_ok and entry_admission(ai_entry,regular_market_open,profit_plan)
+                            candidate_ok = candidate_ok and entry_admission(ai_entry,regular_market_open,profit_plan,entry_mode=ai_entry_mode)
                         _sector_ctx = intel.get("sector_confirmation") or {}
                         confirmed = entry_confirmation.ready(
                             sym, effective_strategy, candidate_ok, now_ts,
@@ -3037,8 +3037,8 @@ def main() -> None:
                                 st["action"] = "QUOTE_STALE"
                             elif ai_stock_enabled and not ai_entry['allowed']:
                                 st['action']=ai_entry['state']
-                            elif ai_stock_enabled and not entry_admission(ai_entry,regular_market_open,profit_plan):
-                                st['action']='WAIT_AI_STRICT_PAPER_ENTRY'
+                            elif ai_stock_enabled and not entry_admission(ai_entry,regular_market_open,profit_plan,entry_mode=ai_entry_mode):
+                                st['action']=('WAIT_PAPER_PLAN' if ai_entry_mode=='legacy_paper_research' else 'WAIT_AI_STRICT_PAPER_ENTRY')
                             elif not confirmed:
                                 st["action"] = "WAIT_ENTRY_CONFIRMATION"
                             elif state_disk["new_entries_blocked"]:
@@ -3077,10 +3077,10 @@ def main() -> None:
                                 if ai_stock_enabled:
                                     # Final AI check after the existing control/quote/risk checks.
                                     # Explicit policy selection, never automatic fallback.
-                                    # Both paths retain the strict plan and one-share cap.
+                                    # All modes retain the selected plan, one-share cap and existing order guards.
                                     ai_entry=ai_stock.decide('ENTRY',st,time.time())
-                                    if not entry_admission(ai_entry,regular_market_open,profit_plan):
-                                        st['action']=ai_entry['state'] if not ai_entry['allowed'] else 'WAIT_AI_STRICT_PAPER_ENTRY'
+                                    if not entry_admission(ai_entry,regular_market_open,profit_plan,entry_mode=ai_entry_mode):
+                                        st['action']=ai_entry['state'] if not ai_entry['allowed'] else ('WAIT_PAPER_PLAN' if ai_entry_mode=='legacy_paper_research' else 'WAIT_AI_STRICT_PAPER_ENTRY')
                                         symbols_state[sym]=st
                                         continue
                                     qty=min(qty,1.0)
