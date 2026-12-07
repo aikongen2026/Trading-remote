@@ -428,6 +428,12 @@ def ai_training_scheduler():
             cfg=trading_bot.load_cfg()
             if cfg.paper is True and cfg.trading_base.rstrip('/')=='https://paper-api.alpaca.markets':
                 from v7_history_recovery import fetch_alpaca_window
+                try:
+                    from v7_forward_shadow import tick as shadow_tick
+                    shadow=shadow_tick(trading_bot.STATE_DIR,paper=True)
+                    print('TRADING_V7_FORWARD_SHADOW '+json.dumps(shadow,sort_keys=True),flush=True)
+                except Exception as exc:
+                    print('TRADING_V7_FORWARD_SHADOW_ERROR '+type(exc).__name__,flush=True)
                 event=tick(trading_bot.STATE_DIR,history_fetch=lambda feed,symbol,at,n:
                     fetch_alpaca_window(cfg,feed,symbol,at,n))
                 signature=(event.get('state'),event.get('model_id'),event.get('next_due_epoch'))

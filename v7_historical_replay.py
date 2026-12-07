@@ -17,6 +17,7 @@ import time
 
 from paper_research import aggregate, clean_bars, RESEARCH_BARS
 from v7_plan_learning import path_label, stock_session_path
+from v7_signal_intelligence import SIGNAL_SCHEMA,add_pair,paired_comparison
 
 REPLAY_SCHEMA='v7_counterfactual_5m_v1'
 BUCKET=300
@@ -87,25 +88,53 @@ def _features(rows):
     return x if all(math.isfinite(v) and abs(v)<=1e5 for v in x) else None
 
 
-def _evaluate(index,at,market,counts):
+def entry_inputs(past,market):
+    x=_features(past)
+    if x is None:
+        return None
+    cost=COST[market]
+    stop=min(150.,max(30.,x[3]*.65))
+    target=min(300.,max(60.,stop*1.8,cost+20.))
+    plan=[stop,target,target*.5,stop,cost]
+    g={'minutes':HOLD,'sl':stop/10000,'tp':target/10000,
+       'trail_activate':plan[2]/10000,'trail_stop':plan[3]/10000}
+    return x+plan,g,cost
+
+
+def exit_inputs(past,prefix,at,entry):
+    if prefix is None:
+        return None,'missing_prefix'
+    x,g,cost=entry
+    first=path_label(prefix,at,{**g,'minutes':CHECKPOINT},cost,bar_seconds=BUCKET)
+    if first is None:
+        return None,'missing_prefix'
+    if first['outcome']!='TIMEOUT':
+        return None,'already_closed'
+    features=_features(past[CHECKPOINT//5:]+prefix)
+    avg=prefix[0]['o'];peak=max(avg,max(b['h'] for b in prefix));mark=prefix[-1]['c']
+    held={'avg_entry':avg,'peak':peak,'minutes':HOLD-CHECKPOINT}
+    if features is None:
+        return None,'missing'
+    xx=features+x[6:]+[(mark/avg-1)*10000,(mark/peak-1)*10000]
+    if not all(math.isfinite(v) and abs(v)<=1e5 for v in xx):
+        return None,'missing'
+    return (xx,held),None
+
+
+def _evaluate(index,at,market,counts,*,signal_rows=None,history=None,benchmark_index=None):
     """The 15m exit decision exists only if the simulated position survived."""
     out={}
     if market=='STOCK' and not stock_session_path(at-PAST,at-PAST,65+HOLD):
         counts['outside_session']+=1
         return out
     past=_slice(index,at-PAST,13)
-    x=_features(past)
-    if x is None:
+    entry=entry_inputs(past,market)
+    if entry is None:
         counts['missing_asof']+=1
         return out
-    cost=COST[market]
-    stop=min(150.,max(30.,x[3]*.65))
-    target=min(300.,max(60.,stop*1.8,cost+20.))
-    # One declared hypothetical protection policy, never inferred to have
-    # been used historically. Reuse conservative shared barrier replay.
-    plan=[stop,target,target*.5,stop,cost]
-    g={'minutes':HOLD,'sl':stop/10000,'tp':target/10000,
-       'trail_activate':plan[2]/10000,'trail_stop':plan[3]/10000}
+    x,g,cost=entry
+    benchmark_index=benchmark_index or {}
+    history=index if history is None else history
     counts['ENTRY_selected']+=1
     future=_slice(index,at,HOLD//5)
     entry=path_label(future,at,g,cost,bar_seconds=BUCKET) if future is not None else None
@@ -113,42 +142,38 @@ def _evaluate(index,at,market,counts):
         counts['ENTRY_missing']+=1
     else:
         counts['ENTRY_'+entry['outcome']]+=1
-        out['ENTRY']=(at,x+plan,entry['net_bps'],entry['outcome'])
+        out['ENTRY']=(at,x,entry['net_bps'],entry['outcome'])
+        add_pair(signal_rows,'ENTRY',out['ENTRY'],past,market,history,
+                 _slice(benchmark_index,at-PAST,13))
     prefix=_slice(index,at,CHECKPOINT//5)
-    if prefix is None:
-        counts['EXIT_missing_prefix']+=1
+    held_data,reason=exit_inputs(past,prefix,at,(x,g,cost))
+    if held_data is None:
+        if reason=='missing':
+            counts['EXIT_selected']+=1
+        counts['EXIT_'+reason]+=1
         return out
-    first=path_label(prefix,at,{**g,'minutes':CHECKPOINT},cost,bar_seconds=BUCKET)
-    if first is None:
-        counts['EXIT_missing_prefix']+=1
-        return out
-    if first['outcome']!='TIMEOUT':
-        counts['EXIT_already_closed']+=1
-        return out
+    xx,held=held_data
     when=at+CHECKPOINT*60
-    features=_features(past[CHECKPOINT//5:]+prefix)
-    avg=prefix[0]['o'];peak=max(avg,max(b['h'] for b in prefix));mark=prefix[-1]['c']
-    held={'avg_entry':avg,'peak':peak,'minutes':HOLD-CHECKPOINT}
     counts['EXIT_selected']+=1
     tail=_slice(index,when,(HOLD-CHECKPOINT)//5)
     result=path_label(tail,when,g,cost,held=held,bar_seconds=BUCKET) if tail is not None else None
-    if result is None or features is None:
+    if result is None:
         counts['EXIT_missing']+=1
     else:
-        xx=features+plan+[(mark/avg-1)*10000,(mark/peak-1)*10000]
-        if not all(math.isfinite(v) and abs(v)<=1e5 for v in xx):
-            counts['EXIT_missing']+=1
-        else:
-            counts['EXIT_'+result['outcome']]+=1
-            out['EXIT']=(when,xx,result['net_bps'],result['outcome'])
+        counts['EXIT_'+result['outcome']]+=1
+        out['EXIT']=(when,xx,result['net_bps'],result['outcome'])
+        add_pair(signal_rows,'EXIT',out['EXIT'],past[CHECKPOINT//5:]+prefix,market,
+                 history,_slice(benchmark_index,when-PAST,13))
     return out
 
 
-def replay_window(bars,at,market,counts):
-    return _evaluate(_index(bars,at+HOLD*60),at,market,counts)
+def replay_window(bars,at,market,counts,*,signal_rows=None,history=None,benchmark_index=None):
+    index=_index(bars,at+HOLD*60)
+    return _evaluate(index,at,market,counts,signal_rows=signal_rows,
+                     history=history,benchmark_index=benchmark_index)
 
 
-def replay_series(bars,market,now,*,cap=256,memory_ok=lambda:True):
+def replay_series(bars,market,now,*,cap=256,memory_ok=lambda:True,signal_rows=None,benchmark_index=None):
     """Existing rolling series; deterministic slot cap and bounded working set."""
     counts=Counter();groups={'ENTRY':[],'EXIT':[]}
     if not bars:
@@ -161,16 +186,18 @@ def replay_series(bars,market,now,*,cap=256,memory_ok=lambda:True):
     for at in slots:
         if not memory_ok():
             break
-        for kind,row in _evaluate(index,at,market,counts).items():
+        for kind,row in _evaluate(index,at,market,counts,signal_rows=signal_rows,
+                                  benchmark_index=benchmark_index).items():
             groups[kind].append(row)
         read+=1
     return groups,{**dict(counts),'slots_planned':len(slots),'slots_read':read,
                    'partial':read!=len(slots)}
 
 
-def _archive_window(db,aliases,feed,at,now):
+def archive_range(db,aliases,feed,lo,hi):
     from trading_intelligence_v6 import epoch,iso
-    lo=at-PAST;hi=at+HOLD*60
+    if not 0<hi-lo<=3*3600:
+        return []
     rows=[]
     for alias in aliases:
         part=db.execute("""SELECT ts,substr(payload,1,2048) FROM bars
@@ -190,7 +217,11 @@ def _archive_window(db,aliases,feed,at,now):
     return rows
 
 
-def archive_replay(root,market,symbols,now,*,before=None,memory_ok=lambda:True,time_budget=12.):
+def _archive_window(db,aliases,feed,at,now):
+    return archive_range(db,aliases,feed,at-PAST,at+HOLD*60)
+
+
+def archive_replay(root,market,symbols,now,*,before=None,memory_ok=lambda:True,time_budget=12.,signal_rows=None):
     """Read indexed exact windows across the available historical date span.
 
     Older crypto slots stop before the rolling series starts. Never stitch
@@ -231,6 +262,8 @@ def archive_replay(root,market,symbols,now,*,before=None,memory_ok=lambda:True,t
                     plans.append((aliases,slots))
             meta['slots_planned']=sum(len(s) for _,s in plans)
             touched=set()
+            clock_history={}
+            benchmarks={}
             for j in range(max((len(s) for _,s in plans),default=0)):
                 for aliases,slots in plans:
                     if j>=len(slots):
@@ -241,8 +274,26 @@ def archive_replay(root,market,symbols,now,*,before=None,memory_ok=lambda:True,t
                     rows=_archive_window(db,aliases,feed,at,now)
                     if not guard():
                         meta['partial']=True;break
-                    for kind,row in replay_window(rows,at,market,counts).items():
+                    index=_index(rows,at+HOLD*60)
+                    history=clock_history.setdefault(aliases[0],{}) if signal_rows is not None else None
+                    bench={}
+                    if signal_rows is not None:
+                        # Reuse a bounded reference window across symbols.
+                        # Only earlier sampled same-source clock buckets are retained.
+                        if at not in benchmarks and len(benchmarks)<64 and guard():
+                            ref=('SPY',) if market=='STOCK' else ('BTC/USD','BTCUSD')
+                            benchmarks[at]=_index(archive_range(db,ref,feed,at-PAST,at+CHECKPOINT*60),
+                                                  at+CHECKPOINT*60)
+                        bench=benchmarks.get(at,{})
+                    for kind,row in _evaluate(index,at,market,counts,signal_rows=signal_rows,
+                                              history=history,benchmark_index=bench).items():
                         groups[kind].append(row)
+                    if history is not None:
+                        for t in (at-BUCKET,at+CHECKPOINT*60-BUCKET):
+                            if t in index:
+                                history[t]=index[t]
+                        while len(history)>128:
+                            del history[min(history)]
                     meta['slots_read']+=1;touched.add(aliases[0])
                 if meta['partial']:
                     break
@@ -258,8 +309,11 @@ def train_replay(root,history,now,stock_selection=None,*,memory_ok=lambda:True):
     from stock_learning_universe import universe
     from market_learning import UNIVERSE
     stocks,_=stock_selection if stock_selection is not None else universe(root,now,STOCKS)
-    stock,stock_meta=archive_replay(root,'STOCK',stocks,now,memory_ok=memory_ok)
+    stock_pairs={'ENTRY':[],'EXIT':[]};crypto_pairs={'ENTRY':[],'EXIT':[]}
+    stock,stock_meta=archive_replay(root,'STOCK',stocks,now,memory_ok=memory_ok,signal_rows=stock_pairs)
     crypto={'ENTRY':[],'EXIT':[]};rolling=Counter();before={};partial=False
+    btc_index=_index(clean_bars(history.get('BTC/USD',[]),now=now,limit=RESEARCH_BARS),now)
+    comparisons={}
     for pair in UNIVERSE:
         if not memory_ok():
             partial=True;break
@@ -267,12 +321,13 @@ def train_replay(root,history,now,stock_selection=None,*,memory_ok=lambda:True):
         if bars:
             before[pair]=bars[0]['t']
         rows,meta=replay_series(bars,'CRYPTO',now,cap=MAX_CRYPTO_WINDOWS//len(UNIVERSE),
-                                memory_ok=memory_ok)
+                                memory_ok=memory_ok,signal_rows=crypto_pairs,benchmark_index=btc_index)
         for kind in crypto:
             crypto[kind].extend(rows[kind])
         rolling.update({k:v for k,v in meta.items() if type(v) is int})
         partial |= meta['partial']
-    old,old_meta=archive_replay(root,'CRYPTO',UNIVERSE,now,before=before,memory_ok=memory_ok,time_budget=8.)
+    del btc_index
+    old,old_meta=archive_replay(root,'CRYPTO',UNIVERSE,now,before=before,memory_ok=memory_ok,time_budget=8.,signal_rows=crypto_pairs)
     for kind in crypto:
         crypto[kind].extend(old[kind])
     models={}
@@ -281,6 +336,10 @@ def train_replay(root,history,now,stock_selection=None,*,memory_ok=lambda:True):
             if not memory_ok():
                 raise RuntimeError('ai_memory_deferred')
             fitted=fit(groups[kind],fs,target)
+            pairs=stock_pairs if market=='STOCK' else crypto_pairs
+            if not memory_ok():
+                raise RuntimeError('ai_memory_deferred')
+            comparisons[market+'_'+kind]=paired_comparison(groups[kind],pairs[kind],fs,target,baseline=fitted)
             # Keep the fixed existing fit and validation requirements. Compact
             # only replay diagnostics to stay within the existing model limit.
             fitted.pop('feature_support',None)
@@ -294,6 +353,8 @@ def train_replay(root,history,now,stock_selection=None,*,memory_ok=lambda:True):
                           order_authority=False,auto_promotion=False)
             models['v7_replay_'+kind.lower()+'_'+market.lower()]=fitted
     return models,{'schema':REPLAY_SCHEMA,'state':'REHEARSAL_ONLY',
+                   'signal_research':{'schema':SIGNAL_SCHEMA,'cohorts':comparisons,
+                                      'order_authority':False,'auto_promotion':False},
                    'stock':stock_meta,'crypto_rolling':dict(rolling),'crypto_older':old_meta,
                    'partial':bool(partial or stock_meta['partial'] or old_meta['partial']),
                    'cost_assumptions_bps':COST,'grid_seconds':GRID,'checkpoint_minutes':CHECKPOINT,
