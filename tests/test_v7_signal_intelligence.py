@@ -98,3 +98,19 @@ class ForwardShadowTests(unittest.TestCase):
             self.assertEqual(tick(root,now=AT,paper=False)['state'],'PAPER_REQUIRED')
             self.assertEqual(tick(root,now=AT,paper=True)['state'],'PAPER_STATUS_UNAVAILABLE')
             self.assertEqual(list(Path(root).iterdir()),[])
+
+    def test_dst_adjusted_clock_reference_and_true_nr7(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from v7_signal_intelligence import same_clock_times
+        zone=ZoneInfo('America/New_York')
+        t=int(datetime(2026,11,2,11,0,tzinfo=zone).timestamp())
+        dates=[datetime.fromtimestamp(x,zone) for x in same_clock_times(t,'STOCK')]
+        self.assertTrue(all((x.hour,x.minute)==(11,0) for x in dates))
+        self.assertEqual(t-same_clock_times(t,'STOCK')[1],49*3600)
+        idx=_index(minute_bars(AT),AT+3600)
+        past=_slice(idx,AT-3900,13)
+        for i,b in enumerate(past):
+            b.update(o=100.+i,c=100.+i,h=100.+i+.2,l=100.+i-.2)
+        past[-1].update(h=past[-1]['c']+.1,l=past[-1]['c']-.1)
+        self.assertEqual(signal_features(past,AT,'CRYPTO')[2],1.)

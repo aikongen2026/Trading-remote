@@ -26,14 +26,17 @@ def _valid(rows,at):
                and b['v']>0 for i,b in enumerate(rows))
 
 
-def same_clock_rvol(last,market,history):
+def same_clock_times(t,market):
     zone=ZoneInfo('America/New_York') if market=='STOCK' else timezone.utc
-    local=datetime.fromtimestamp(last['t'],zone)
+    local=datetime.fromtimestamp(t,zone)
+    return tuple(int((local-timedelta(days=d)).timestamp()) for d in range(1,8))
+
+
+def same_clock_rvol(last,market,history):
     values=[]
-    for d in range(1,8):
-        prev=local-timedelta(days=d)
-        bar=history.get(int(prev.timestamp()))
-        if (bar is not None and bar.get('t')==int(prev.timestamp())
+    for prev in same_clock_times(last['t'],market):
+        bar=history.get(prev)
+        if (bar is not None and bar.get('t')==prev
                 and 0<bar['v']<float('inf')):
             values.append(bar['v'])
     if len(values)<3:
@@ -48,7 +51,8 @@ def signal_features(rows,at,market,*,history=None,benchmark=None):
     ranges=[(b['h']-b['l'])/b['c']*10000 for b in rows]
     accel=((c[-1]/c[-2]-1)-(c[-2]/c[-3]-1))*10000
     volacc=min(20.,sum(v[-3:])/sum(v[-6:-3]))
-    nr7=float(ranges[-1]<min(ranges[-7:-1]))
+    absolute_ranges=[b['h']-b['l'] for b in rows[-7:]]
+    nr7=float(absolute_ranges[-1]<min(absolute_ranges[:-1]))
     contraction=min(20.,sum(ranges[-3:])/max(sum(ranges[-6:-3]),1e-9))
     high=max(b['h'] for b in rows)
     age=next(i*5 for i,b in enumerate(reversed(rows)) if b['h']==high)

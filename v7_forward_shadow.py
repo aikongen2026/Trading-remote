@@ -19,7 +19,7 @@ import time
 from v7_historical_replay import (REPLAY_SCHEMA,FEATURES,EXIT_FEATURES,PAST,HOLD,
     CHECKPOINT,BUCKET,GRID,_index,_slice,entry_inputs,exit_inputs,archive_range)
 from v7_plan_learning import path_label,stock_session_path
-from v7_signal_intelligence import signal_features,SIGNAL_SCHEMA
+from v7_signal_intelligence import signal_features,SIGNAL_SCHEMA,same_clock_times
 from research_archive import NAME,append,connection
 
 SCHEMA='v7_forward_delayed_rehearsal_v1'
@@ -160,7 +160,9 @@ def tick(state_dir,now=None,*,paper=False):
     from trading_intelligence_v6 import readonly,epoch,read_json,read_current_model,STOCKS
     from stock_learning_universe import universe
     from market_learning import UNIVERSE
-    root=Path(state_dir);now=time.time() if now is None else now
+    root=Path(state_dir)
+    clock=time.time if now is None else lambda: now
+    now=clock()
     def report(state,**kw):
         return {'schema':SCHEMA,'state':state,'order_authority':False,'auto_promotion':False,**kw}
     if paper is not True:
@@ -221,12 +223,28 @@ def tick(state_dir,now=None,*,paper=False):
                     k=key(at,market,kind,symbol)
                     if _exists(root,k):
                         counts['already_frozen']+=1;continue
-                    rows=archive_range(db,_aliases(symbol),feed,lo,at)
-                    frozen=forecast(rows,at,market,kind,symbol,data,now,benchmark=bench)
+                    fit=(data.get('models') or {}).get('v7_replay_'+kind.lower()+'_'+market.lower()) or {}
+                    if fit.get('state')!='TRAINED_SHADOW':
+                        counts['untrained']+=1;continue
+                    aliases=_aliases(symbol)
+                    rows=archive_range(db,aliases,feed,lo,at)
+                    history={}
+                    for t in same_clock_times(at-BUCKET,market):
+                        if time.monotonic()>=deadline:
+                            break
+                        history.update(_index(archive_range(db,aliases,feed,t,t+BUCKET),t+BUCKET))
+                    observed=clock()
+                    frozen=forecast(rows,at,market,kind,symbol,data,observed,benchmark=bench,history=history)
                     if frozen is None:
                         counts['missing_or_untrained']+=1;continue
-                    if allowed():
-                        append(root,FORECAST,k,frozen,immutable=True,timeout=.08,now=now)
+                    # Do not backdate observation to the beginning of a slow
+                    # database read, or let the forward window already start.
+                    completed=clock()
+                    if completed-at>360 or completed+2>=frozen['forward_start']:
+                        counts['late_observation']+=1;continue
+                    frozen['observed_at']=completed
+                    if allowed() and clock()+2<frozen['forward_start']:
+                        append(root,FORECAST,k,frozen,immutable=True,timeout=.08,now=completed)
                         counts['frozen']+=1
         return report('REHEARSAL_ONLY',counts=dict(counts))
     except (sqlite3.Error,OSError,ValueError,TypeError,KeyError,OverflowError) as exc:
