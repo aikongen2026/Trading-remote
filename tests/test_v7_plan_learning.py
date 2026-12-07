@@ -47,6 +47,32 @@ class V7PlanLearningTests(unittest.TestCase):
                    trail_stop_pct=.002),.01,.004)
         self.assertEqual(g['minutes'],45)
 
+    def test_exact_historical_geometry_recovered_only_for_verified_revisions(self):
+        from v7_plan_learning import historical_entry_geometry
+        c=context()
+        c.update(probability_model='directional_calibration_with_unvalidated_barrier_prior',
+                 debug={'dynamic_tp_pct':.01,'dynamic_sl_pct':.005})
+        for revision in ('8951e89','9839249','155d029','aba730d'):
+            g=historical_entry_geometry('STOCK',c,.01,.005,'4.20.1+'+revision)
+            self.assertEqual(g['minutes'],30)
+            self.assertEqual(g['trail_activate'],.0055)
+            self.assertEqual(g['trail_stop'],.0035)
+        self.assertNotIn('trail_activate_pct',c)
+        self.assertIsNone(historical_entry_geometry('STOCK',c,.01,.005,'4.20.1+0000000'))
+        self.assertIsNone(historical_entry_geometry('STOCK',{**c,'bar_feed':'sip'},.01,.005,'4.20.1+aba730d'))
+        self.assertIsNone(historical_entry_geometry('STOCK',{**c,'configured_hold_limit_sec':None},.01,.005,'4.20.1+aba730d'))
+        self.assertIsNone(historical_entry_geometry('STOCK',{**c,'trail_stop_pct':.002},.01,.005,'4.20.1+aba730d'))
+
+    def test_historical_rounding_ambiguity_and_saved_position_are_not_guessed(self):
+        from v7_plan_learning import historical_entry_geometry
+        c=context()
+        c.update(probability_model='directional_calibration_with_unvalidated_barrier_prior',
+                 debug={'dynamic_tp_pct':.010001,'dynamic_sl_pct':.005})
+        self.assertIsNone(historical_entry_geometry('STOCK',c,.010001,.005,'4.20.1+aba730d'))
+        c['debug']['dynamic_tp_pct']=.01
+        c['debug']['active_tp_pct']=.01
+        self.assertIsNone(historical_entry_geometry('STOCK',c,.01,.005,'4.20.1+aba730d'))
+
     def test_target_before_stop_not_final_mark(self):
         self.assertIsNotNone(path_label)
         g=geometry('STOCK',context(1800,trail_activate_pct=.005,trail_stop_pct=.002),.01,.004)
