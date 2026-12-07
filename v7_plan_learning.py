@@ -80,6 +80,46 @@ def geometry(market, context, tp, sl):
     return dict(minutes=int(hold//60), tp=tp, sl=sl, trail_activate=ta, trail_stop=ts)
 
 
+# These four reviewed revisions recorded hold duration and feed origin, and
+# have byte-identical ProfitEngine code (blob c4d7ff3766913338e39a376e4e8d8a1a4a6a0e7a).
+# Earlier revisions did not record equivalent provenance. Do not extend this
+# allowlist based on date or use the current control file as historical truth.
+HISTORICAL_PLAN_VERSIONS=frozenset('4.20.1+'+rev for rev in
+                                 ('8951e89','9839249','155d029','aba730d'))
+
+
+def historical_entry_geometry(market,context,tp,sl,version):
+    """Recover a uniquely determined six-decimal planned trailing geometry.
+
+    Only for flat historical entry snapshots, never a held or actual executed
+    position. The known code computed protection from unrounded TP/SL.
+    Evaluate outward bounds on both inputs; if either rounded output varies,
+    do not infer a value. All other fields must already have been recorded.
+    """
+    if (version not in HISTORICAL_PLAN_VERSIONS or not isinstance(context,dict)
+            or market not in ('STOCK','CRYPTO')
+            or context.get('probability_model')!='directional_calibration_with_unvalidated_barrier_prior'
+            or context.get('trail_activate_pct') is not None or context.get('trail_stop_pct') is not None):
+        return None
+    dbg=context.get('debug')
+    if not isinstance(dbg,dict) or any(k in dbg for k in ('active_tp_pct','active_sl_pct')):
+        return None
+    tp,sl=number(tp),number(sl)
+    if (tp is None or sl is None or not 0<tp<=1 or not 0<sl<1
+            or round(tp,6)!=tp or round(sl,6)!=sl
+            or number(dbg.get('dynamic_tp_pct'))!=tp or number(dbg.get('dynamic_sl_pct'))!=sl):
+        return None
+    def trail(t,s):
+        # Historical clamp is max(lo,min(hi,value)), monotone in both inputs.
+        return (round(max(s*.65,min(t*.85,t*.55)),6),
+                round(max(.0015 if market=='STOCK' else .0035,min(s,s*.70)),6))
+    lo=trail(math.nextafter(tp-.0000005,-math.inf),math.nextafter(sl-.0000005,-math.inf))
+    hi=trail(math.nextafter(tp+.0000005,math.inf),math.nextafter(sl+.0000005,math.inf))
+    if lo!=hi:
+        return None
+    return geometry(market,{**context,'trail_activate_pct':lo[0],'trail_stop_pct':lo[1]},tp,sl)
+
+
 def stock_session_path(t, start, minutes):
     """Shared standard-session constraint; absent early-close bars stay missing."""
     zone=ZoneInfo('America/New_York')
@@ -232,13 +272,14 @@ def candidate_samples(root, ordered, now, *, memory_ok=lambda:True, time_budget=
                       'avg_entry','held_sec','peak_price'}
             if not required<=cols:
                 return out,{**meta,'state':'LEGACY_SCHEMA','counts':dict(counts)}
+            version_projection='bot_version' if 'bot_version' in cols else 'NULL AS bot_version'
             for start in range(0,len(valid),128):
                 if not guard():
                     meta['partial']=True
                     break
                 batch=valid[start:start+128]
                 by_id={r['id']:r for r in db.execute(
-                    "SELECT id,take_profit_pct,stop_loss_pct,avg_entry,held_sec,peak_price,"
+                    "SELECT id,take_profit_pct,stop_loss_pct,avg_entry,held_sec,peak_price,"+version_projection+","
                     "CASE WHEN length(context_json)<=? THEN context_json END AS context "
                     "FROM decisions WHERE id IN ("+','.join('?' for _ in batch)+")",
                     (MAX_CONTEXT,*[v[1] for v in batch]))}
@@ -249,6 +290,11 @@ def candidate_samples(root, ordered, now, *, memory_ok=lambda:True, time_budget=
                     except (ValueError,TypeError):
                         ctx=None
                     g=geometry(market,ctx,row['take_profit_pct'],row['stop_loss_pct']) if row else None
+                    if g is None and row is not None and kind=='ENTRY':
+                        g=historical_entry_geometry(market,ctx,row['take_profit_pct'],
+                                                    row['stop_loss_pct'],row['bot_version'])
+                        if g is not None:
+                            counts[market+'_entry_geometry_reconstructed']+=1
                     if g is None:
                         counts[market+'_'+kind+'_unknown_geometry']+=1
                         continue
