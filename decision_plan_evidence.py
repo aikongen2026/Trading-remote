@@ -247,7 +247,7 @@ STOCK_SCHEMA='recorded_stock_plan_paths_v1'
 STOCK_BAR_LIMIT=4800
 
 
-def review_stock_paths(ordered,root,now,*,memory_ok=lambda:True,time_budget=12.):
+def review_stock_paths(ordered,root,now,*,memory_ok=lambda:True,time_budget=12.,stock_selection=None):
     """Descriptive IEX stock/ETF paths on recorded flat positive snapshots."""
     import json
     import sqlite3
@@ -258,7 +258,7 @@ def review_stock_paths(ordered,root,now,*,memory_ok=lambda:True,time_budget=12.)
     from paper_research import clean_bars, timestamp
     from trading_intelligence_v6 import STOCKS
     from stock_learning_universe import universe
-    stock_symbols,universe_meta=universe(root,now,STOCKS)
+    stock_symbols,universe_meta=stock_selection if stock_selection is not None else universe(root,now,STOCKS)
 
     out={'schema':STOCK_SCHEMA,'market':'STOCK','feed':'iex',
          'state':'WAIT_VALID_OBSERVATIONS','order_authority':False,
