@@ -2409,14 +2409,17 @@ class IntelligenceEngine:
             "context_json": context,
         })
 
-    def summary(self) -> Dict[str, Any]:
+    def summary(self, *, crypto_states=None) -> Dict[str, Any]:
+        from trade_health import crypto_display_snapshot
         with self.lock:
+            world, source_health = crypto_display_snapshot(self.world, self.source_health,
+                                                          crypto_states, utc_now().timestamp())
             latest = [asdict(x) for x in sorted(self.items, key=lambda item: item.ts, reverse=True)[:8]]
             return {
                 "enabled": True,
                 "version": "5.1-global-market-intelligence",
-                "world": {**self.world, "crypto_discovery": self.crypto_universe_research.report()}
-                    if getattr(self,"crypto_universe_research",None) is not None else dict(self.world),
+                "world": {**world, "crypto_discovery": self.crypto_universe_research.report()}
+                    if getattr(self,"crypto_universe_research",None) is not None else dict(world),
                 "regime_score": round(self.regime_score, 1),
                 "regime_label": self.regime_label,
                 "global_risk": round(self.global_risk, 1),
@@ -2424,7 +2427,7 @@ class IntelligenceEngine:
                 "last_headline": self.last_headline,
                 "last_source": self.last_source,
                 "last_update": self.last_update,
-                "source_health": dict(self.source_health),
+                "source_health": dict(source_health),
                 "news_source_last_success": dict(self.news_source_last_success),
                 "source_diagnostics": self._source_diagnostics_snapshot(),
                 "context_news": dict(self.context_news),
