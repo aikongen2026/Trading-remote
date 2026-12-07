@@ -115,31 +115,33 @@ def path_label(bars, start, g, cost, *, held=None):
     target = entry*(1+g['tp'])
     kind, price, end = 'TIMEOUT', clean[-1][3], n
     for i,(o,h,l,c) in enumerate(clean):
-        # Opening gaps have a known order; only later intrabar events
-        # have ambiguous ordering. Use the adverse feasible exit first.
-        old_trail = (peak*(1-g['trail_stop'])
-                     if g['trail_activate'] > 0 and g['trail_stop'] > 0 and
-                     peak >= entry*(1+g['trail_activate']) else None)
-        if o <= hard:
-            kind,price,end='STOP',o,i+1
+        # An already active higher sell stop must be crossed before a
+        # lower stop. A gap through either executes at the opening price.
+        activation=entry*(1+g['trail_activate'])
+        trailing=g['trail_activate']>0 and g['trail_stop']>0
+        old_trail=peak*(1-g['trail_stop']) if trailing and peak>=activation else None
+        active_stop=max(hard,old_trail) if old_trail is not None else hard
+        active_kind='TRAIL' if old_trail is not None and old_trail>hard else 'STOP'
+        if o<=active_stop:
+            kind,price,end=active_kind,o,i+1
             break
-        if old_trail is not None and o <= old_trail:
-            kind,price,end='TRAIL',o,i+1
-            break
-        if o >= target:
+        if o>=target:
             kind,price,end='TARGET',target,i+1
             break
-        if l <= hard:
-            kind,price,end='STOP',hard,i+1
-            break
-        if old_trail is not None and l <= old_trail:
-            kind,price,end='TRAIL',old_trail,i+1
+        # The open is observed before the ambiguous intrabar high and low.
+        # It can raise or activate a trail which is already in force when
+        # the subsequent downward path crosses its threshold.
+        peak=max(peak,o)
+        old_trail=peak*(1-g['trail_stop']) if trailing and peak>=activation else None
+        active_stop=max(hard,old_trail) if old_trail is not None else hard
+        active_kind='TRAIL' if old_trail is not None and old_trail>hard else 'STOP'
+        if l<=active_stop:
+            kind,price,end=active_kind,active_stop,i+1
             break
         # The current high can activate a trail before a later low, but
         # a peak beyond an already-hit target cannot be used for that exit.
-        possible_peak=max(peak,min(h,target))
-        activation=entry*(1+g['trail_activate'])
-        if (g['trail_activate']>0 and g['trail_stop']>0 and
+        possible_peak=max(peak,min(h,math.nextafter(target,0.)))
+        if (trailing and
                 possible_peak>=activation and l<=possible_peak*(1-g['trail_stop'])):
             trail_floor=max(peak,activation)*(1-g['trail_stop'])
             kind,price,end='TRAIL',max(l,trail_floor),i+1
