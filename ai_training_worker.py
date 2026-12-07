@@ -124,6 +124,12 @@ def tick(state_dir, now=None):
     if (status.get('paper') is not True or status.get('auth_ok') is not True
             or updated is None or not -2<=now-updated<=90):
         return {'state':'PAPER_STATUS_UNAVAILABLE'}
+    from stock_learning_universe import PLAN, universe
+    symbols,universe_meta=universe(root,now)
+    # A new training input schema requires one new fit immediately; later
+    # discovery rotations must not trigger an expensive fit every five minutes.
+    plan_changed=bool(symbols and (old.get('sources') or {}).get('stock',{}).get('sampling_plan')!=PLAN)
+    current=current and not plan_changed
     budget=disk_budget(root,refresh=True)
     if current:
         if budget.get('telemetry_allowed') is True:
@@ -134,7 +140,8 @@ def tick(state_dir, now=None):
                     print('RESEARCH_ARCHIVE_MODEL '+json.dumps({'new_versions':added}),flush=True)
             except (OSError,ValueError,TypeError,sqlite3.Error) as exc:
                 return {'state':'ARCHIVE_DEFERRED','error_type':type(exc).__name__}
-        return {'state':'CURRENT'}
+        return {'state':'CURRENT','asof':old.get('asof'),'next_due_epoch':age+21600,
+                'model_id':old.get('model_id'),'stock_universe_count':universe_meta['universe_count']}
     if not (small_research_allowed(budget) or runtime_training_allowed(budget)):
         return {'state':'STORAGE_DEFERRED'}
     if not HEAVY_WORK_LOCK.acquire(blocking=False):
@@ -142,7 +149,8 @@ def tick(state_dir, now=None):
     try:
         memory_ok=TrainingAdmission(root)
         if not memory_ok():
-            return {'state':'MEMORY_DEFERRED','stage':'before_history'}
+            return {'state':'MEMORY_DEFERRED','stage':'before_history',
+                    'stock_plan_changed':plan_changed}
         history=load_long_history(root)
         live=load_candles(root)
         for s in SYMBOLS:
