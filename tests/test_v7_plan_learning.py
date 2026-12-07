@@ -80,6 +80,28 @@ class V7PlanLearningTests(unittest.TestCase):
         self.assertAlmostEqual(a['net_bps'],20.)
         self.assertEqual(a['basis'],'sell_now_minus_continue_reference')
 
+    def test_codex_existing_higher_trail_crosses_before_lower_hard_stop(self):
+        g=geometry('STOCK',context(1800,trail_activate_pct=.005,trail_stop_pct=.002),.03,.01)
+        rows=[bar(T+i*60) for i in range(30)]
+        rows[0]=bar(T,o=102.,h=102.1,l=98.,c=100.)
+        result=path_label(rows,T,g,12.,held={'avg_entry':100.,'peak':102.,'minutes':30})
+        self.assertEqual(result['outcome'],'TRAIL')
+        self.assertAlmostEqual(result['net_bps'],20.,places=6)
+        self.assertEqual(result['hold_minutes'],1)
+
+    def test_codex_known_open_raises_trailing_floor_before_intrabar_low(self):
+        g=geometry('STOCK',context(1800,trail_activate_pct=.005,trail_stop_pct=.002),.03,.01)
+        rows=[bar(T+i*60) for i in range(30)]
+        rows[0]=bar(T,o=100.8,h=100.9,l=100.4,c=100.7)
+        result=path_label(rows,T,g,12.,held={'avg_entry':100.,'peak':100.,'minutes':30})
+        self.assertEqual(result['outcome'],'TRAIL')
+        self.assertAlmostEqual(result['net_bps'],20.,places=6)
+        rows=[bar(T+i*60) for i in range(30)]
+        rows[1]=bar(T+60,o=100.8,h=100.9,l=100.4,c=100.7)
+        result=path_label(rows,T,g,12.)
+        self.assertEqual(result['outcome'],'TRAIL')
+        self.assertAlmostEqual(result['net_bps'],47.84,places=6)
+
     def test_integrated_trainer_exposes_separate_plan_models_without_authority(self):
         import tempfile
         from trading_intelligence_v6 import train
