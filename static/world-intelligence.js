@@ -41,6 +41,19 @@
     if (!Number.isFinite(stamp) || stamp > now+120000) return null;
     return Math.max(0, (now-stamp)/1000);
   }
+  function cryptoQuoteFresh(row, now) {
+    if (!row || row.fresh!==true) return false;
+    const at=Date.parse(row.quote_asof);
+    const explicit=Object.prototype.hasOwnProperty.call(row,'quote_fresh_limit_sec');
+    const limit=explicit?row.quote_fresh_limit_sec:30;
+    if (typeof limit!=='number'||!Number.isFinite(limit)||limit<=0||!Number.isFinite(at)) return false;
+    const age=(now-at)/1000;
+    return age>=(explicit?-2:0)&&age<=limit;
+  }
+  function cryptoReturnFresh(row, now) {
+    const age=elapsed(row.return_asof,now);
+    return row.return_state==='OK'&&age!==null&&age<=120&&Date.parse(row.return_asof)<=now;
+  }
   function ageText(seconds) {
     if (seconds == null) return 'alder ukjent';
     if (seconds < 60) return 'under ett minutt';
@@ -82,6 +95,16 @@
     const ii=intelligence||{}, w=ii.world||{}, coverage=w.coverage||{};
     const health={...(w.source_health||{}),...(ii.source_health||{})};
     const diagnostics={...(w.source_diagnostics||{}),...(ii.source_diagnostics||{})};
+    // Render the coverage and cards from the same timestamp and limits.
+    // Preserve other provider error states and never turn a rejected quote fresh.
+    const crypto=w.crypto||{}, rows=Object.values(crypto.market||{}), total=crypto.configured_count;
+    if (Number.isInteger(total)&&total>0&&rows.length>0&&rows.length<=total&&
+        /^(OK|DEGRADED:(QUOTE|BAR)_COVERAGE:\d+\/\d+)$/.test(String(health.crypto_analysis||''))) {
+      const fresh=rows.filter(row=>cryptoQuoteFresh(row,now)).length;
+      const complete=rows.filter(row=>cryptoReturnFresh(row,now)).length;
+      health.crypto_analysis=fresh!==total?'DEGRADED:QUOTE_COVERAGE:'+fresh+'/'+total:
+        complete!==total?'DEGRADED:BAR_COVERAGE:'+complete+'/'+total:'OK';
+    }
     const sources=Object.keys({...health,...diagnostics}).sort().map(key=>sourceDescription(key,health[key],diagnostics[key]));
     const age=elapsed(w.asof,now), interval=Number(w.interval_sec)||600;
     const stale=age===null || age>Math.max(interval*1.5,900);
@@ -168,9 +191,7 @@
     const configured=numeric(crypto.configured_count)?Number(crypto.configured_count):null;
     const countLabel=configured===null?cryptoRows.length+' vist':cryptoRows.length+' av '+configured+' konfigurerte';
     const cards=cryptoRows.map(([s,row])=>{
-      const quoteAge=elapsed(row.quote_asof,m.now), returnAge=elapsed(row.return_asof,m.now);
-      const quoteFresh=row.fresh===true && quoteAge!==null && quoteAge<=30 && Date.parse(row.quote_asof)<=m.now;
-      const returnFresh=row.return_state==='OK' && returnAge!==null && returnAge<=120 && Date.parse(row.return_asof)<=m.now;
+      const quoteFresh=cryptoQuoteFresh(row,m.now), returnFresh=cryptoReturnFresh(row,m.now);
       const value=returnFresh?percent(row.return_15m):'Utilgjengelig';
       const reason=returnFresh?'15 min sluttkurs · '+localTime(row.return_asof):
         row.return_state==='OK'?'Utdatert 15-minuttersgrunnlag':'Mangler minuttbarer ('+(numeric(row.completed_bars)?Number(row.completed_bars):0)+'/16)';
@@ -202,7 +223,7 @@
       return '<article class="worldEvent"><div class="worldEventMeta">'+esc(sourceNames[key]||e.source||'Offisiell kilde')+' · Publisert '+esc(localTime(e.published_at))+'</div><h4>'+esc(e.title||e.headline)+'</h4><p>Sist kontrollert med gyldig svar: '+esc(localTime(src?.diagnostics?.last_success_at))+' · '+esc(src?.label||'Kildestatus ukjent')+'</p>'+link(e.url,'Åpne kilden')+'</article>';
     }).join('')||'<p>Ingen slike meldinger er tilgjengelige fra siste vellykkede innhenting.</p>',true);
   }
-  const api={render,model,sourceDescription,percent,periodLabel,localTime,link,evidenceLabel};
+  const api={render,model,sourceDescription,percent,periodLabel,localTime,link,evidenceLabel,cryptoQuoteFresh};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   else window.TradingWorldPanel=api;
 })();

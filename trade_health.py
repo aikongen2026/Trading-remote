@@ -23,6 +23,59 @@ def quote_health(bid, ask, timestamp, now, max_age):
             "age_sec": round(age, 3) if age is not None else None,
             "limit_sec": max_age, "valid_book": valid}
 
+
+def crypto_display_snapshot(world, source_health, states, now):
+    """Read-only view of the same crypto quotes used in the engine status.
+
+    Keep historical bar returns and world timestamps independent. Never
+    turn a rejected quote into a fresh quote or touch an order input.
+    """
+    if not isinstance(states, dict):
+        return world, source_health
+    crypto = world.get("crypto") if isinstance(world, dict) else None
+    market = crypto.get("market") if isinstance(crypto, dict) else None
+    if not isinstance(market, dict) or not market:
+        return world, source_health
+    # Normalize only known crypto aliases from the engine status.
+    indexed = {}
+    for symbol, state in states.items():
+        if isinstance(state, dict) and state.get("market") == "CRYPTO":
+            key = str(symbol).upper().replace("/", "").replace("-", "")
+            indexed[key] = state
+    rows = {}
+    for symbol, prior in market.items():
+        key = str(symbol).upper().replace("/", "").replace("-", "")
+        state = indexed.get(key, {})
+        debug = state.get("debug")
+        debug = debug if isinstance(debug, dict) else {}
+        at = state.get("quote_time")
+        at = at if isinstance(at, str) and len(at) <= 80 and stamp(at) is not None else None
+        limit = debug.get("quote_fresh_limit_sec")
+        limit_ok = (type(limit) in (float, int) and math.isfinite(limit) and limit > 0)
+        q = quote_health(state.get("bid"), state.get("ask"), at, now, limit if limit_ok else 0)
+        fresh = limit_ok and debug.get("quote_fresh") is True and q["fresh"]
+        spread = None
+        if fresh:
+            bid, ask = float(state["bid"]), float(state["ask"])
+            spread = (ask-bid)/(ask/2+bid/2)*10000
+        rows[symbol] = {**prior, "quote_asof": at,
+                        "quote_source": "ENGINE_CACHE" if at is not None else None,
+                        "quote_age_sec": q["age_sec"], "fresh": bool(fresh),
+                        "quote_fresh_limit_sec": limit if limit_ok else None,
+                        "spread_bps": spread}
+    total = crypto.get("configured_count", len(rows))
+    total = total if type(total) is int and total >= len(rows) else len(rows)
+    fresh = sum(row["fresh"] for row in rows.values())
+    complete = sum(row.get("return_state") == "OK" for row in rows.values())
+    health = ("DEGRADED:NO_CONFIGURED_SYMBOLS" if not total else
+              f"DEGRADED:QUOTE_COVERAGE:{fresh}/{total}" if fresh != total else
+              f"DEGRADED:BAR_COVERAGE:{complete}/{total}" if complete != total else "OK")
+    result = {**world, "crypto": {**crypto, "market": rows,
+              "fresh_quotes": fresh, "complete_returns": complete,
+              "quote_status_asof": datetime.fromtimestamp(now, timezone.utc).isoformat()},
+              "source_health": {**(world.get("source_health") or {}), "crypto_analysis": health}}
+    return result, {**source_health, "crypto_analysis": health}
+
 def bar_health(bars, now, timeframe_sec):
     last = bars[-1] if bars else {}
     t = stamp(last.get("t") or last.get("timestamp"))
