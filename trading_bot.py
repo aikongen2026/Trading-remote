@@ -35,7 +35,7 @@ import requests
 from intelligence_engine import IntelligenceEngine, group_for_symbol
 from research_worker import ResearchWorker
 from profit_engine import ProfitEngine
-from resource_policy import disk_budget, merge_stream_bars, stream_quotes_first
+from resource_policy import disk_budget, merge_stream_bars, stream_quotes_first, stream_origin_matches
 from quote_fallback import FlatQuoteFallback, priority_symbols
 from paper_research import persist_candles, SYMBOLS as RESEARCH_SYMBOLS
 from execution_guard import ExecutionGuard
@@ -68,7 +68,8 @@ MARKET_DISCOVERY = None  # Injected by cloud_app after persistent state is resto
 
 
 def merge_fresh_stream_quotes(rest_quotes: Dict[str, Dict[str, Any]], symbols: List[str],
-                              intelligence: Any, stale_sec: int = 20) -> Dict[str, Dict[str, Any]]:
+                              intelligence: Any, stale_sec: int = 20, *,
+                              expected_feed=None, expected_market=None) -> Dict[str, Dict[str, Any]]:
     """Prefer a genuinely newer live stream quote over delayed REST snapshots.
 
     Never synthesize timestamps, and never treat an absent/stale quote as fresh.
@@ -88,6 +89,8 @@ def merge_fresh_stream_quotes(rest_quotes: Dict[str, Dict[str, Any]], symbols: L
     for sym in symbols:
         stream = live.get(symbol_key(sym)) or {}
         try:
+            if not stream_origin_matches(stream, feed=expected_feed, market=expected_market):
+                continue
             bid, ask = float(stream.get("bid") or 0), float(stream.get("ask") or 0)
             stamp = parse_any_ts(stream.get("ts"))
             if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask >= bid and stamp):
@@ -1504,6 +1507,8 @@ def intelligence_from_status(st: Dict[str, Any]) -> Dict[str, Any]:
                          "probability_model": dbg.get("probability_model"),
                          "target_probability_validated": dbg.get("target_probability_validated"),
                          "quote_feed": dbg.get("research_quote_feed"), "bar_timeframe": dbg.get("research_bar_timeframe"),
+                         "bar_feed": dbg.get("research_bar_feed"),
+                         "configured_hold_limit_sec": dbg.get("configured_hold_limit_sec"),
                          "quote_time": st.get("quote_time"),
                          "sector_confirmation": dbg.get("sector_confirmation"), "debug": dbg,
                          "bid": st.get("bid"), "ask": st.get("ask"), "action": st.get("action")},
@@ -1714,6 +1719,17 @@ class BarsCache:
         return {'source': 'alpaca_' + feed + '_bot_cache', 'feed': feed,
                 'interval': '1m', 'complete_history': False,
                 'bars': [dict(row) for row in rows[-600:]]}
+
+    def audit_bars(self, symbol: str, feed: str) -> List[Dict[str, Any]]:
+        """Return only a known, homogeneous minute series for durable evidence."""
+        snap = self._chart_snapshots.get(str(symbol).upper())
+        if not snap or snap[0] != feed or feed not in {'iex', 'sip'}:
+            return []
+        return list(snap[1])
+
+    def research_bar_feed(self, symbol: str):
+        snap = self._chart_snapshots.get(str(symbol).upper())
+        return snap[0] if snap else None
 
     def research_bars(self, symbol: str, max_rows=70) -> List[Dict[str, Any]]:
         # Only minute crypto data with established cache provenance.
@@ -2296,7 +2312,7 @@ def main() -> None:
                 # Bars: backfill history only for cold symbols. Once warm, use the
                 # lightweight latest-bar endpoint instead of repeatedly downloading days of history.
                 if timeframe.strip().lower() in ('1min', '1t'):
-                    merge_stream_bars(bars_cache, stocks, intelligence, limit, feed=cfg.stock_feed)
+                    merge_stream_bars(bars_cache, stocks, intelligence, limit, feed=stock_live_feed, expected_market='STOCK')
                 refresh_syms = [s for s in stocks if bars_cache.needs_refresh(s, refresh_bars_every_sec)]
                 cold_syms = [s for s in refresh_syms if not bars_cache.get_closes(s)]
                 warm_syms = [s for s in refresh_syms if bars_cache.get_closes(s)]
@@ -2344,7 +2360,8 @@ def main() -> None:
 
                 mark_phase('stock_bars')
                 if state_disk['telemetry_allowed']:
-                    research.submit_periodic('capture_bars', 60, runtime_audit.capture_bars, {s: bars_cache.get_bars(s) for s in stocks}, cfg.stock_feed)
+                    research.submit_periodic('capture_bars', 60, runtime_audit.capture_bars,
+                                             {s: bars_cache.audit_bars(s, cfg.stock_feed) for s in stocks}, cfg.stock_feed)
                 # Fetch quotes AFTER potentially slow history loads.
                 quotes_by_sym: Dict[str, Dict[str, Any]] = {}
                 quote_parts = chunk(stocks, quotes_batch_size)
@@ -2352,7 +2369,8 @@ def main() -> None:
                     with ThreadPoolExecutor(max_workers=min(8, len(quote_parts))) as pool:
                         futs = [pool.submit(stream_quotes_first, part, intelligence, quote_stale_sec,
                                             lambda missing: stock_quote_rest.fetch(missing,
-                                                lambda ss: api.quotes_latest(ss, stock_live_feed))) for part in quote_parts]
+                                                lambda ss: api.quotes_latest(ss, stock_live_feed)),
+                                            expected_feed=stock_live_feed, expected_market='STOCK') for part in quote_parts]
                         for fut in as_completed(futs):
                             try:
                                 quotes_by_sym.update(fut.result() or {})
@@ -2361,6 +2379,7 @@ def main() -> None:
 
                 quotes_by_sym = merge_fresh_stream_quotes(
                     quotes_by_sym, stocks, intelligence, quote_stale_sec,
+                    expected_feed=stock_live_feed, expected_market='STOCK',
                 )
 
                 closes_map = {ss: bars_cache.get_closes(ss) for ss in stocks}
@@ -2399,7 +2418,8 @@ def main() -> None:
                             symbols_state[sym] = st
                             continue
 
-                        q = merge_fresh_stream_quotes(quotes_by_sym, [sym], intelligence, quote_stale_sec).get(sym.upper())
+                        q = merge_fresh_stream_quotes(quotes_by_sym, [sym], intelligence, quote_stale_sec,
+                                                      expected_feed=stock_live_feed, expected_market='STOCK').get(sym.upper())
                         if q is not None:
                             quotes_by_sym[sym.upper()] = q
                         quote_age_ok = True
@@ -2529,6 +2549,8 @@ def main() -> None:
                                     "probability_model": pd.get("probability_model"),
                                     "target_probability_validated": pd.get("target_probability_validated"),
                                     "research_quote_feed": stock_live_feed,
+                                    "research_bar_feed": bars_cache.research_bar_feed(sym),
+                                    "configured_hold_limit_sec": max_hold_sec,
                                     "research_bar_timeframe": timeframe,
                                     "ev_bps": pd.get("expected_value_bps"),
                                     "dynamic_tp_pct": pd.get("take_profit_pct"),
@@ -3173,7 +3195,7 @@ def main() -> None:
                     notes.append("Ingen crypto_symbols i control.json.")
                 else:
                     if timeframe.strip().lower() in ('1min', '1t'):
-                        merge_stream_bars(crypto_bars_cache, crypto_symbols, intelligence, limit, feed='crypto')
+                        merge_stream_bars(crypto_bars_cache, crypto_symbols, intelligence, limit, feed='crypto', expected_market='CRYPTO')
                     refresh_crypto = [s for s in crypto_symbols if crypto_bars_cache.needs_refresh(s, refresh_bars_every_sec)]
                     cold_crypto = [s for s in refresh_crypto if not crypto_bars_cache.get_closes(s)]
                     warm_crypto = [s for s in refresh_crypto if crypto_bars_cache.get_closes(s)]
@@ -3213,12 +3235,14 @@ def main() -> None:
                     for part in chunk(crypto_symbols, min(100, quotes_batch_size)):
                         try:
                             crypto_quotes.update(stream_quotes_first(part, intelligence, max(quote_stale_sec, 30),
-                                lambda ss: crypto_quote_rest.fetch(ss,api.crypto_quotes_latest)))
+                                lambda ss: crypto_quote_rest.fetch(ss,api.crypto_quotes_latest),
+                                expected_feed='crypto', expected_market='CRYPTO'))
                         except Exception as e:
                             notes.append(f"Crypto quotes feilet: {e}")
 
                     crypto_quotes = merge_fresh_stream_quotes(
                         crypto_quotes, crypto_symbols, intelligence, max(quote_stale_sec, 30),
+                        expected_feed='crypto', expected_market='CRYPTO',
                     )
                     mark_phase('crypto_data')
                     now_crypto_ts = time.time()
@@ -3246,7 +3270,8 @@ def main() -> None:
 
                             # Bars and previous symbols can take longer than quote TTL.
                             # Re-read the existing streaming cache at decision time.
-                            current_quotes = merge_fresh_stream_quotes(crypto_quotes, [sym], intelligence, max(quote_stale_sec, 30))
+                            current_quotes = merge_fresh_stream_quotes(crypto_quotes, [sym], intelligence, max(quote_stale_sec, 30),
+                                                                       expected_feed='crypto', expected_market='CRYPTO')
                             q = current_quotes.get(sym) or current_quotes.get(sym.upper())
                             quote_age_ok = True
                             if isinstance(q, dict):
@@ -3360,6 +3385,8 @@ def main() -> None:
                                         "probability_model": pd.get("probability_model"),
                                         "target_probability_validated": pd.get("target_probability_validated"),
                                         "research_quote_feed": "alpaca_crypto_us",
+                                        "research_bar_feed": crypto_bars_cache.research_bar_feed(sym),
+                                        "configured_hold_limit_sec": crypto_max_hold_sec,
                                         "research_bar_timeframe": timeframe,
                                         "ev_bps": pd.get("expected_value_bps"),
                                         "dynamic_tp_pct": pd.get("take_profit_pct"),
