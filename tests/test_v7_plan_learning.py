@@ -1,0 +1,84 @@
+"""Offline V7 plan matching: the current execution policy is not a label."""
+import unittest
+
+try:
+    from v7_plan_learning import limits, entry_eligible, geometry, path_label
+except ImportError:
+    limits = entry_eligible = geometry = path_label = None
+
+T = 1796659200
+
+
+def bar(t, o=100., h=100.1, l=99.9, c=100., v=10.):
+    return dict(t=t, o=o, h=h, l=l, c=c, v=v)
+
+
+def context(hold=1800, market='STOCK', **extra):
+    return dict(configured_hold_limit_sec=hold, bar_timeframe='1Min',
+                quote_feed='iex' if market=='STOCK' else 'alpaca_crypto_us',
+                bar_feed='iex' if market=='STOCK' else 'crypto',
+                **extra)
+
+
+class V7PlanLearningTests(unittest.TestCase):
+    def test_entry_population_matches_configured_spread_without_label_selection(self):
+        self.assertIsNotNone(entry_eligible, 'V7 entry matching is not implemented')
+        policy=limits({'max_spread_bps':8.,'max_spread_usd':.08,
+                       'crypto_max_spread_bps':25.})
+        self.assertTrue(entry_eligible('STOCK',100.,8.,policy))
+        self.assertFalse(entry_eligible('STOCK',100.,320.,policy))
+        self.assertFalse(entry_eligible('STOCK',1000.,1.,policy))
+        self.assertTrue(entry_eligible('CRYPTO',1000.,25.,policy))
+        self.assertFalse(entry_eligible('CRYPTO',1000.,25.1,policy))
+        self.assertFalse(entry_eligible('STOCK',100.,float('nan'),policy))
+        self.assertFalse(entry_eligible('STOCK',100.,-1.,policy))
+
+    def test_recorded_hold_not_forecast_and_matching_feed(self):
+        self.assertIsNotNone(geometry, 'V7 plan geometry is not implemented')
+        c=context(1800, forecast_horizon_min=60, trail_activate_pct=.005,
+                  trail_stop_pct=.002)
+        g=geometry('STOCK', c,.01,.004)
+        self.assertEqual(g['minutes'],30)
+        self.assertIsNone(geometry('STOCK',{**c,'bar_feed':'sip'},.01,.004))
+        self.assertIsNone(geometry('STOCK',{**c,'configured_hold_limit_sec':0},.01,.004))
+        self.assertIsNone(geometry('STOCK',{**c,'bar_timeframe':'5Min'},.01,.004))
+        self.assertIsNone(geometry('STOCK',context(),.01,.004))
+        g=geometry('CRYPTO',context(2700,'CRYPTO',trail_activate_pct=.005,
+                   trail_stop_pct=.002),.01,.004)
+        self.assertEqual(g['minutes'],45)
+
+    def test_target_before_stop_not_final_mark(self):
+        self.assertIsNotNone(path_label)
+        g=geometry('STOCK',context(1800,trail_activate_pct=.005,trail_stop_pct=.002),.01,.004)
+        rows=[bar(T+i*60) for i in range(30)]
+        rows[1]=bar(T+60,h=101.1,l=99.5)
+        a=path_label(rows,T,g,12.)
+        self.assertEqual(a['outcome'],'STOP')
+        self.assertAlmostEqual(a['net_bps'],-52.)
+        self.assertEqual(a['hold_minutes'],2)
+
+    def test_gap_and_trailing_protection(self):
+        self.assertIsNotNone(path_label)
+        g=geometry('STOCK',context(1800,trail_activate_pct=.005,trail_stop_pct=.002),.02,.004)
+        rows=[bar(T+i*60) for i in range(30)]
+        rows[1]=bar(T+60,o=100.6,h=100.8,l=100.6,c=100.7)
+        rows[2]=bar(T+120,o=100.1,h=100.2,l=100.,c=100.1)
+        result=path_label(rows,T,g,12.)
+        self.assertEqual(result['outcome'],'TRAIL')
+        self.assertAlmostEqual(result['net_bps'],-2.)
+        self.assertIsNone(path_label(rows[:29],T,g,12.))
+        rows[10]=None
+        self.assertIsNone(path_label(rows,T,g,12.))
+
+    def test_held_exit_is_advantage_not_new_long_entry(self):
+        self.assertIsNotNone(path_label)
+        g=geometry('CRYPTO',context(2700,'CRYPTO',trail_activate_pct=.01,trail_stop_pct=.004),.02,.01)
+        rows=[bar(T+i*60,o=100.,h=100.1,l=99.9,c=100.) for i in range(45)]
+        rows[-1]=bar(T+44*60,o=100.,h=100.1,l=99.8,c=99.8)
+        a=path_label(rows,T,g,64.,held={'avg_entry':100.,'peak':100.,'minutes':45})
+        self.assertEqual(a['outcome'],'TIMEOUT')
+        self.assertAlmostEqual(a['net_bps'],20.)
+        self.assertEqual(a['basis'],'sell_now_minus_continue_reference')
+
+if __name__=='__main__':
+    unittest.main()
