@@ -3825,14 +3825,14 @@ def main() -> None:
                                    "reason": "PRESENTATION_" + type(exc).__name__}
 
             mark_phase("telemetry_enqueue")
-            # Read the same existing model slot as the guarded stock pilot.
+            # Read the existing bounded model slot independently of pilot opt-in.
             # No separate worker, trial, broker request or order authority.
             pilot_status=ai_stock.status(time.time())
             if time.monotonic()-last_heartbeat_ts>=60:
                 try:
-                    from v7_decision_adapter import summarize as summarize_v7_decisions
-                    v7_decision_status=summarize_v7_decisions(
-                        ai_stock.data,symbols_state,time.time(),control,
+                    from v7_decision_adapter import read_live_decisions
+                    v7_decision_status=read_live_decisions(
+                        STATE_DIR,symbols_state,time.time(),control,
                         paper=cfg.paper is True and str(cfg.trading_base).rstrip('/')=='https://paper-api.alpaca.markets')
                 except Exception as exc:
                     v7_decision_status={'state':'UNAVAILABLE','error_type':type(exc).__name__,
