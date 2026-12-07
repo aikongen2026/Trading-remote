@@ -12,7 +12,7 @@ import time
 from contextlib import closing
 from zoneinfo import ZoneInfo
 
-PLAN = 'full_stock_universe_v4'
+PLAN = 'full_stock_universe_v5'
 MAX_SYMBOLS = 192
 SAMPLE_DAYS = 12
 PROBE_LIMIT = 64
