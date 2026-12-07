@@ -73,7 +73,7 @@ class TrainingWorkerTests(unittest.TestCase):
 
     def test_v7_sampling_revision_refreshes_once_with_existing_guards(self):
         from v7_plan_learning import SCHEMA,PATH_READER,SAMPLING_PLAN
-        from v7_historical_replay import REPLAY_SCHEMA
+        from v7_historical_replay import REPLAY_SCHEMA,REPLAY_COVERAGE_PLAN
         from v7_signal_intelligence import SIGNAL_SCHEMA
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
@@ -85,10 +85,10 @@ class TrainingWorkerTests(unittest.TestCase):
                  'model_id':'0123456789abcdef','trained_models':1,
                  'models':{'pilot_stock':{'state':'TRAINED_SHADOW'}},
                  'sources':{'v7_plan_learning':{'schema':SCHEMA,'path_reader':PATH_READER},
-                            'v7_replay':{'schema':REPLAY_SCHEMA,'signal_research':{'schema':SIGNAL_SCHEMA}}}}
+                            'v7_replay':{'schema':REPLAY_SCHEMA,'coverage_plan':REPLAY_COVERAGE_PLAN,'signal_research':{'schema':SIGNAL_SCHEMA}}}}
             new={**old,'model_id':'1123456789abcdef','asof':iso(NOW),
                  'sources':{'v7_plan_learning':{**old['sources']['v7_plan_learning'],
-                                               'sampling_plan':SAMPLING_PLAN},'v7_replay':{'schema':REPLAY_SCHEMA,'signal_research':{'schema':SIGNAL_SCHEMA}}}}
+                                               'sampling_plan':SAMPLING_PLAN},'v7_replay':{'schema':REPLAY_SCHEMA,'coverage_plan':REPLAY_COVERAGE_PLAN,'signal_research':{'schema':SIGNAL_SCHEMA}}}}
             (root/MODEL_FILE).write_text(json.dumps(old))
             budget={'telemetry_allowed':True,'small_research_allowed':True}
             with patch('ai_training_worker.disk_budget',return_value=budget), \
