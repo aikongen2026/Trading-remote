@@ -12,10 +12,11 @@ import time
 from contextlib import closing
 from zoneinfo import ZoneInfo
 
-PLAN = 'full_stock_universe_v2'
+PLAN = 'full_stock_universe_v3'
 MAX_SYMBOLS = 192
 SAMPLE_DAYS = 12
 PROBE_LIMIT = 64
+MAX_JOURNAL_SECONDS = 45.
 RECENT_DAYS = 6
 SESSION_WINDOWS = ((9, 30, 11, 30), (12, 30, 14, 30))
 SYMBOL = re.compile(r'[A-Z0-9._-]{1,30}')
@@ -75,7 +76,10 @@ def sample_journal(path, now, symbols, fields, *, memory_ok=lambda:True,
             'rows':0,'entry_rows':0,'held_rows':0,'partial':False,
             'probe_limit':PROBE_LIMIT,'probe_capped_windows':0,'probed_rows':0}
     rows=[]; touched=set(); plans={}
-    deadline=time.monotonic()+max(0.,min(8.,float(time_budget)))
+    started=time.monotonic()
+    budget=max(0.,min(MAX_JOURNAL_SECONDS,float(time_budget)))
+    deadline=started+budget
+    meta['time_budget_sec']=budget
     checks=0
     def guard():
         nonlocal checks
@@ -155,4 +159,5 @@ def sample_journal(path, now, symbols, fields, *, memory_ok=lambda:True,
                     partial=True,error_type=type(exc).__name__)
     meta['symbols_read']=len(touched)
     meta['rows']=len(rows)
+    meta['elapsed_sec']=round(max(0.,time.monotonic()-started),3)
     return rows,meta

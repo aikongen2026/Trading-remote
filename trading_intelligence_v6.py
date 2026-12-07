@@ -238,7 +238,7 @@ def crypto_snapshot_rows(path,now,*,time_budget=4,memory_ok=lambda:True):
     return rows,meta
 
 
-def journal_samples(root,now,time_budget=12,memory_ok=lambda:True,stock_selection=None):
+def journal_samples(root,now,time_budget=12,memory_ok=lambda:True,stock_selection=None,*,stock_time_budget=None):
     """Sample ID windows and a separate bounded crypto cohort, without outcome selection."""
     path=Path(root)/'learning_v3.sqlite'
     groups={'STOCK':[],'CRYPTO':[],'CRYPTO_TECH':[],'STOCK_TECH':[],'STOCK_EXIT':[],'CRYPTO_EXIT':[]}
@@ -284,7 +284,7 @@ def journal_samples(root,now,time_budget=12,memory_ok=lambda:True,stock_selectio
     before=len(unique)
     if stock_symbols:
         stock_extra,stock_meta=sample_journal(path,now,stock_symbols,JOURNAL_FIELDS,
-            time_budget=min(8.,max(0.,time_budget)),memory_ok=memory_ok)
+            time_budget=min(45.,max(0.,time_budget if stock_time_budget is None else stock_time_budget)),memory_ok=memory_ok)
         unique.update({r['id']:r for r in stock_extra})
         del stock_extra
     else:
@@ -419,7 +419,7 @@ def candle_examples(bars,cost):
     return out,dict(counts)
 
 
-def stock_samples(root,now,time_budget=18,memory_ok=lambda:True,stock_selection=None):
+def stock_samples(root,now,time_budget=45,memory_ok=lambda:True,stock_selection=None):
     from paper_research import clean_bars
     from zoneinfo import ZoneInfo
     path=Path(root)/'runtime_audit.sqlite'
@@ -428,7 +428,9 @@ def stock_samples(root,now,time_budget=18,memory_ok=lambda:True,stock_selection=
     meta={'source':'runtime_audit.sqlite/IEX','state':'UNAVAILABLE','symbols':{},'partial':False,'cost_assumption_bps':12,**universe_meta}
     out=[]
     if not path.is_file(): return out,meta
-    deadline=time.monotonic()+time_budget
+    started=time.monotonic()
+    deadline=started+time_budget
+    meta['time_budget_sec']=time_budget
     zone=ZoneInfo('America/New_York')
     try:
         with closing(readonly(path,deadline)) as db:
@@ -439,13 +441,14 @@ def stock_samples(root,now,time_budget=18,memory_ok=lambda:True,stock_selection=
                 raw=[]
                 for i,row in enumerate(db.execute("""SELECT substr(payload,1,2048) FROM bars
                          WHERE symbol=? AND feed='iex' ORDER BY ts DESC LIMIT 4800""",(symbol,))):
-                    if i%512==0 and time.monotonic()>deadline:
+                    if i%512==0 and (time.monotonic()>deadline or not memory_ok()):
+                        meta['partial']=True
                         break
                     try:
                         b=json.loads(row[0])
                         if isinstance(b,dict): raw.append(b)
                     except (ValueError,TypeError): pass
-                if time.monotonic()>deadline:
+                if meta['partial'] or time.monotonic()>deadline:
                     meta['partial']=True
                     break
                 clean=clean_bars(raw,now=now,limit=4800)
@@ -464,6 +467,7 @@ def stock_samples(root,now,time_budget=18,memory_ok=lambda:True,stock_selection=
         meta.update(state='PARTIAL' if out else 'UNAVAILABLE',partial=True,error_type=type(exc).__name__)
     meta['partial']=meta['partial'] or len(meta['symbols'])<len(stock_symbols) or meta['universe_truncated']
     if meta['partial'] and meta['state']=='SAMPLED': meta['state']='PARTIAL'
+    meta['elapsed_sec']=round(max(0.,time.monotonic()-started),3)
     meta['note']='Current stock/ETF universe, one symbol at a time. IEX regular-hours contiguous paths only; historical revisions and corporate actions not independently verified.'
     return out,meta
 
@@ -545,7 +549,7 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
     now=time.time() if now is None else now
     models={};sources={}
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
-    journal,sources['decisions']=journal_samples(root,now,memory_ok=memory_ok,stock_selection=stock_selection)
+    journal,sources['decisions']=journal_samples(root,now,memory_ok=memory_ok,stock_selection=stock_selection,stock_time_budget=45.)
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
     for market in ('STOCK','CRYPTO'):
         if not memory_ok(): raise RuntimeError('ai_memory_deferred')
