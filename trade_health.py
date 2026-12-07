@@ -61,6 +61,7 @@ def crypto_display_snapshot(world, source_health, states, now):
         rows[symbol] = {**prior, "quote_asof": at,
                         "quote_source": "ENGINE_CACHE" if at is not None else None,
                         "quote_age_sec": q["age_sec"], "fresh": bool(fresh),
+                        "quote_fresh_limit_sec": limit if limit_ok else None,
                         "spread_bps": spread}
     total = crypto.get("configured_count", len(rows))
     total = total if type(total) is int and total >= len(rows) else len(rows)
