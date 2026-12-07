@@ -134,7 +134,10 @@ def tick(state_dir, now=None, *, history_fetch=None):
     old_v7=(old.get('sources') or {}).get('v7_plan_learning') or {}
     v7_path_changed=old_v7.get('schema')==SCHEMA and old_v7.get('path_reader')!=PATH_READER
     v7_sampling_changed=old_v7.get('schema')==SCHEMA and old_v7.get('sampling_plan')!=SAMPLING_PLAN
-    current=current and not plan_changed and not v7_path_changed and not v7_sampling_changed
+    from v7_historical_replay import REPLAY_SCHEMA
+    replay_changed=(old_v7.get('schema')==SCHEMA and
+        ((old.get('sources') or {}).get('v7_replay') or {}).get('schema')!=REPLAY_SCHEMA)
+    current=current and not plan_changed and not v7_path_changed and not v7_sampling_changed and not replay_changed
     budget=disk_budget(root,refresh=True)
     if current:
         if budget.get('telemetry_allowed') is True:
@@ -156,7 +159,7 @@ def tick(state_dir, now=None, *, history_fetch=None):
         if not memory_ok():
             return {'state':'MEMORY_DEFERRED','stage':'before_history',
                     'stock_plan_changed':plan_changed,'v7_path_changed':v7_path_changed,
-                    'v7_sampling_changed':v7_sampling_changed}
+                    'v7_sampling_changed':v7_sampling_changed,'v7_replay_changed':replay_changed}
         history=load_long_history(root)
         live=load_candles(root)
         for s in SYMBOLS:
