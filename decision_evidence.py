@@ -120,7 +120,7 @@ def _ordered_candidates(rows,start,end,coverage):
 
 
 def review_rows(rows, *, asof, history=None, stock_root=None, stock_history_rows=(),
-                stock_history_meta=None, memory_ok=lambda:True):
+                stock_history_meta=None, stock_selection=None, memory_ok=lambda:True):
     """Chronological observed cohorts; fixed 35d window and 7d recent slice.
 
     Do not rank models on recent results. The recent slice is descriptive
@@ -232,7 +232,7 @@ def review_rows(rows, *, asof, history=None, stock_root=None, stock_history_rows
             by_id={r[1]:r for r in ordered if r[2]=='STOCK'}
             by_id.update({r[1]:r for r in extra if r[2]=='STOCK'})
             stock_ordered=sorted(by_id.values(),key=lambda r:(r[0],r[1]))
-        out['recorded_stock_plan_paths']=review_stock_paths(stock_ordered,stock_root,end,memory_ok=memory_ok)
+        out['recorded_stock_plan_paths']=review_stock_paths(stock_ordered,stock_root,end,memory_ok=memory_ok,stock_selection=stock_selection)
         if stock_history_meta is not None:
             out['recorded_stock_plan_paths']['historical_stock_sample']=stock_history_meta
     return out
@@ -253,6 +253,11 @@ def decision_evidence_review(root, *, asof=None, memory_ok=lambda:True, time_bud
     if not path.is_file():
         return unavailable('JOURNAL_MISSING')
     rows=[]
+    stock_selection=None
+    if history is not None:
+        from stock_learning_universe import universe
+        from trading_intelligence_v6 import STOCKS
+        stock_selection=universe(root,asof.timestamp(),STOCKS)
     read_error=None
     deadline=time.monotonic()+max(0.,min(6.,float(time_budget)))
     try:
@@ -300,8 +305,8 @@ def decision_evidence_review(root, *, asof=None, memory_ok=lambda:True, time_bud
             return unavailable('MEMORY_GUARD','MEMORY_DEFERRED')
         stock_rows=[];stock_meta=None
         if history is not None:
-            from stock_learning_universe import universe, sample_journal
-            symbols,universe_meta=universe(root,asof.timestamp())
+            from stock_learning_universe import sample_journal
+            symbols,universe_meta=stock_selection
             if symbols:
                 fields="""id,substr(ts,1,80) AS ts,substr(symbol,1,40) AS symbol,
                     substr(market,1,10) AS market,signal,price,position_qty,
@@ -314,7 +319,7 @@ def decision_evidence_review(root, *, asof=None, memory_ok=lambda:True, time_bud
         result=review_rows(rows,asof=asof,history=history,
                            stock_root=root if history is not None else None,
                            stock_history_rows=stock_rows,stock_history_meta=stock_meta,
-                           memory_ok=memory_ok)
+                           stock_selection=stock_selection,memory_ok=memory_ok)
     except (ValueError,TypeError,OSError,OverflowError) as exc:
         return unavailable('REVIEW_'+type(exc).__name__)
     result.update(sample_read_complete=read_error is None,
