@@ -377,7 +377,8 @@ def label_archived_symbol(db, symbols, feed, candidates, now, groups, coverage,
         _t,at,kind,_x,g,_cost,held=candidate
         n=held['minutes'] if held else g['minutes']
         if type(n) is not int or not 1<=n<=MAX_MINUTES:
-            label_symbol([candidate],[],groups,coverage)
+            coverage[kind+'_selected']+=1
+            coverage[kind+'_missing']+=1
             continue
         end=at+n*60
         lower,upper=iso(at)[:17],iso(end)[:17]
