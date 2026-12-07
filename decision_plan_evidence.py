@@ -196,24 +196,32 @@ def review_paths(ordered,history,now,*,memory_ok=lambda:True,time_budget=5.):
         if len(data)%32==0 and not guard():
             return {**out,'state':'RESOURCE_DEFERRED'}
         index=indexes[aliases[symbol]]
-        at=int(t//60)*60
-        previous=[index.get(at+i*60) for i in range(-61,0)]
-        f=features(previous,at) if all(b is not None for b in previous) else None
-        path=[index.get(start+i*60) for i in range(50)]
-        immediate=path_outcome(path[:45],start,tp,sl,cost)
-        early=path_outcome(path[:15],start,tp,sl,cost)
-        confirmation=path[:5]
-        delayed=None
-        # Confirmation uses only bars completed before the delayed entry.
-        # No trade is distinct from unavailable/missing evidence.
-        if all(b is not None for b in confirmation):
-            if all(b['v']>0 for b in confirmation):
-                delayed=(path_outcome(path[5:],start+300,tp,sl,cost)
-                         if confirmation[-1]['c']>confirmation[0]['o'] else {'outcome':'SKIP'})
-        data.append({'t':t,'regime':f['regime'] if f else 'UNKNOWN','cohort':cohort,
-                     'outcomes':dict(zip(VARIANTS,(immediate,early,delayed)))})
+        data.append(_recorded_outcome(index,t,cohort,tp,sl,cost,start))
     if not guard():
         return {**out,'state':'RESOURCE_DEFERRED'}
+    return _summarize_paths(out,data,counts)
+
+
+def _recorded_outcome(index,t,cohort,tp,sl,cost,start):
+    at=int(t//60)*60
+    previous=[index.get(at+i*60) for i in range(-61,0)]
+    f=features(previous,at) if all(b is not None for b in previous) else None
+    path=[index.get(start+i*60) for i in range(50)]
+    immediate=path_outcome(path[:45],start,tp,sl,cost)
+    early=path_outcome(path[:15],start,tp,sl,cost)
+    confirmation=path[:5]
+    delayed=None
+    # Confirmation uses only bars completed before the delayed entry.
+    # No trade is distinct from unavailable/missing evidence.
+    if all(b is not None for b in confirmation):
+        if all(b['v']>0 for b in confirmation):
+            delayed=(path_outcome(path[5:],start+300,tp,sl,cost)
+                     if confirmation[-1]['c']>confirmation[0]['o'] else {'outcome':'SKIP'})
+    return {'t':t,'regime':f['regime'] if f else 'UNKNOWN','cohort':cohort,
+                 'outcomes':dict(zip(VARIANTS,(immediate,early,delayed)))}
+
+
+def _summarize_paths(out,data,counts):
     out['opportunities']=len(data);out['coverage']=dict(counts)
     out['variants']={v:_metric([r['outcomes'][v] for r in data]) for v in VARIANTS}
     out['by_cohort']={k:_metric([r['outcomes'][VARIANTS[0]] for r in data if r['cohort']==k])
@@ -230,3 +238,111 @@ def review_paths(ordered,history,now,*,memory_ok=lambda:True,time_budget=5.):
     out['empirical']=empirical_review(data)
     out['state']='EVALUATED_RESEARCH_ONLY' if data else 'WAIT_VALID_OBSERVATIONS'
     return out
+
+
+# The stock bridge deliberately shares only the scenario evaluator, not fitted
+# coefficients or the frozen crypto protocol. Read the existing audit in a
+# bounded working set. Never fetch a paid feed or change the order universe.
+STOCK_SCHEMA='recorded_stock_plan_paths_v1'
+STOCK_BAR_LIMIT=4800
+
+
+def review_stock_paths(ordered,root,now,*,memory_ok=lambda:True,time_budget=5.):
+    """Descriptive IEX stock/ETF paths on recorded flat positive snapshots."""
+    import json
+    import sqlite3
+    from contextlib import closing
+    from datetime import datetime
+    from pathlib import Path
+    from zoneinfo import ZoneInfo
+    from paper_research import clean_bars, timestamp
+    from trading_intelligence_v6 import STOCKS
+
+    out={'schema':STOCK_SCHEMA,'market':'STOCK','feed':'iex',
+         'state':'WAIT_VALID_OBSERVATIONS','order_authority':False,
+         'auto_promotion':False,'mode':'RETROSPECTIVE_PRICE_SCENARIOS',
+         'opportunities':0,'variants':{},'by_cohort':{},'by_regime':{},
+         'universe':list(STOCKS),'cost_basis':'recorded_round_trip_bps',
+         'stress_extra_bps':STRESS,'fixed_hold_minutes':[15,45],
+         'bar_limit_per_symbol':STOCK_BAR_LIMIT,
+         'note':'Existing audit IEX bars only, standard New York weekday session bounds; early closes and corporate actions are not independently verified. Gaps remain missing. Revisions may exist. Same scenario variants, not fills, operational calibration or a frozen holdout.'}
+    path=Path(root)/'runtime_audit.sqlite'
+    if not path.is_file():
+        return {**out,'state':'AUDIT_UNAVAILABLE'}
+    deadline=time.monotonic()+max(0.,min(5.,float(time_budget)))
+    def guard():
+        return time.monotonic()<deadline and memory_ok()
+    if not guard():
+        return {**out,'state':'RESOURCE_DEFERRED'}
+    zone=ZoneInfo('America/New_York')
+    by_symbol=defaultdict(list)
+    last={};counts=Counter();data=[]
+    for i,(t,_identity,market,symbol,event,cohort,cost,row) in enumerate(ordered):
+        if i%128==0 and not guard():
+            return {**out,'state':'RESOURCE_DEFERRED'}
+        if market!='STOCK' or event!='SNAPSHOT':
+            continue
+        if symbol not in STOCKS:
+            counts['outside_history_universe']+=1;continue
+        tp=number(row['take_profit_pct']);sl=number(row['stop_loss_pct'])
+        if tp is None or sl is None or not 0<tp<=1 or not 0<sl<1:
+            counts['invalid_geometry']+=1;continue
+        start=int(t//60)*60+60
+        if start+50*60>now:
+            counts['not_mature']+=1;continue
+        decision=datetime.fromtimestamp(t,zone)
+        end=datetime.fromtimestamp(start+50*60,zone)
+        if (decision.weekday()>=5 or end.date()!=decision.date()
+                or decision.hour*60+decision.minute<570
+                or end.hour*60+end.minute>960 or (end.hour==16 and end.second!=0)):
+            counts['outside_standard_session']+=1;continue
+        if t-last.get(symbol,-math.inf)<MAX_HORIZON:
+            counts['overlap']+=1;continue
+        # Reserve the first eligible opportunity without inspecting the bars.
+        last[symbol]=t
+        by_symbol[symbol].append((t,cohort,tp,sl,cost,start))
+    if not by_symbol:
+        return _summarize_paths(out,data,counts)
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.5)) as db:
+            db.execute('PRAGMA query_only=ON')
+            db.execute('PRAGMA cache_size=-2048')
+            db.execute('PRAGMA mmap_size=0')
+            db.set_progress_handler(lambda:int(time.monotonic()>=deadline),1000)
+            for symbol in STOCKS:
+                if symbol not in by_symbol:
+                    continue
+                if not guard():
+                    return {**out,'state':'RESOURCE_DEFERRED'}
+                raw=[]
+                for i,(key,payload) in enumerate(db.execute(
+                    "SELECT ts,substr(payload,1,2048) FROM bars WHERE symbol=? AND feed='iex' ORDER BY ts DESC LIMIT ?",
+                    (symbol,STOCK_BAR_LIMIT))):
+                    if i%128==0 and not guard():
+                        return {**out,'state':'RESOURCE_DEFERRED'}
+                    try:
+                        bar=json.loads(payload)
+                        if not isinstance(bar,dict) or timestamp(bar.get('t',bar.get('timestamp')))!=timestamp(key):
+                            counts['invalid_audit_bar']+=1;continue
+                        raw.append(bar)
+                    except (ValueError,TypeError,OverflowError,OSError):
+                        counts['invalid_audit_bar']+=1
+                clean=clean_bars(raw,now=now,limit=STOCK_BAR_LIMIT)
+                del raw
+                index={}
+                for bar in clean:
+                    dt=datetime.fromtimestamp(bar['t'],zone)
+                    if dt.weekday()<5 and 570<=dt.hour*60+dt.minute<960:
+                        index[int(bar['t'])]=bar
+                del clean
+                for i,(t,cohort,tp,sl,cost,start) in enumerate(by_symbol[symbol]):
+                    if i%32==0 and not guard():
+                        return {**out,'state':'RESOURCE_DEFERRED'}
+                    data.append(_recorded_outcome(index,t,cohort,tp,sl,cost,start))
+                del index
+    except (sqlite3.Error,OSError,ValueError,OverflowError) as exc:
+        return {**out,'state':'RESOURCE_DEFERRED' if not guard() else 'AUDIT_UNAVAILABLE',
+                'error_type':type(exc).__name__}
+    if not guard():
+        return {**out,'state':'RESOURCE_DEFERRED'}
+    return _summarize_paths(out,data,counts)
