@@ -36,6 +36,7 @@ from intelligence_engine import IntelligenceEngine, group_for_symbol
 from research_worker import ResearchWorker
 from profit_engine import ProfitEngine
 from resource_policy import disk_budget, merge_stream_bars, stream_quotes_first
+from quote_fallback import FlatQuoteFallback, priority_symbols
 from paper_research import persist_candles, SYMBOLS as RESEARCH_SYMBOLS
 from execution_guard import ExecutionGuard
 from adaptive_edge import AdaptiveRouter, ShadowLab, dynamic_universe, sector_confirmation
@@ -1778,6 +1779,8 @@ def main() -> None:
     position_seen_ts: Dict[str, float] = {}
     bars_cache = BarsCache()
     crypto_bars_cache = BarsCache()
+    stock_quote_rest = FlatQuoteFallback()
+    crypto_quote_rest = FlatQuoteFallback()
     from market_learning import MarketLearning
     market_learning = MarketLearning(time.time(),state_dir=STATE_DIR)
     last_market_learning = -1e10
@@ -2215,6 +2218,16 @@ def main() -> None:
                              json.dumps(supervision["unmanaged_positions"]))
             if runtime_audit.summary().get("warning"):
                 notes.append(runtime_audit.summary()["warning"])
+            # Fresh broker exposure, open orders and local unresolved intents bypass
+            # REST reuse entirely. No risk or quote freshness limit is changed.
+            def quote_priority(market, universe):
+                return priority_symbols(market, universe, broker_fresh=broker_fresh,
+                    positions=pos_raw, open_orders=cached_open_orders.get('value'),
+                    plans=trade_plans, guard=execution_guard)
+            stock_quote_rest.prepare((stock_live_feed,stock_session),stocks,
+                                     quote_priority('STOCK',stocks),quote_stale_sec)
+            crypto_quote_rest.prepare(('alpaca_crypto_us','24/7'),crypto_symbols,
+                                      quote_priority('CRYPTO',crypto_symbols),max(quote_stale_sec,30))
             mark_phase('risk_supervision')
             if trade_stocks and not stocks:
                 notes.append("Ingen aksjesymboler i control.json['symbols'].")
@@ -2287,7 +2300,8 @@ def main() -> None:
                 if quote_parts:
                     with ThreadPoolExecutor(max_workers=min(8, len(quote_parts))) as pool:
                         futs = [pool.submit(stream_quotes_first, part, intelligence, quote_stale_sec,
-                                            lambda missing: api.quotes_latest(missing, stock_live_feed)) for part in quote_parts]
+                                            lambda missing: stock_quote_rest.fetch(missing,
+                                                lambda ss: api.quotes_latest(ss, stock_live_feed))) for part in quote_parts]
                         for fut in as_completed(futs):
                             try:
                                 quotes_by_sym.update(fut.result() or {})
@@ -3146,7 +3160,8 @@ def main() -> None:
                     crypto_quotes: Dict[str, Dict[str, Any]] = {}
                     for part in chunk(crypto_symbols, min(100, quotes_batch_size)):
                         try:
-                            crypto_quotes.update(stream_quotes_first(part, intelligence, max(quote_stale_sec, 30), api.crypto_quotes_latest))
+                            crypto_quotes.update(stream_quotes_first(part, intelligence, max(quote_stale_sec, 30),
+                                lambda ss: crypto_quote_rest.fetch(ss,api.crypto_quotes_latest)))
                         except Exception as e:
                             notes.append(f"Crypto quotes feilet: {e}")
 
@@ -3770,6 +3785,7 @@ def main() -> None:
                     "stock_feed": cfg.stock_feed,
                     "sip_active": str(cfg.stock_feed).lower() == "sip",
                     "stock_stream_symbols": len(getattr(intelligence, "stock_stream_symbols", []) or []),
+                    "quote_rest_reuse": {"stock":stock_quote_rest.summary(),"crypto":crypto_quote_rest.summary()},
                 },
                 "market_chart_universe": {
                     "stock_symbols": list(stocks), "crypto_symbols": list(crypto_symbols),
@@ -3830,6 +3846,7 @@ def main() -> None:
                 print("CRYPTO_ENTRY_AUDIT "+json.dumps(crypto_entry_audit(symbols_state),
                     allow_nan=False,separators=(",",":")),flush=True)
                 print("PAPER_AI_STOCK_PILOT " + json.dumps(out["paper_ai_stock_pilot"]),flush=True)
+                print("REST_QUOTE_REUSE "+json.dumps(out["market_data"]["quote_rest_reuse"],sort_keys=True),flush=True)
                 print("SYMBOL_PNL_STATUS " + json.dumps(symbol_pnl_meta), flush=True)
                 _learning=out["independent_market_learning"]
                 print("INDEPENDENT_MARKET_STATUS " + json.dumps({k:_learning.get(k) for k in (

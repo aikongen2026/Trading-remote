@@ -275,8 +275,10 @@ class AlpacaReadSource:
     def get(self,url,params):
         if url not in (CATALOG_URL,BARS_URL,QUOTES_URL):
             raise ResearchDeferred("READ_ONLY_ENDPOINT")
-        if self.bytes>=MAX_SCAN_BYTES or not self.budget.try_before(url,reserve=20):
-            raise ResearchDeferred("API_OR_BYTE_BUDGET",300)
+        if self.bytes>=MAX_SCAN_BYTES:
+            raise ResearchDeferred("SCAN_BYTE_BUDGET",300)
+        if not self.budget.try_before(url,reserve=20):
+            raise ResearchDeferred("API_BUDGET_RESERVED",300)
         with self.session.get(url,params=params,stream=True,timeout=(3,8),allow_redirects=False) as r:
             if r.status_code==429:
                 from corporate_backoff import retry_seconds
