@@ -74,7 +74,7 @@ def model_ev_ceiling(market, tp, sl, cost):
     return (p*tp-(1-p)*sl)*10000-cost
 
 
-def review_rows(rows, *, asof, history=None, memory_ok=lambda:True):
+def review_rows(rows, *, asof, history=None, stock_root=None, memory_ok=lambda:True):
     """Chronological observed cohorts; fixed 35d window and 7d recent slice.
 
     Do not rank models on recent results. The recent slice is descriptive
@@ -218,6 +218,9 @@ def review_rows(rows, *, asof, history=None, memory_ok=lambda:True):
     if history is not None:
         from decision_plan_evidence import review_paths
         out['recorded_plan_paths']=review_paths(ordered,history,end,memory_ok=memory_ok)
+    if stock_root is not None:
+        from decision_plan_evidence import review_stock_paths
+        out['recorded_stock_plan_paths']=review_stock_paths(ordered,stock_root,end,memory_ok=memory_ok)
     return out
 
 
@@ -281,13 +284,14 @@ def decision_evidence_review(root, *, asof=None, memory_ok=lambda:True, time_bud
     try:
         if not memory_ok():
             return unavailable('MEMORY_GUARD','MEMORY_DEFERRED')
-        result=review_rows(rows,asof=asof,history=history,memory_ok=memory_ok)
+        result=review_rows(rows,asof=asof,history=history,stock_root=root if history is not None else None,memory_ok=memory_ok)
     except (ValueError,TypeError,OSError,OverflowError) as exc:
         return unavailable('REVIEW_'+type(exc).__name__)
     result.update(sample_read_complete=read_error is None,
                   sample_scope='NEWEST_ID_PREFIX_WITHIN_35_DAY_FILTER')
-    if 'recorded_plan_paths' in result:
-        result['recorded_plan_paths']['journal_sample_complete']=read_error is None and len(rows)<MAX_ROWS
+    for key in ('recorded_plan_paths','recorded_stock_plan_paths'):
+        if key in result:
+            result[key]['journal_sample_complete']=read_error is None and len(rows)<MAX_ROWS
     if read_error:
         result.update(state='PARTIAL_EVIDENCE',error=read_error,sample_capped=False)
         result['limitations'].append('The bounded read stopped early; coverage is a partial newest-ID prefix, not the full requested sample.')
