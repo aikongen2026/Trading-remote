@@ -422,13 +422,16 @@ def legacy_research_recovery_worker():
 def ai_training_scheduler():
     from ai_training_worker import tick
     import json
+    last_reported=None
     while not STOP_EVENT.wait(15):
         try:
             cfg=trading_bot.load_cfg()
             if cfg.paper is True and cfg.trading_base.rstrip('/')=='https://paper-api.alpaca.markets':
                 event=tick(trading_bot.STATE_DIR)
-                if event['state']!='CURRENT':
+                signature=(event.get('state'),event.get('model_id'),event.get('next_due_epoch'))
+                if event['state']!='CURRENT' or signature!=last_reported:
                     print('TRADING_AI_V6_TRAINING '+json.dumps(event,sort_keys=True),flush=True)
+                last_reported=signature
         except Exception as exc:
             print('TRADING_AI_V6_TRAINING_ERROR '+type(exc).__name__,flush=True)
         if STOP_EVENT.wait(285):
