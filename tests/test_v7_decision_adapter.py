@@ -82,6 +82,29 @@ class V7DecisionAdapterTests(unittest.TestCase):
         self.assertEqual(assess(a,candidate(),NOW,CONTROL)['state'],'INCOMPLETE_SOURCE')
         self.assertFalse(assess(report(),candidate(),NOW,CONTROL,paper=False)['order_authority'])
 
+    def test_codex_session_path_is_same_as_training(self):
+        from zoneinfo import ZoneInfo
+        zone=ZoneInfo('America/New_York')
+        for hour,minute,kind,expected in ((9,29,'ENTRY','OUTSIDE_SESSION'),
+                                         (15,50,'ENTRY','OUTSIDE_SESSION'),
+                                         (15,50,'EXIT','OUTSIDE_SESSION'),
+                                         (10,0,'ENTRY','VALIDATION_REQUIRED')):
+            now=datetime(2026,12,7,hour,minute,tzinfo=zone).timestamp()
+            a=report();a['asof']=datetime.fromtimestamp(now,timezone.utc).isoformat()
+            row=candidate('STOCK',kind);row['quote_time']=now-1
+            self.assertEqual(assess(a,row,now,CONTROL)['state'],expected)
+
+    def test_codex_loads_existing_slot_without_pilot_opt_in(self):
+        import tempfile,json
+        from pathlib import Path
+        from trading_intelligence_v6 import MODEL_FILE
+        from v7_decision_adapter import read_live_decisions
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root)/MODEL_FILE).write_text(json.dumps(report()))
+            result=read_live_decisions(root,{'SPY':candidate()},NOW,CONTROL,paper=True)
+            self.assertEqual(result['decisions']['STOCK_ENTRY']['VALIDATION_REQUIRED'],1)
+            self.assertFalse(result['order_authority'])
+
     def test_aggregate_keeps_authority_and_model_readiness_separate(self):
         a=report();a['models']['v7_exit_crypto']={'state':'INSUFFICIENT_EVIDENCE','samples':0}
         result=summarize(a,{'SPY':candidate(),'BTC/USD':candidate('CRYPTO','EXIT')},NOW,CONTROL,paper=True)
