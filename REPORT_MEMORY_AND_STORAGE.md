@@ -91,3 +91,6 @@ submitted. Live report download requires an authenticated dashboard session.
 
 PAPER/SIM, position protection, entry filters, risk limits and the Render
 compute subscription are unchanged.
+
+## Report timeout follow-up
+The seven-day production export reached ZIP_WRITING and exceeded its cooperative deadline. Index-ordered SQLite payload reads now use one streaming cursor when the query plan needs no temporary B-tree; arbitrary sorts still use narrow row IDs. AI_ANALYSE.json uses lossless DEFLATE level 1, retaining the existing schema, raw records, resource guards and deadline. The faster compression can increase network bytes, so direct encrypted cloud transfers must retain shared egress admission. Local synthetic correctness and historical-sample compression measurements are not full live report timing evidence.

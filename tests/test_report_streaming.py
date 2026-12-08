@@ -34,6 +34,37 @@ class StreamingReportTests(unittest.TestCase):
                 [{"symbol":"ABC","nested":[{"value":1}]},{"symbol":"DEF","note":"\u00e6\u00f8\u00e5"}])
 
 
+    def test_index_ordered_rows_do_not_query_payload_once_per_row(self):
+        with ReportStore() as store:
+            rows=store.add("fast", [{"ts":1700000000+i,"symbol":"ABC","value":i,"debug":"x"*4096} for i in range(1000)])
+            queries=[]
+            store.db.set_trace_callback(queries.append)
+            try:
+                for order in ("seq", "stamp,seq"):
+                    actual=list(rows.select(order=order).converted(lambda row:row["value"]))
+                    self.assertEqual(actual,list(range(1000)))
+                payload_reads=[q for q in queries if q.startswith("SELECT payload FROM report_rows WHERE seq=")]
+                self.assertEqual(payload_reads, [], "Indexed scans must not perform a separate SQL lookup per row")
+            finally:
+                store.db.set_trace_callback(None)
+
+    def test_analysis_zip_uses_fast_lossless_compression(self):
+        with tempfile.TemporaryDirectory() as d:
+            with patch.object(trade_export, "_now", return_value=NOW), patch.object(trade_export.zipfile, "ZipFile", wraps=zipfile.ZipFile) as factory:
+                output, manifest=trade_export.build_ai_analysis_export_file(7,d,"test-fast",ReadOnlyAPI())
+                try:
+                    self.assertEqual(factory.call_args.kwargs["compresslevel"],1)
+                    self.assertEqual(manifest.get("compression"),"deflate-fast")
+                finally:
+                    output.close()
+            with patch.object(trade_export, "_now", return_value=NOW):
+                output, _=trade_export.build_ai_analysis_export_file(7,d,"test-fast",ReadOnlyAPI())
+                with output, zipfile.ZipFile(output) as archive:
+                    self.assertIsNone(archive.testzip())
+                    data=json.loads(archive.read("AI_ANALYSE.json"))
+                    self.assertEqual(data["format"],"TradingBot-AI-Audit-v3")
+                    self.assertEqual(data["meta"]["days"],7)
+
     def test_narrow_sort_retains_order_and_all_payloads(self):
         with ReportStore() as store:
             rows=store.add("wide", [{"ts": 1700000000+i, "symbol":"ABC", "gross_pnl_usd":p, "debug":"x"*10000} for i,p in enumerate([4,1,9,2])])
