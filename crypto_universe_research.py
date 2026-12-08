@@ -33,6 +33,9 @@ CATALOG_URL = "https://paper-api.alpaca.markets/v2/assets"
 BARS_URL = "https://data.alpaca.markets/v1beta3/crypto/us/bars"
 QUOTES_URL = "https://data.alpaca.markets/v1beta3/crypto/us/latest/quotes"
 SYMBOL = re.compile(r"[A-Z0-9]{1,20}/USD\Z")
+SPOT_SYMBOL = re.compile(r"[A-Z0-9]{1,20}/[A-Z0-9]{1,20}\Z")
+MAX_CATALOG = 256
+CATALOG_CONTEXT_VERSION = "crypto-catalog-context-v1"
 STABLECOINS = frozenset({"USDC/USD", "USDT/USD", "USDG/USD", "DAI/USD", "PYUSD/USD", "USDP/USD", "TUSD/USD", "FDUSD/USD"})
 POLICIES = ("cash", "btc_reference", *FIXED)
 CORE_POLICIES = tuple("core_"+p for p in FIXED)
@@ -49,15 +52,17 @@ def iso(at):
     return datetime.fromtimestamp(at, timezone.utc).isoformat()
 
 
-def catalog_symbols(raw):
+def catalog_symbols(raw, *, all_pairs=False):
     if not isinstance(raw, list) or len(raw)>2048 or not all(isinstance(x,dict) for x in raw):
         raise ResearchDeferred("CATALOG_INVALID")
     symbols=sorted({r["symbol"] for r in raw
-                    if isinstance(r.get("symbol"),str) and SYMBOL.fullmatch(r["symbol"])
+                    if isinstance(r.get("symbol"),str) and (SPOT_SYMBOL if all_pairs else SYMBOL).fullmatch(r["symbol"])
                     and r.get("class",r.get("asset_class"))=="crypto"
                     and r.get("status")=="active" and r.get("tradable") is True})
     if not symbols:
         raise ResearchDeferred("CATALOG_EMPTY")
+    if all_pairs and len(symbols)>MAX_CATALOG:
+        raise ResearchDeferred("CATALOG_CAPACITY")
     return symbols
 
 
@@ -144,6 +149,41 @@ def market_row(symbol, raw_bars, raw_quote, boundary, now, configured):
         row["state"]="RESEARCH_ELIGIBLE"
         row["eligible"]=True
     return row
+
+
+def catalog_context(catalog, usd_rows, cross_bars, cross_quotes, boundary, observed,
+                    context_at, quote_attempted, bar_attempted, context_state):
+    """Native quote units only; never include cross pairs in USD policy picks."""
+    by_symbol={r["symbol"]:r for r in usd_rows}
+    rows=[]
+    for symbol in catalog:
+        currency=symbol.split("/",1)[1]
+        raw=by_symbol.get(symbol)
+        quote_at=observed
+        if raw is None and currency!="USD":
+            # Reuse completed-window and actual-volume checks, but discard USD
+            # cost and eligibility assumptions. No cross-currency comparisons.
+            raw=market_row(symbol,cross_bars.get(symbol,[]),cross_quotes.get(symbol),
+                           boundary,context_at,False)
+            quote_at=context_at
+        raw=raw or {}
+        q=raw.get("quote")
+        rows.append({"symbol":symbol,"quote_currency":currency,
+                     "configured":bool(raw.get("configured")),
+                     "quote":q,"quote_observed_at":quote_at if q else None,
+                     "return_15m_bps":(raw.get("f") or {}).get("r15"),
+                     "bar_boundary":boundary if raw.get("f") is not None else None,
+                     "trades_60m":raw.get("trades_60m"),
+                     "turnover_quote_60m":raw.get("turnover_usd_60m"),
+                     "order_authority":False})
+    return {"version":CATALOG_CONTEXT_VERSION,"state":context_state,
+            "asof":iso(context_at),"catalog_count":len(catalog),
+            "usd_count":sum(s.endswith("/USD") for s in catalog),
+            "cross_count":sum(not s.endswith("/USD") for s in catalog),
+            "quote_attempted_count":quote_attempted,"bar_attempted_count":bar_attempted,
+            "fresh_quotes":sum(r["quote"] is not None for r in rows),
+            "complete_bars":sum(r["bar_boundary"] is not None for r in rows),
+            "order_authority":False,"auto_promotion":False,"rows":rows}
 
 
 def freeze(rows, now, boundary, catalog_count, configured_count):
@@ -296,7 +336,7 @@ class AlpacaReadSource:
             return json.loads(raw)
 
     def catalog(self):
-        return catalog_symbols(self.get(CATALOG_URL,{"asset_class":"crypto","status":"active"}))
+        return catalog_symbols(self.get(CATALOG_URL,{"asset_class":"crypto","status":"active"}),all_pairs=True)
 
     def bars(self,symbols,boundary):
         out={}
@@ -346,6 +386,7 @@ class CryptoUniverseResearch:
         self.stopped=stopped
         self.catalog=[]
         self.catalog_at=0
+        self.full_catalog=None
         self.next_attempt=0
         self.restored=False
         self.pending=None
@@ -355,7 +396,7 @@ class CryptoUniverseResearch:
                       "interval_sec":PERIOD,"catalog_count":None,"rows":[]}
 
     def report(self):
-        return self._report
+        return {**self._report,"full_catalog":self.full_catalog} if self.full_catalog is not None else self._report
 
     def should_run(self,now):
         return not self.stopped() and now>=self.next_attempt
@@ -416,6 +457,53 @@ class CryptoUniverseResearch:
             print("TRADING_V7_SHADOW "+json.dumps(summary,sort_keys=True,allow_nan=False),flush=True)
         except Exception as exc:
             print("TRADING_V7_SHADOW_DEFERRED "+type(exc).__name__,flush=True)
+
+    def update_catalog_context(self,source,window):
+        """Optional context runs only after the immutable USD window is saved."""
+        cross=sorted(s for s in self.catalog if not s.endswith("/USD"))
+        if not cross:
+            return
+        # A single extra batch of minute bars; no new sockets or worker.
+        start=(window["slot"]//PERIOD*BATCH_SIZE)%len(cross)
+        selected=(cross+cross)[start:start+min(BATCH_SIZE,len(cross))]
+        bars={};quotes={};state="OBSERVING"
+        quote_attempted=bar_attempted=len(window["rows"])
+        try:
+            if self.stopped() or not self.admit():
+                raise ResearchDeferred("RESOURCE_DEFERRED")
+            bar_attempted+=len(selected)
+            bars=source.bars(selected,window["bar_boundary"])
+            if self.stopped() or not self.admit():
+                raise ResearchDeferred("RESOURCE_DEFERRED")
+            quote_attempted+=len(cross)
+            quotes=source.quotes(cross)
+        except ResearchDeferred as exc:
+            state=exc.reason
+        except Exception as exc:
+            state="DEFERRED:"+type(exc).__name__
+        # An incomplete optional scan must not alter the frozen USD research.
+        if state!="OBSERVING":
+            bars={}
+        at=self.clock()
+        report=catalog_context(self.catalog,window["rows"],bars,quotes,
+                window["bar_boundary"],window["observed_at"],at,
+                quote_attempted,bar_attempted,state)
+        if self.stopped():
+            return
+        try:
+            if not self.admit():
+                raise ResearchDeferred("RESOURCE_DEFERRED")
+            from research_archive import append
+            append(self.root,"crypto_catalog_observed",
+                   f"{CATALOG_CONTEXT_VERSION}:{window['slot']:016d}",report,
+                   immutable=True,timeout=.08,now=at)
+        except ResearchDeferred as exc:
+            report={**report,"state":exc.reason}
+        except Exception as exc:
+            report={**report,"state":"ARCHIVE_DEFERRED:"+type(exc).__name__}
+        self.full_catalog=report
+        print("CRYPTO_FULL_CATALOG "+json.dumps({k:v for k,v in report.items() if k!="rows"},
+              sort_keys=True,allow_nan=False),flush=True)
 
     def run(self,configured):
         now=self.clock()
@@ -480,30 +568,34 @@ class CryptoUniverseResearch:
                     self.catalog=source.catalog()
                     self.catalog_at=self.clock()
                 boundary=int(self.clock()//60)*60
-                symbols=choose_symbols(self.catalog,configured,int(boundary//PERIOD))
+                usd_catalog=[s for s in self.catalog if SYMBOL.fullmatch(s)]
+                if not usd_catalog:
+                    raise ResearchDeferred("CATALOG_NO_USD")
+                symbols=choose_symbols(usd_catalog,configured,int(boundary//PERIOD))
                 bars=source.bars(symbols,boundary)
                 quotes=source.quotes(symbols)
                 observed=self.clock()
-            if self.stopped():
-                return
-            if not self.admit():
-                raise ResearchDeferred("RESOURCE_DEFERRED")
-            rows=[market_row(s,bars.get(s,[]),quotes.get(s),boundary,observed,s in configured) for s in symbols]
-            w=freeze(rows,observed,boundary,len(self.catalog),len(configured))
-            if self.history and w["slot"]<=self.history[-1]["slot"]:
-                self.next_attempt=(self.history[-1]["slot"]+PERIOD)
-                return
-            if self.shadow_trial is not None:
-                try:
-                    from adaptive_v7 import add_shadow_picks
-                    add_shadow_picks(w,self.shadow_trial)
-                except Exception as exc:
-                    print("TRADING_V7_SHADOW_DEFERRED "+type(exc).__name__,flush=True)
-            archive_window(self.root,"frozen",w,observed)
-            self.pending=w
-            self.next_attempt=w["due_at"]
-            self.publish(w)
-            print("CRYPTO_USD_RESEARCH "+json.dumps({k:v for k,v in self._report.items() if k not in ("rows","results","note","v7_shadow")},sort_keys=True),flush=True)
+                if self.stopped():
+                    return
+                if not self.admit():
+                    raise ResearchDeferred("RESOURCE_DEFERRED")
+                rows=[market_row(s,bars.get(s,[]),quotes.get(s),boundary,observed,s in configured) for s in symbols]
+                w=freeze(rows,observed,boundary,len(usd_catalog),len(configured))
+                if self.history and w["slot"]<=self.history[-1]["slot"]:
+                    self.next_attempt=(self.history[-1]["slot"]+PERIOD)
+                    return
+                if self.shadow_trial is not None:
+                    try:
+                        from adaptive_v7 import add_shadow_picks
+                        add_shadow_picks(w,self.shadow_trial)
+                    except Exception as exc:
+                        print("TRADING_V7_SHADOW_DEFERRED "+type(exc).__name__,flush=True)
+                archive_window(self.root,"frozen",w,observed)
+                self.pending=w
+                self.next_attempt=w["due_at"]
+                self.publish(w)
+                print("CRYPTO_USD_RESEARCH "+json.dumps({k:v for k,v in self._report.items() if k not in ("rows","results","note","v7_shadow")},sort_keys=True),flush=True)
+                self.update_catalog_context(source,w)
         except ResearchDeferred as exc:
             self.next_attempt=self.clock()+exc.retry
             self._report={**self._report,"state":exc.reason}

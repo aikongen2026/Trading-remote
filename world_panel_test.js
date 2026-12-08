@@ -83,3 +83,10 @@ assert.match(nodes.get('worldSectors').innerHTML,/forsinket/);
 assert.match(nodes.get('worldStatus').textContent,/1 forsinket/);
 assert.match(nodes.get('worldDatedContext').innerHTML,/Publisert/);
 assert.match(nodes.get('worldDatedContext').innerHTML,/Sist kontrollert/);
+
+data.world.crypto_discovery.full_catalog={catalog_count:73,usd_count:36,cross_count:37,quote_attempted_count:73,fresh_quotes:28,complete_bars:45,asof:stamp,state:'OBSERVING',rows:[{symbol:'ETH/BTC',quote_currency:'BTC',turnover_quote_60m:0.5,return_15m_bps:-2,quote:null,trades_60m:2}]};
+panel.render(data,doc,now);
+assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/73 kryptopar totalt/);
+assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/ETH\/BTC/);
+assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/0\.50 BTC omsatt/);
+assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/Ingen ordreautoritet/);
