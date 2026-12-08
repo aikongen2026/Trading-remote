@@ -102,3 +102,7 @@ Repooppsettet er verifisert på `codex/cloud-paper-sim-dev`. Arbeidsområdet må
 ### 2026-12-08 — PR 133 — private offline report learning
 - PR 133 is tested but unmerged, by design offline only. Do not mistake private report-derived samples or historical reference fits for a trained production V7 model. Direct private source transfer, complete compatible price-path evidence, and independent prospective validation remain separate acceptance criteria. Do not upload private training bundles, report records or coefficients into the public repository.
 - Exact protection-related risk events warrant broker/order-state investigation; an inferred reason or aggregate loss does not prove a software defect. Existing stops and ownership/risk gates must remain unchanged until any technical defect is reproduced and independently tested.
+
+
+### 2026-12-08 — PR 133 runtime intake acceptance update
+Historical staged-package fitting is now implemented, deployed and observed through the existing worker on main 59d81bf. Do not repeat the completed ingestion or infer that research fits are deployed entry/exit models. The operational validation/promotion, raw-journal integration, crypto path coverage, direct OneDrive server ingestion and complete prospective evidence remain separate incomplete items. The 30-day report timeout and direct cloud delivery remain separate work. No change to market session or risk gates. Independent Codex review was unavailable due to the previously observed usage limit; no new paid capacity used.

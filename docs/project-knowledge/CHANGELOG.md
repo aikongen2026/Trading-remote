@@ -84,3 +84,5 @@ Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og veri
 | 2026-12-08 | [130](https://github.com/aikongen2026/Trading-remote/pull/130) | Production seven-day ZIP completed and OneDrive destination listing matched exact server size. Full readback and content verification remain open. No risk or history changes. |
 
 | 2026-12-08 | [133](https://github.com/aikongen2026/Trading-remote/pull/133) | Private offline historical sample fitting adapter reusing existing V7; head f75f1dc, 772 offline tests, safety and seven GitHub checks passed. Open, not deployed. Private evidence kept outside repository; no model promotion, risk or execution changes. |
+
+| 2026-12-08 | [133](https://github.com/aikongen2026/Trading-remote/pull/133) | Extended offline adapter to guarded private historical intake in existing worker. 776 offline tests, safety, seven premerge and three postmerge workflows passed. 59d81bf live at 22:28:26 UTC; PRIVATE_REPORT_FITTED verified at 22:28:38 UTC. Operational model and order authority unchanged. |
