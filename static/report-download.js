@@ -19,6 +19,10 @@
     REPORT_ROW_TOO_LARGE: 'En historikkpost er for stor til trygg rapportbygging. Ingen ufullstendig rapport lastes ned.',
     report_expired: 'Rapporten er utløpt eller tjenesten har startet på nytt. Start en ny rapport.',
     report_build_failed: 'Rapporten kunne ikke bygges. Ingen ufullstendig rapport lastes ned.',
+    report_download_failed: 'Overføringen mislyktes. Prøv å laste ned samme rapport igjen.',
+    report_download_incomplete: 'Overføringen ble avbrutt før hele filen var lagret. Prøv samme rapport igjen.',
+    report_not_ready: 'Rapporten overføres i en annen fane eller er ikke ferdig ennå.',
+    report_status_unavailable: 'Rapportstatus er midlertidig utilgjengelig. Jobben kan fortsatt pågå.',
     login_required: 'Logg inn på nytt før du lager rapporten.',
     folder_permission: 'Tilgang til valgt mappe mangler. Velg OneDrive-mappen på nytt.',
     existing_file: 'En fil med samme navn finnes allerede. Den ble ikke overskrevet.'
@@ -75,6 +79,13 @@
     return data;
   }
 
+  const stages = {PREPARING:'Klargjør',BROKER_HISTORY:'Henter meglerhistorikk',
+    DECISION_JOURNAL:'Leser beslutningshistorikk',TRADE_DIAGNOSTICS:'Analyserer handler',
+    MARKET_PATHS:'Henter historiske kursbaner',RUNTIME_AUDIT:'Leser kurs- og driftsarkiv',
+    SHADOW_HISTORY:'Leser AI-trening',BROKER_ARCHIVE:'Leser ordrearkiv',
+    ZIP_WRITING:'Komprimerer ZIP',VERIFYING:'Kontrollerer filen'};
+  const mb = bytes => (bytes / (1024*1024)).toFixed(1) + ' MiB';
+
   async function saveReady(job) {
     const url = '/api/export?job=' + encodeURIComponent(job.id);
     if (folder) {
@@ -96,15 +107,21 @@
         const response = await fetch(url, {credentials: 'same-origin', cache: 'no-store'});
         if (!response.ok || !response.body) throw new Error('report_download_failed');
         reader = response.body.getReader();
+        let lastProgress=0;
+        const progress=()=>message('Overfører ' + job.filename + ' til ' + folder.name +
+          ': ' + mb(bytes) + ' av ' + mb(job.size_bytes) + ' (' +
+          Math.min(100,Math.floor(100*bytes/Math.max(1,job.size_bytes))) + ' %).');
+        progress();
         while (true) {
           const part = await reader.read();
           if (part.done) break;
           bytes += part.value.byteLength;
           await writable.write(part.value);
+          if (Date.now()-lastProgress>=1000) { progress(); lastProgress=Date.now(); }
         }
         if (bytes !== job.size_bytes) throw new Error('report_download_incomplete');
         await writable.close();
-        message('Lagret: ' + job.filename + ' i ' + folder.name + '. Hvis mappen ligger i OneDrive, håndteres OneDrive-synkronisering av PC-en.');
+        message('Lagret: ' + job.filename + ' i ' + folder.name + ' (' + mb(bytes) + '). Hvis mappen ligger i OneDrive, håndteres OneDrive-synkronisering av PC-en.');
       } catch (e) {
         if (reader) await reader.cancel().catch(() => {});
         if (writable) await writable.abort().catch(() => {});
@@ -127,7 +144,10 @@
   async function follow(job) {
     const started = Date.now();
     while (job.phase === 'building') {
-      message('Bygger rapport for ' + job.days + ' dager … ' + Math.floor((Date.now()-started)/1000) + ' sekunder. Du kan bruke oversikten videre.');
+      const stage=stages[job.stage] || 'Bygger rapport';
+      const rows=Number.isFinite(job.rows_processed) ? ' · ' + job.rows_processed.toLocaleString('nb-NO') + ' bearbeidede poster' : '';
+      message('Bygger rapport for ' + job.days + ' dager: ' + stage + rows + ' · ' +
+        Math.floor((Date.now()-started)/1000) + ' sekunder. Filen lagres når den er klar.');
       await new Promise(resolve => setTimeout(resolve, 2500));
       job = await jsonRequest('/api/analysis/status?job=' + encodeURIComponent(job.id));
     }

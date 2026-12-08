@@ -13,6 +13,7 @@ from contextlib import closing
 from zoneinfo import ZoneInfo
 
 PLAN = 'full_stock_universe_v5'
+JOURNAL_READER = 'eligibility_then_hydrate_v1'
 MAX_SYMBOLS = 192
 SAMPLE_DAYS = 12
 PROBE_LIMIT = 64
@@ -74,7 +75,8 @@ def sample_journal(path, now, symbols, fields, *, memory_ok=lambda:True,
             'symbols_planned':len(symbols),'symbols_read':0,
             'windows_read':0,'windows_planned':0,
             'rows':0,'entry_rows':0,'held_rows':0,'partial':False,
-            'probe_limit':PROBE_LIMIT,'probe_capped_windows':0,'probed_rows':0}
+            'probe_limit':PROBE_LIMIT,'probe_capped_windows':0,'probed_rows':0,
+            'journal_reader':JOURNAL_READER,'hydrated_rows':0}
     rows=[]; touched=set(); plans={}
     started=time.monotonic()
     budget=max(0.,min(MAX_JOURNAL_SECONDS,float(time_budget)))
@@ -128,7 +130,13 @@ def sample_journal(path, now, symbols, fields, *, memory_ok=lambda:True,
                     # positions. This avoids scanning the entire dense window
                     # once for every symbol without a position. First eligible
                     # row within a fixed probe, never selected on an outcome.
-                    probe=db.execute("SELECT "+fields+""" FROM decisions INDEXED BY idx_decisions_sym_ts
+                    # Only decode the eligibility columns for the fixed probe.
+                    # Load full feature/outcome projections for the same picked
+                    # identities, not all 64 rejected/duplicate candidates.
+                    probe=db.execute("""SELECT id,substr(market,1,10) AS market,
+                        substr(event_type,1,20) AS event_type,quote_age_sec,
+                        estimated_cost_bps,position_qty,price,signal
+                        FROM decisions INDEXED BY idx_decisions_sym_ts
                         WHERE symbol=? AND ts>=? AND ts<?
                         ORDER BY ts,id LIMIT ?""",(symbol,iso(a),iso(b),PROBE_LIMIT+1)).fetchall()
                     meta['probe_capped_windows']+=int(len(probe)>PROBE_LIMIT)
@@ -144,7 +152,13 @@ def sample_journal(path, now, symbols, fields, *, memory_ok=lambda:True,
                         cohort='held' if held and qty>1e-9 else 'entry' if abs(qty)<1e-9 and signal is not None and signal>0 else None
                         if cohort is None or cohort in picked:
                             continue
-                        picked.add(cohort);rows.append(row);meta[cohort+'_rows']+=1
+                        full=db.execute("SELECT "+fields+" FROM decisions WHERE id=?",
+                                        (row['id'],)).fetchone()
+                        if full is None:
+                            meta['partial']=True
+                            break
+                        picked.add(cohort);rows.append(full);meta[cohort+'_rows']+=1
+                        meta['hydrated_rows']+=1
                         if len(picked)==(2 if held else 1):
                             break
                     del probe

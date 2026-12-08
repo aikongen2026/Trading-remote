@@ -153,7 +153,7 @@ def _aliases(symbol):
 
 
 def tick(state_dir,now=None,*,paper=False):
-    from ai_training_worker import admission
+    from ai_training_worker import admission,TrainingAdmission
     from memory_runtime import HEAVY_WORK_LOCK
     from resource_policy import disk_budget
     from render_usage_guard import read_usage
@@ -171,14 +171,31 @@ def tick(state_dir,now=None,*,paper=False):
     updated=epoch(status.get('last_update'))
     if status.get('paper') is not True or status.get('auth_ok') is not True or updated is None or not -2<=now-updated<=90:
         return report('PAPER_STATUS_UNAVAILABLE')
-    def allowed():
-        return (disk_budget(root,refresh=True).get('telemetry_allowed') is True
-                and read_usage(root/'render_usage.json').get('policy') in {'NORMAL','WARN','UNMETERED'}
-                and admission())
-    if not allowed() or not HEAVY_WORK_LOCK.acquire(blocking=False):
-        return report('RESOURCE_DEFERRED')
+    def storage_reason():
+        if disk_budget(root,refresh=True).get('telemetry_allowed') is not True:
+            return 'STORAGE_GUARD'
+        if read_usage(root/'render_usage.json').get('policy') not in {'NORMAL','WARN','UNMETERED'}:
+            return 'RENDER_USAGE_GUARD'
+        return None
+    reason=storage_reason()
+    if reason:
+        return report('RESOURCE_DEFERRED',reason=reason)
+    if not HEAVY_WORK_LOCK.acquire(blocking=False):
+        return report('RESOURCE_DEFERRED',reason='HEAVY_WORK_IN_PROGRESS')
     counts=Counter()
     try:
+        # Use the existing cache-aware admission only at scheduled observation
+        # and settlement windows. Retain both reserves and remeasure every
+        # admission; never evict cache during another heavy job or idle ticks.
+        at=int((now-60)//BUCKET)*BUCKET
+        offset=at%GRID
+        recover=offset in (0,CHECKPOINT*60) or HOLD*60<=offset<=HOLD*60+1800
+        memory_ok=TrainingAdmission(root) if recover else admission
+        def allowed():
+            return storage_reason() is None and memory_ok()
+        if not allowed():
+            return report('RESOURCE_DEFERRED',reason=storage_reason() or 'MEMORY_GUARD',
+                          recovery_window=recover)
         audit=root/'runtime_audit.sqlite'
         if not audit.is_file() or audit.is_symlink():
             return report('AUDIT_UNAVAILABLE')
@@ -200,7 +217,6 @@ def tick(state_dir,now=None,*,paper=False):
                 if result is not None and allowed():
                     append(root,OUTCOME,k,result,immutable=True,timeout=.08,now=now)
                     counts[result['state']]+=1
-            at=int((now-60)//BUCKET)*BUCKET
             kind='ENTRY' if at%GRID==0 else 'EXIT' if at%GRID==CHECKPOINT*60 else None
             if kind is None:
                 return report('WAIT_GRID',counts=dict(counts))

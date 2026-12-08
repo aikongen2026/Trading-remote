@@ -24,6 +24,16 @@ from report_streaming import ReportStore, DiskRows, broker_evidence, runtime_evi
 
 
 class StreamingReportTests(unittest.TestCase):
+    def test_stream_serializes_each_bounded_row_in_one_chunk(self):
+        with ReportStore() as store:
+            rows=store.add("json", [{"symbol":"ABC","nested":[{"api_secret":"hidden","value":1}]},
+                                    {"symbol":"DEF","note":"\u00e6\u00f8\u00e5","password":"hidden"}])
+            chunks=list(trade_export._json_chunks(rows))
+            self.assertLessEqual(len(chunks),5)
+            self.assertEqual(json.loads(''.join(chunks)),
+                [{"symbol":"ABC","nested":[{"value":1}]},{"symbol":"DEF","note":"\u00e6\u00f8\u00e5"}])
+
+
     def test_narrow_sort_retains_order_and_all_payloads(self):
         with ReportStore() as store:
             rows=store.add("wide", [{"ts": 1700000000+i, "symbol":"ABC", "gross_pnl_usd":p, "debug":"x"*10000} for i,p in enumerate([4,1,9,2])])

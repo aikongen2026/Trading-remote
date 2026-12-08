@@ -3186,10 +3186,10 @@ def api_export():
             # Wrap the iterable: direct_passthrough may skip Response.close callbacks.
             from werkzeug.wsgi import ClosingIterator
             resp.response = ClosingIterator(resp.response,
-                lambda: ANALYSIS_JOBS.finish_download(job_id))
+                lambda: ANALYSIS_JOBS.finish_download(job_id,job['handle']))
             return resp
         except Exception:
-            ANALYSIS_JOBS.finish_download(job_id)
+            ANALYSIS_JOBS.finish_download(job_id,job['handle'])
             return jsonify(ok=False, error='report_download_failed'), 500
     try:
         days = int(request.args.get("days", "7"))

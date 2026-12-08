@@ -125,7 +125,7 @@ def tick(state_dir, now=None, *, history_fetch=None):
     if (status.get('paper') is not True or status.get('auth_ok') is not True
             or updated is None or not -2<=now-updated<=90):
         return {'state':'PAPER_STATUS_UNAVAILABLE'}
-    from stock_learning_universe import PLAN, universe
+    from stock_learning_universe import PLAN,JOURNAL_READER,universe
     symbols,universe_meta=universe(root,now,status=status)
     # A new training input schema requires one new fit immediately; later
     # discovery rotations must not trigger an expensive fit every five minutes.
@@ -143,7 +143,9 @@ def tick(state_dir, now=None, *, history_fetch=None):
                     (old_replay.get('signal_research') or {}).get('schema')!=SIGNAL_SCHEMA)
     replay_coverage_changed=(old_replay.get('schema')==REPLAY_SCHEMA and
                              old_replay.get('coverage_plan')!=REPLAY_COVERAGE_PLAN)
-    current=current and not plan_changed and not v7_path_changed and not v7_sampling_changed and not replay_changed and not signal_changed and not replay_coverage_changed
+    old_journal=(((old.get('sources') or {}).get('decisions') or {}).get('stock_coverage') or {})
+    journal_reader_changed=bool(old_journal and old_journal.get('journal_reader')!=JOURNAL_READER)
+    current=current and not plan_changed and not v7_path_changed and not v7_sampling_changed and not replay_changed and not signal_changed and not replay_coverage_changed and not journal_reader_changed
     budget=disk_budget(root,refresh=True)
     if current:
         if budget.get('telemetry_allowed') is True:
@@ -166,7 +168,8 @@ def tick(state_dir, now=None, *, history_fetch=None):
             return {'state':'MEMORY_DEFERRED','stage':'before_history',
                     'stock_plan_changed':plan_changed,'v7_path_changed':v7_path_changed,
                     'v7_sampling_changed':v7_sampling_changed,'v7_replay_changed':replay_changed,
-                    'v7_signal_changed':signal_changed,'v7_replay_coverage_changed':replay_coverage_changed}
+                    'v7_signal_changed':signal_changed,'v7_replay_coverage_changed':replay_coverage_changed,
+                    'journal_reader_changed':journal_reader_changed}
         history=load_long_history(root)
         live=load_candles(root)
         for s in SYMBOLS:
