@@ -172,6 +172,52 @@ class ResearchTests(unittest.TestCase):
             self.assertEqual(len(load_history(root)[0]),1)
             self.assertIsNotNone(load_history(root)[1])
 
+    def test_partial_quote_refresh_is_bounded_and_revalidates_at_final_time(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as root:
+                clock=[NOW]
+                calls=[]
+                class Source:
+                    def __enter__(self): return self
+                    def __exit__(self,*args): pass
+                    def catalog(self): return ["AAVE/USD","BTC/USD","ETH/USD"]
+                    def bars(self,symbols,boundary):
+                        return {s:bars() for s in symbols}
+                    def quotes(self,symbols):
+                        calls.append(tuple(symbols))
+                        if len(calls)==1:
+                            # BTC is valid at initial read but expires before
+                            # the extra response. ETH remains fresh.
+                            return {"BTC/USD":quote(NOW-19),"ETH/USD":quote(NOW),
+                                    "AAVE/USD":quote(NOW-30)}
+                        clock[0]+=3
+                        if fail:
+                            raise ResearchDeferred("API_BUDGET_RESERVED")
+                        return {"AAVE/USD":quote(clock[0])}
+                r=CryptoUniverseResearch(root,Source,admit=lambda:True,clock=lambda:clock[0])
+                r.run(["BTC/USD","ETH/USD"])
+                p=r.report()
+                self.assertEqual(calls,[("AAVE/USD","BTC/USD","ETH/USD"),("AAVE/USD",)])
+                self.assertEqual(p["scanned_count"],3)
+                self.assertEqual(p["fresh_quotes"],1 if fail else 2)
+                self.assertEqual(p["quote_refresh"]["attempted_count"],1)
+                self.assertEqual(p["quote_refresh"]["recovered_count"],0 if fail else 1)
+                self.assertEqual(p["quote_state_counts"]["STALE"],2 if fail else 1)
+                self.assertFalse(p["order_authority"])
+                _,pending=load_history(root)
+                self.assertEqual(pending["observed_at"],NOW+3)
+                self.assertEqual(pending["quote_refresh"],p["quote_refresh"])
+                self.assertFalse(pending["order_authority"])
+
+    def test_quote_failure_reasons_do_not_change_eligibility(self):
+        for raw,want in ((None,"MISSING"),(quote(NOW-21),"STALE"),
+                         (quote(NOW+1),"FUTURE"),(quote(bid=120),"INVALID")):
+            with self.subTest(want=want):
+                row=market_row("AAVE/USD",bars(),raw,AT,NOW,False)
+                self.assertEqual(row["quote_state"],want)
+                self.assertFalse(row["eligible"])
+                self.assertIsNone(row["quote"])
+
     def test_due_mark_survives_failed_following_bar_scan(self):
         with tempfile.TemporaryDirectory() as root:
             clock=[NOW]

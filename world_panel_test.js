@@ -83,3 +83,38 @@ assert.match(nodes.get('worldSectors').innerHTML,/forsinket/);
 assert.match(nodes.get('worldStatus').textContent,/1 forsinket/);
 assert.match(nodes.get('worldDatedContext').innerHTML,/Publisert/);
 assert.match(nodes.get('worldDatedContext').innerHTML,/Sist kontrollert/);
+
+
+// Execute the actual quick panel, not a duplicate UI formatter.
+const fs=require('node:fs'),vm=require('node:vm');
+const dashboard=fs.readFileSync('./control_server.py','utf8');
+const quickSource=dashboard.slice(dashboard.indexOf('function hudNavigate(target){'),
+  dashboard.indexOf("document.addEventListener('keydown',event=>{if(event.key==='Escape')hudClose()});"));
+function quickMarket(discovery,at=now) {
+  const nodes=new Map(), doc={getElementById:id=>{if(!nodes.has(id))nodes.set(id,{});return nodes.get(id)}};
+  const context={document:doc,window:{TradingWorldPanel:panel},safeHtml:s=>String(s??'').replace(/[<>&]/g,''),
+    Date:class extends Date {static now(){return at;}},
+    hudLatestStatus:{engine_state:'RUNNING',symbols:{'BTC/USD':{market:'CRYPTO',debug:{quote_fresh:true,bar_fresh:true}}},
+      intelligence:{source_health:{crypto_stream:'CONNECTED:7/7'},world:{crypto_discovery:discovery}}}};
+  vm.runInNewContext(quickSource+'\nhudNavigate("market");',context);
+  return nodes.get('hudQuickBody').innerHTML;
+}
+const broad={asof:stamp,interval_sec:1800,state:'OBSERVING',catalog_count:36,configured_count:7,
+  scanned_count:36,fresh_quotes:19,complete_bars:35,eligible_count:0,extra_eligible_count:0,
+  quote_state_counts:{FRESH:19,STALE:12,MISSING:5},completed_windows:115};
+let quick=quickMarket(broad);
+assert.match(quick,/Kryptostrøm.*CONNECTED:7\/7/);
+assert.match(quick,/Krypto: handelsunivers.*7/);
+assert.match(quick,/Krypto: forskningskatalog.*36/);
+assert.match(quick,/Krypto: sist undersøkt.*36 av 36/);
+assert.match(quick,/Krypto: ferske kurser ved skann.*19 av 36/);
+assert.match(quick,/Krypto: komplette kursbaner.*35 av 36/);
+assert.match(quick,/Krypto: ekstra kandidater.*0/);
+assert.match(quick,/115/);
+quick=quickMarket({...broad,state:'RESOURCE_DEFERRED'},now+3600000);
+assert.match(quick,/Utdatert/);
+assert.match(quick,/RESOURCE_DEFERRED/);
+quick=quickMarket(undefined);
+assert.match(quick,/Krypto: forskningskatalog.*Ukjent/);
+assert.doesNotMatch(quick,/36 av 36/);
+console.log('Quick market panel: actual expanded research counts, historical coverage and unknowns passed.');
