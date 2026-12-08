@@ -138,6 +138,7 @@ async function testLocalFolderStreamsWithBackpressureAndOnlyClaimsLocalSave() {
   assert.equal(state.writes[0],chunks[0]);assert.equal(state.writes[1],chunks[1]);
   assert.equal(state.closed,true);assert.equal(state.aborted,false);
   assert.equal(h.links.length,0);
+  assert.ok(h.messages.some(text=>/Overf.rer.*synthetic.zip.*Lagring/.test(text)),'Show actual transfer phase and destination');
   assert.match(h.messages.at(-1),/Lagret: synthetic.zip i Lagring.*Hvis mappen ligger i OneDrive.*synkronisering av PC-en/);
   assert.ok(!h.messages.at(-1).includes('lastet opp'));
   assert.equal(h.store.has(key),false);

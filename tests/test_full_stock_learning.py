@@ -257,6 +257,24 @@ class FullStockLearningTests(unittest.TestCase):
             self.assertEqual(result['state'],'CURRENT')
             self.assertEqual(result['next_due_epoch'],NOW-60+21600)
 
+    def test_only_selected_journal_rows_load_full_feature_projection(self):
+        from trading_intelligence_v6 import readonly
+        with tempfile.TemporaryDirectory() as root:
+            path=seed_journal(root)
+            trace=[]
+            def traced(path,deadline):
+                db=readonly(path,deadline)
+                db.set_trace_callback(trace.append)
+                return db
+            with patch('trading_intelligence_v6.readonly',side_effect=traced):
+                rows,meta=sample_journal(path,NOW,('GLD',),JOURNAL_FIELDS)
+            self.assertEqual([r['id'] for r in rows],[1,3])
+            self.assertEqual(meta.get('hydrated_rows'),2)
+            self.assertFalse(meta['partial'])
+            wide=[q for q in trace if 'technical,mtf,relative' in q]
+            self.assertEqual(len(wide),2)
+            self.assertTrue(all('WHERE id=' in q for q in wide))
+
 
 if __name__=='__main__':
     unittest.main()

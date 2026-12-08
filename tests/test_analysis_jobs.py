@@ -112,9 +112,16 @@ class AnalysisJobTests(unittest.TestCase):
         self.assertEqual(self.manager.status()["phase"], "downloading")
         self.assertEqual(self.manager.begin_download(ready["id"]), (None, "report_not_ready"))
         self.manager.finish_download(ready["id"])
-        self.assertTrue(self.handles[0].closed)
-        self.assertEqual(self.manager.status()["phase"], "idle")
+        self.assertFalse(self.handles[0].closed)
+        self.assertEqual(self.manager.status()["phase"], "ready")
+        retry,error=self.manager.begin_download(ready["id"])
+        self.assertEqual(error,"")
+        self.assertEqual(retry["handle"].read(),archive_bytes())
         self.manager.finish_download(ready["id"])
+        self.assertEqual(self.builder.call_count,1)
+        self.manager.job["finished"]-=jobs.READY_SECONDS+1
+        self.assertEqual(self.manager.status()["phase"],"idle")
+        self.assertTrue(self.handles[0].closed)
 
     def test_duplicate_click_and_concurrent_job_do_not_duplicate_build(self):
         entered = threading.Event()
@@ -214,6 +221,26 @@ class AnalysisJobTests(unittest.TestCase):
         self.assertEqual(self.manager.status(ready["id"])["phase"], "downloading")
         self.assertFalse(self.handles[-1].closed)
 
+    def test_running_builder_exposes_stage_and_processed_rows(self):
+        entered=threading.Event()
+        def builder(*args):
+            from report_streaming import ReportStore
+            with ReportStore() as store:
+                store.stage('DECISION_JOURNAL')
+                store.add('fixture',[{'id':i} for i in range(3)])
+                store.check_resources()
+                entered.set()
+                self.release.wait(2)
+            return self.make_file(*args)
+        self.builder.side_effect=builder
+        self.start(7)
+        self.assertTrue(entered.wait(1),'Report did not expose stage')
+        status=self.manager.status()
+        self.assertEqual(status.get('stage'),'DECISION_JOURNAL')
+        self.assertEqual(status.get('rows_processed'),3)
+        self.release.set()
+        self.assertEqual(self.terminal()['phase'],'ready')
+
     def test_invalid_days_never_allocate_or_start(self):
         for value in (True, False, "3", None, 0, 31, -5, 3.0, [], {}):
             result, code = self.start(value)
@@ -299,16 +326,24 @@ class AnalysisHttpTests(unittest.TestCase):
         self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
         self.assertEqual(b"".join(response.response), expected)
         response.close()
+        self.assertFalse(handle.closed)
+        self.assertEqual(self.manager.status()["phase"], "ready")
+        retry=self.client.get("/api/export?job=test-download-id",buffered=False)
+        self.assertEqual(b"".join(retry.response),expected)
+        retry.close()
+        self.manager.job["finished"]-=jobs.READY_SECONDS+1
+        self.assertEqual(self.client.get("/api/export?job=test-download-id").status_code,409)
         self.assertTrue(handle.closed)
-        self.assertEqual(self.manager.status()["phase"], "idle")
-        self.assertEqual(self.client.get("/api/export?job=test-download-id").status_code, 409)
 
-    def test_aborted_download_closes_file_and_releases_job(self):
-        handle, _ = self.ready()
+    def test_aborted_download_retains_bounded_ready_file_for_retry(self):
+        handle, expected = self.ready()
         response = self.client.get("/api/export?job=test-download-id", buffered=False)
         response.close()
-        self.assertTrue(handle.closed)
-        self.assertEqual(self.manager.status()["phase"], "idle")
+        self.assertFalse(handle.closed)
+        self.assertEqual(self.manager.status()["phase"], "ready")
+        retry=self.client.get("/api/export?job=test-download-id",buffered=False)
+        self.assertEqual(b"".join(retry.response),expected)
+        retry.close()
 
     def test_head_request_cannot_consume_a_ready_report(self):
         handle, _ = self.ready()
@@ -324,8 +359,8 @@ class AnalysisHttpTests(unittest.TestCase):
             response = self.client.get("/api/export?job=test-download-id")
         self.assertEqual(response.status_code, 500)
         self.assertEqual(response.get_json()["error"], "report_download_failed")
-        self.assertTrue(handle.closed)
-        self.assertEqual(self.manager.status()["phase"], "idle")
+        self.assertFalse(handle.closed)
+        self.assertEqual(self.manager.status()["phase"], "ready")
 
     def test_legacy_download_remains_compatible_and_memory_guarded(self):
         handle = tempfile.TemporaryFile("w+b")

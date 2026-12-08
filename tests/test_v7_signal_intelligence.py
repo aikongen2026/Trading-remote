@@ -114,3 +114,54 @@ class ForwardShadowTests(unittest.TestCase):
             b.update(o=100.+i,c=100.+i,h=100.+i+.2,l=100.+i-.2)
         past[-1].update(h=past[-1]['c']+.1,l=past[-1]['c']-.1)
         self.assertEqual(signal_features(past,AT,'CRYPTO')[2],1.)
+
+    def test_forward_rehearsal_recovers_cache_under_existing_reserves(self):
+        import json,sqlite3,tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from memory_runtime import HEAVY_WORK_LOCK,MIB
+        from trading_intelligence_v6 import iso
+        from v7_forward_shadow import tick
+        now=AT+65
+        low={'allowed':True,'available':True,'cgroup_raw_headroom_bytes':4*MIB,
+             'cgroup_inactive_file_bytes':316*MIB}
+        healthy={**low,'cgroup_raw_headroom_bytes':160*MIB,
+                 'cgroup_inactive_file_bytes':160*MIB}
+        with tempfile.TemporaryDirectory() as root:
+            root=Path(root)
+            (root/'status.json').write_text(json.dumps({'paper':True,'auth_ok':True,'last_update':iso(now)}))
+            with sqlite3.connect(root/'runtime_audit.sqlite') as db:
+                db.execute('CREATE TABLE bars(symbol TEXT,ts TEXT,feed TEXT,payload TEXT,PRIMARY KEY(symbol,ts,feed))')
+            with patch('resource_policy.disk_budget',return_value={'telemetry_allowed':True}), \
+                 patch('render_usage_guard.read_usage',return_value={'policy':'NORMAL'}), \
+                 patch('ai_training_worker.export_memory_status',side_effect=[low]+[healthy]*100) as measure, \
+                 patch('ai_training_worker.release_history_cache',side_effect=lambda root: int(HEAVY_WORK_LOCK.locked())) as advice, \
+                 patch('stock_learning_universe.universe',return_value=((),{})):
+                r=tick(root,now=now,paper=True)
+                self.assertEqual(r['state'],'REHEARSAL_ONLY')
+                advice.assert_called_once_with(root)
+                self.assertTrue(all(c.kwargs['reserve_mb']==192 for c in measure.call_args_list))
+                self.assertFalse(r['order_authority'])
+                self.assertFalse(HEAVY_WORK_LOCK.locked())
+
+    def test_forward_rehearsal_never_evicts_cache_while_report_owns_lock(self):
+        import json,tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from memory_runtime import HEAVY_WORK_LOCK
+        from trading_intelligence_v6 import iso
+        from v7_forward_shadow import tick
+        now=AT+65
+        with tempfile.TemporaryDirectory() as root:
+            root=Path(root)
+            (root/'status.json').write_text(json.dumps({'paper':True,'auth_ok':True,'last_update':iso(now)}))
+            with patch('resource_policy.disk_budget',return_value={'telemetry_allowed':True}), \
+                 patch('render_usage_guard.read_usage',return_value={'policy':'NORMAL'}), \
+                 patch('ai_training_worker.release_history_cache') as advice:
+                self.assertTrue(HEAVY_WORK_LOCK.acquire(False))
+                try:
+                    r=tick(root,now=now,paper=True)
+                    self.assertEqual(r.get('reason'),'HEAVY_WORK_IN_PROGRESS')
+                    advice.assert_not_called()
+                finally:
+                    HEAVY_WORK_LOCK.release()
