@@ -85,3 +85,7 @@ Repooppsettet er verifisert på `codex/cloud-paper-sim-dev`. Arbeidsområdet må
 
 ### 2026-12-08 — report reliability follow-up
 - PR 128 merged after 766 tests, 12 browser regressions, ten CI workflows and clean Codex review. Corrected indexed order lookup, server elapsed time, cooperative 780-second build deadline and normal download fallback. Deadline is cooperative, not a guarantee of hard wall-clock termination during a blocked external call. Verify actual running revision, real seven-day report completion and destination; no claim of direct cloud report upload. Existing safety, history and backup policy unchanged.
+
+
+### 2026-12-08 — Codex environment verification follow-up
+- The published environment's execution remains unverified. [PR 57 smoke-check response](https://github.com/aikongen2026/Trading-remote/pull/57#issuecomment-7530662829) confirms the GitHub connector responds but rejected execution due to usage limits. A successful prior PR 128 review does not establish code-execution capability. Do not repeat identical requests while the limit persists or bypass it. Recheck with a read-only isolated smoke test when included capacity is available; do not start the trading engine, expose secrets, access brokers or deploy as part of environment verification.
