@@ -89,3 +89,7 @@ Repooppsettet er verifisert på `codex/cloud-paper-sim-dev`. Arbeidsområdet må
 
 ### 2026-12-08 — Codex environment verification follow-up
 - The published environment's execution remains unverified. [PR 57 smoke-check response](https://github.com/aikongen2026/Trading-remote/pull/57#issuecomment-7530662829) confirms the GitHub connector responds but rejected execution due to usage limits. A successful prior PR 128 review does not establish code-execution capability. Do not repeat identical requests while the limit persists or bypass it. Recheck with a read-only isolated smoke test when included capacity is available; do not start the trading engine, expose secrets, access brokers or deploy as part of environment verification.
+
+
+### 2026-12-08 — report ZIP bottleneck and cloud transfer
+- PR 130 deployed at 4453e4d: faster lossless compression and indexed cursor reads, 768 tests and seven initial premerge / three postmerge checks. Fresh live seven-day export initiated, completion not yet observed. Codex review limited by quota. PR 131 manual encrypted delivery remains isolated from production; six targeted regression tests, 774 total offline tests, safety test and seven CI workflows passed after correcting syntax errors. Verify actual production report delivery and preserve active work; no direct dashboard dispatch, verified remote cloud report or recovery yet. No risk/history changes.

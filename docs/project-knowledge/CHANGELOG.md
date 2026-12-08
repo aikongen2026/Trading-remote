@@ -77,3 +77,6 @@ Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og veri
 | 2026-12-08 | [128](https://github.com/aikongen2026/Trading-remote/pull/128) | Indexed report identity lookup, cooperative timeout, authoritative elapsed time and browser download fallback; 766 unit tests, 12 browser regressions, ten premerge workflows and clean Codex review. Merged 91755f2; deployment initiated, full report delivery unverified. |
 
 | 2026-12-08 | [57 — Codex smoke check](https://github.com/aikongen2026/Trading-remote/pull/57#issuecomment-7530662829) | Verified GitHub task routing and connector response; cloud execution rejected by usage limit. Prior PR 128 review confirmed separately. Documentation-only handoff; no runtime changes, no test-execution claim. |
+
+| 2026-12-08 | [130](https://github.com/aikongen2026/Trading-remote/pull/130) | Faster lossless ZIP and indexed SQLite cursor reads; 768 offline tests, seven initial premerge / three postmerge workflows passed; 4453e4d live at 20:53:44 UTC, PAPER/SIM confirmed. Full live delivery pending; Codex usage-limit rejection. |
+| 2026-12-08 | [131](https://github.com/aikongen2026/Trading-remote/pull/131) | Signed manual encrypted analysis delivery; six targeted tests, 774 offline tests, safety and seven workflows passed on bd1e499. Unmerged to protect active production export; no live cloud transfer verified. |
