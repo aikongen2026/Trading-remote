@@ -35,7 +35,7 @@ class AnalysisRelayTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.job_id = "synthetic-report-job"
         self.state = {"id":self.job_id,"phase":"ready","days":7,"size_bytes":len(self.payload),
-                      "sha256":hashlib.sha256(self.payload).hexdigest(),"elapsed_seconds":1}
+                      "sha256":hashlib.sha256(self.payload).hexdigest(),"elapsed_seconds":1,"paper":True}
         self.jobs = Mock()
         self.jobs.status.side_effect = lambda *args: dict(self.state)
         self.jobs.start.return_value = (dict(self.state),200)
@@ -88,6 +88,8 @@ class AnalysisRelayTests(unittest.TestCase):
         self.root.joinpath("encrypted.trbk").write_bytes(cipher)
         decrypt_file(self.root/"encrypted.trbk",self.root/"restored.zip",self.root/"private.pem")
         self.assertEqual(self.root.joinpath("restored.zip").read_bytes(),self.payload)
+        from scripts.restore_encrypted_archive import verify_analysis_zip
+        self.assertEqual(verify_analysis_zip(self.root/"restored.zip")["state"],"ANALYSIS_ZIP_VERIFIED")
         digest=hashlib.sha256(cipher).hexdigest()
         receipt={"job_id":self.job_id,"bytes":len(cipher),"sha256":digest,
                  "name":"Tradingbot_AI_ANALYSE_7d_20261208T210000Z_"+digest[:12]+".trbk",
@@ -99,6 +101,23 @@ class AnalysisRelayTests(unittest.TestCase):
         self.assertEqual(self.client.get(self.prefix+"download?job="+self.job_id,headers=self.headers).status_code,409)
         self.assertEqual(self.start().status_code,409)
         self.assertEqual(self.backup.sent_reserved_bytes,len(cipher))
+
+    def test_partial_transfer_is_not_retried_automatically(self):
+        self.assertEqual(self.start().status_code,200)
+        r=self.client.get(self.prefix+"download?job="+self.job_id,headers=self.headers,buffered=False)
+        self.assertEqual(r.status_code,200)
+        r.close()
+        self.assertEqual(self.client.get(self.prefix+"download?job="+self.job_id,headers=self.headers).status_code,409)
+        self.assertEqual(self.start().status_code,409)
+        self.assertGreater(self.backup.sent_reserved_bytes,0)
+
+    def test_missing_key_and_unverified_ready_report_fail_closed(self):
+        with patch.dict("os.environ",{"TRADINGBOT_ARCHIVE_RECOVERY_PUBLIC_KEY":""}):
+            self.assertEqual(self.start().status_code,429)
+        self.jobs.start.assert_not_called()
+        self.state["paper"]=False
+        self.jobs.start.return_value=(dict(self.state),200)
+        self.assertEqual(self.start().status_code,403)
 
     def test_budget_denial_does_not_download_or_consume_attempt(self):
         self.assertEqual(self.start().status_code,200)
