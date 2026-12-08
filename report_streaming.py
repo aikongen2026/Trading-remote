@@ -107,9 +107,23 @@ class DiskRows:
         return sql, (self.name, *self.params)
 
     def __iter__(self):
-        # Sort and filter narrow row IDs, never large JSON payloads. SQLite's
-        # temporary sorter can otherwise allocate wide-record buffers even
-        # with temp_store=FILE and a small page cache.
+        # A covering order/time index lets SQLite stream payloads directly.
+        # Only use the narrow ID sorter when the query plan requires temporary
+        # sorting; otherwise avoid hundreds of thousands of Python SQL calls.
+        direct_sql, direct_params = self._select("payload")
+        plan = self.store.db.execute("EXPLAIN QUERY PLAN " + direct_sql, direct_params).fetchall()
+        if plan and not any("TEMP B-TREE" in str(row[-1]).upper() for row in plan):
+            cursor = self.store.db.execute(direct_sql, direct_params)
+            try:
+                for index, (raw,) in enumerate(cursor):
+                    if index % 1000 == 0:
+                        self.store.check_resources()
+                    row = decoded(raw)
+                    yield self.transform(row) if self.transform else row
+            finally:
+                cursor.close()
+            return
+        # Preserve the memory-bounded narrow ID sort for arbitrary ordering.
         sql, params = self._select("seq")
         cursor = self.store.db.execute(sql, params)
         payload_cursor = self.store.db.cursor()

@@ -1336,6 +1336,7 @@ def _build_ai_analysis_export(days, state_dir, bot_version, api=None, *, output=
     ai_manifest = dict(manifest)
     ai_manifest["export_schema"] = "tradingbot-ai-audit-v3"
     ai_manifest["single_upload_file"] = True
+    ai_manifest["compression"] = "deflate-fast"
     ai_manifest["inside_zip"] = ["AI_ANALYSE.json"]
     ai_manifest["build_id"] = status.get("build_id")
     ai_manifest["server_started_at_utc"] = status.get("server_started_at_utc")
@@ -1345,7 +1346,9 @@ def _build_ai_analysis_export(days, state_dir, bot_version, api=None, *, output=
     payload["meta"] = ai_manifest
     out = output if output is not None else io.BytesIO()
     store.stage("ZIP_WRITING")
-    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    # Ordinary ZIP/DEFLATE remains lossless. Prefer the fastest compression
+    # level on the shared low-CPU trading service; do not omit any evidence.
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
         _write_json_member(zf, "AI_ANALYSE.json", payload)
     return (out.getvalue() if output is None else out), ai_manifest
 
