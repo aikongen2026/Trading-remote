@@ -3209,10 +3209,10 @@ def api_export():
             return jsonify(ok=False, error=memory['error'], memory=memory), 503
         print('ANALYSIS_EXPORT_LEGACY_START ' + json.dumps({'days': days, 'memory': memory_snapshot()}), flush=True)
         from trade_export import build_ai_analysis_export_file
-        from analysis_jobs import MAX_BUILD_SECONDS
+        from analysis_jobs import report_build_budget
         from report_streaming import report_deadline
         import time
-        with report_deadline(time.monotonic() + MAX_BUILD_SECONDS):
+        with report_deadline(time.monotonic() + report_build_budget(days)):
             export_file, manifest = build_ai_analysis_export_file(days, STATE_DIR, BOT_VERSION)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         filename = f"TradingBot_AI_ANALYSE_{days}d_{stamp}UTC.zip"

@@ -71,9 +71,11 @@ def _sanitize(obj: Any) -> Any:
         for k, v in obj.items():
             key = str(k)
             low = key.lower()
-            if low in SENSITIVE_KEYS or any(x in low for x in ("api_secret", "secret_key", "api-key-secret")):
+            if low in SENSITIVE_KEYS or "api_secret" in low or "secret_key" in low or "api-key-secret" in low:
                 continue
-            out[key] = _sanitize(v)
+            # Scalar values need no recursive function call. Nested values
+            # keep exactly the same recursive redaction and tuple/list rules.
+            out[key] = _sanitize(v) if isinstance(v, (dict, list, tuple)) else v
         return out
     if isinstance(obj, (list, tuple)):
         return [_sanitize(x) for x in obj]
@@ -508,7 +510,7 @@ def _json_chunks(value: Any):
         for key, item in value.items():
             key = str(key)
             low = key.lower()
-            if low in SENSITIVE_KEYS or any(x in low for x in ("api_secret", "secret_key", "api-key-secret")):
+            if low in SENSITIVE_KEYS or "api_secret" in low or "secret_key" in low or "api-key-secret" in low:
                 continue
             yield separator
             yield json.dumps(key, ensure_ascii=False)

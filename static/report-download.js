@@ -165,7 +165,9 @@
       const stage=stages[job.stage] || 'Bygger rapport';
       const rows=Number.isFinite(job.rows_processed) ? ' · ' + job.rows_processed.toLocaleString('nb-NO') + ' bearbeidede poster' : '';
       message('Bygger rapport for ' + job.days + ' dager: ' + stage + rows + ' · ' +
-        (Number.isFinite(job.elapsed_seconds) ? job.elapsed_seconds + ' sekunder' : 'tid ikke tilgjengelig') + '. Filen lagres når den er klar.');
+        (Number.isFinite(job.elapsed_seconds) ? job.elapsed_seconds + ' sekunder' : 'tid ikke tilgjengelig') +
+        (Number.isFinite(job.build_budget_seconds) ? ' (maks ' + job.build_budget_seconds + ' sekunder)' : '') +
+        '. Filen lagres når den er klar.');
       await new Promise(resolve => setTimeout(resolve, 2500));
       job = await jsonRequest('/api/analysis/status?job=' + encodeURIComponent(job.id));
     }
