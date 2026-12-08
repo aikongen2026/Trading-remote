@@ -277,6 +277,35 @@ class AnalysisJobTests(unittest.TestCase):
         self.assertFalse(self.heavy_lock.locked())
         self.assertEqual(self.manager.begin_download(status["id"]), (None, "report_not_ready"))
 
+    def test_period_budget_is_bounded_and_short_report_limit_is_unchanged(self):
+        self.assertEqual(jobs.report_build_budget(1), 780)
+        self.assertEqual(jobs.report_build_budget(7), 780)
+        self.assertEqual(jobs.report_build_budget(14), 1095)
+        self.assertEqual(jobs.report_build_budget(30), 1800)
+        for days in (0, 31, True, "30"):
+            with self.assertRaises(ValueError):
+                jobs.report_build_budget(days)
+
+    def test_long_report_exposes_and_uses_its_selected_budget(self):
+        entered = threading.Event()
+        observed = []
+        def builder(*args):
+            from report_streaming import _DEADLINE
+            observed.append(_DEADLINE.get() - time.monotonic())
+            entered.set()
+            self.release.wait(2)
+            return self.make_file(*args)
+        self.builder.side_effect = builder
+        state, code = self.start(30)
+        self.assertEqual(code, 202)
+        self.assertTrue(entered.wait(1))
+        current = self.manager.status(state["id"])
+        self.assertEqual(current["build_budget_seconds"], 1800)
+        self.assertGreater(observed[0], 1795)
+        self.assertLessEqual(observed[0], 1800)
+        self.release.set()
+        self.assertEqual(self.terminal()["phase"], "ready")
+
     def test_invalid_days_never_allocate_or_start(self):
         for value in (True, False, "3", None, 0, 31, -5, 3.0, [], {}):
             result, code = self.start(value)
