@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Fit the existing V7 research models from a locally prepared private sample bundle.
+"""Fit existing V7 research cohorts from a prepared private sample bundle.
 
-Offline only. The source reports and derived coefficients must remain private.
-This does not import a model into the live worker or establish prospective readiness.
+The standalone CLI is offline. The same bounded fitter is also used by the
+guarded V7 worker for private historical research, never order authority.
+Keep source reports and derived coefficients private.
 """
 import argparse
 import hashlib
@@ -47,10 +48,15 @@ def numeric(value, limit):
 
 def load_bundle(path, expected_sha256):
     """Validate a single prepared bundle; never join overlapping bundles here."""
-    if not isinstance(expected_sha256, str) or not HASH.fullmatch(expected_sha256):
-        raise ValueError("expected_sha256_required")
     with Path(path).open("rb") as src:
         raw = src.read(MAX_BYTES + 1)
+    return parse_bundle(raw, expected_sha256)
+
+
+def parse_bundle(raw, expected_sha256):
+    """Validate the exact bytes already read by the private intake."""
+    if not isinstance(expected_sha256, str) or not HASH.fullmatch(expected_sha256):
+        raise ValueError("expected_sha256_required")
     if len(raw) > MAX_BYTES:
         raise ValueError("bundle_too_large")
     if hashlib.sha256(raw).hexdigest() != expected_sha256:
@@ -95,10 +101,12 @@ def load_bundle(path, expected_sha256):
     return data
 
 
-def fit_bundle(data, digest):
+def fit_bundle(data, digest, *, memory_ok=lambda: True):
     """Use the existing fixed optimizer, chronology, embargo and cost stress."""
     result = {}
     for key, (features, target, cohort) in COHORTS.items():
+        if not memory_ok():
+            raise RuntimeError("ai_memory_deferred")
         model = fit(data["records"][key], features, target)
         model.update(cohort=cohort, order_authority=False, auto_promotion=False,
                      activation_ready=False)
