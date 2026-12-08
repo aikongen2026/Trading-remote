@@ -93,3 +93,7 @@ Repooppsettet er verifisert på `codex/cloud-paper-sim-dev`. Arbeidsområdet må
 
 ### 2026-12-08 — report ZIP bottleneck and cloud transfer
 - PR 130 deployed at 4453e4d: faster lossless compression and indexed cursor reads, 768 tests and seven initial premerge / three postmerge checks. Fresh live seven-day export initiated, completion not yet observed. Codex review limited by quota. PR 131 manual encrypted delivery remains isolated from production; six targeted regression tests, 774 total offline tests, safety test and seven CI workflows passed after correcting syntax errors. Verify actual production report delivery and preserve active work; no direct dashboard dispatch, verified remote cloud report or recovery yet. No risk/history changes.
+
+
+### 2026-12-08 — report acceptance update
+- PR 130: seven-day production report built and independently listed in OneDrive with matching server byte count. Byte-for-byte remote readback, ZIP integrity, complete coverage, 30-day completion, and V7 training remain unverified. Existing PR 131 relay is not a direct server-to-OneDrive transport; authenticated Graph/rclone connection and companion manifest remain follow-up requirements. No duplicate export or production change in this acceptance check.
