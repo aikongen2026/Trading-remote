@@ -187,13 +187,32 @@ async function testLocalDiskWriteFailureCancelsNetworkAndRemovesPartialFile() {
   assert.ok(!h.messages.some(text=>text.startsWith('Lagret:')));
 }
 
-async function testFolderPermissionDenialAvoidsWastedServerReport() {
+async function testFolderPermissionDenialUsesOrdinaryDownloadWithoutWritingFolder() {
   const state=folderDouble({permission:'denied'});
-  const h=await harness({folder:state.folder});
+  const h=await harness({folder:state.folder,fetch:async url=>{
+    assert.equal(url,'/api/analysis/start');return json(ready());
+  }});
   await h.window.chooseReportFolder();await h.window.downloadAnalysis();
   assert.ok(state.calls.includes('requestPermission'));
-  assert.equal(h.requests.filter(r=>r.url==='/api/analysis/start').length,0);
-  assert.match(h.messages.at(-1),/Tilgang til valgt mappe mangler/);
+  assert.equal(h.requests.filter(r=>r.url==='/api/analysis/start').length,1);
+  assert.equal(state.created,false);
+  assert.equal(state.writes.length,0);
+  assert.equal(h.links.length,1);
+  assert.match(h.messages.at(-1),/nedlastingen er startet/);
+}
+
+async function testServerElapsedTimeSurvivesReload() {
+  const h=await harness({savedJob:'existing',fetch:async url=>{
+    assert.equal(url,'/api/analysis/status?job=existing');
+    return json(ready({id:'existing'}));
+  }});
+  // Reload starts from the stored job rather than starting another report.
+  const h2=await harness({fetch:async url=>url==='/api/analysis/start'?
+    json({phase:'building',id:'elapsed-job',days:3,elapsed_seconds:125,stage:'DECISION_JOURNAL'},202):
+    json(ready({id:'elapsed-job'}))});
+  await h2.window.downloadAnalysis();
+  assert.ok(h2.messages.some(text=>/125 sekunder/.test(text)));
+  assert.equal(h.links.length,1);
 }
 
 async function testReloadResumesExistingJobWithoutStartingAnotherReport() {
@@ -221,7 +240,7 @@ async function testUnsupportedPickerKeepsOrdinaryDownloadAvailable() {
     testMemoryDenialAndFailedBuildNeverDownloadOrClaimSaved,testAuthFailureIsExplainedAndDoesNotStartDownload,
     testLocalFolderStreamsWithBackpressureAndOnlyClaimsLocalSave,testInterruptedOrShortDownloadAbortsAndDeletesOnlyPartialOutput,
     testExistingOutputIsNeverOverwrittenOrDeleted,testWritableCreationFailureCleansNewEmptyFile,
-    testLocalDiskWriteFailureCancelsNetworkAndRemovesPartialFile,testFolderPermissionDenialAvoidsWastedServerReport,
+    testLocalDiskWriteFailureCancelsNetworkAndRemovesPartialFile,testFolderPermissionDenialUsesOrdinaryDownloadWithoutWritingFolder,testServerElapsedTimeSurvivesReload,
     testReloadResumesExistingJobWithoutStartingAnotherReport,testUnsupportedPickerKeepsOrdinaryDownloadAvailable];
   for(const test of tests){await test();console.log('PASS '+test.name)}
   console.log(tests.length+' report download regressions passed.');

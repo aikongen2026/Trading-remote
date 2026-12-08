@@ -239,3 +239,66 @@ class UploadConfirmationTests(unittest.TestCase):
                 self.assertEqual(status['last_transfer']['state'],'UPLOAD_RESPONSE_CONFIRMED')
                 self.assertFalse(status['remote_readback_verified'])
                 self.assertFalse(status['retention_deletion_authorized'])
+
+
+class ArchiveSchedulingTests(unittest.TestCase):
+    def test_existing_workflow_has_three_off_peak_safe_windows(self):
+        from datetime import datetime, timedelta, timezone
+        from zoneinfo import ZoneInfo
+        from evidence_backup_jobs import _backup_conflicts_with_us_stock_session
+        import re
+        workflow = (Path(__file__).resolve().parents[1] /
+                    ".github/workflows/automatic-onedrive-archive.yml").read_text()
+        schedules = re.findall(r"^\s+- cron: '([0-9, ]+ \* \* \*)'$", workflow, re.M)
+        slots = set()
+        for schedule in schedules:
+            minute, hours, *_ = schedule.split()
+            for hour in hours.split(","):
+                slots.add((int(hour), int(minute)))
+        self.assertGreaterEqual(len(slots), 3)
+        self.assertIn("group: tradingbot-encrypted-archive", workflow)
+        self.assertIn("cancel-in-progress: false", workflow)
+        with patch.dict("os.environ", {"RENDER": "true"}):
+            for month, day in ((1, 12), (7, 13)):
+                for hour, minute in slots:
+                    start = datetime(2026, month, day, hour, minute, tzinfo=timezone.utc)
+                    self.assertFalse(_backup_conflicts_with_us_stock_session(start))
+                    self.assertFalse(_backup_conflicts_with_us_stock_session(start + timedelta(minutes=38)))
+                    self.assertNotEqual(minute, 0)
+
+    def test_session_deferral_is_not_a_successful_backup(self):
+        from scripts import automatic_onedrive_archive as runner
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as d:
+            summary = Path(d) / "summary"
+            response = Mock(status_code=429)
+            response.json.return_value = {"error": "backup_deferred_equity_session"}
+            with patch.dict("os.environ", {"GITHUB_EVENT_NAME": "schedule",
+                    "ONEDRIVE_REQUEST_URL": "synthetic",
+                    "GITHUB_STEP_SUMMARY": str(summary)}), \
+                 patch.object(runner, "handshake", return_value={"equity_session_blocked": True}), \
+                 patch.object(runner, "call", return_value=response) as call, \
+                 patch.object(runner, "upload") as upload:
+                self.assertNotEqual(runner.main(), 0)
+                call.assert_called_once_with("POST", "start", json={})
+                upload.assert_not_called()
+                self.assertIn("DEFERRED", summary.read_text())
+                self.assertIn("backup_deferred_equity_session", summary.read_text())
+
+    def test_interval_skip_has_explicit_non_upload_summary(self):
+        from scripts import automatic_onedrive_archive as runner
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as d:
+            summary = Path(d) / "summary"
+            response = Mock(status_code=429)
+            response.json.return_value = {"error": "archive_interval"}
+            with patch.dict("os.environ", {"GITHUB_EVENT_NAME": "schedule",
+                    "ONEDRIVE_REQUEST_URL": "synthetic",
+                    "GITHUB_STEP_SUMMARY": str(summary)}), \
+                 patch.object(runner, "handshake", return_value={}), \
+                 patch.object(runner, "call", return_value=response), \
+                 patch.object(runner, "upload") as upload:
+                self.assertEqual(runner.main(), 0)
+                upload.assert_not_called()
+                self.assertIn("NO_NEW_UPLOAD", summary.read_text())
+                self.assertIn("archive_interval", summary.read_text())

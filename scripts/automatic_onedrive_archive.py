@@ -175,16 +175,59 @@ def recovery_probe(link):
     # A small fixture is not a real backup receipt. Never authorize deletion.
     return state
 
+# Expected throttle decisions are not successful new uploads. Never print
+# arbitrary provider error text or mark a blocked transfer as successful.
+NO_UPLOAD_REASONS=frozenset(("archive_interval","archive_attempt_cooldown"))
+DEFER_REASONS=NO_UPLOAD_REASONS | frozenset((
+    "backup_deferred_equity_session","owner_recovery_key_not_configured",
+    "other_archive_in_progress","render_bandwidth_budget_low",
+    "heavy_work_in_progress","manual_archive_memory_low",
+    "manual_archive_engine_busy","manual_archive_status_unavailable",
+    "manual_archive_health_changed","paper_only_required",
+))
+def write_summary(state,reason=""):
+    path=os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    try:
+        with open(path,"a",encoding="utf-8") as out:
+            out.write("## Encrypted OneDrive archive\n\n")
+            out.write("Outcome: **"+state+"**\n\n")
+            if reason:
+                out.write("Reason: `"+reason+"`\n\n")
+            out.write("Remote readback and authenticated recovery are not verified by this job.\n")
+    except OSError:
+        print("::warning::Archive summary unavailable",flush=True)
+
+def handle_deferral(response):
+    try:
+        body=response.json()
+        reason=body.get("error") if isinstance(body,dict) else None
+    except (ValueError,TypeError):
+        reason=None
+    if not isinstance(reason,str) or reason not in DEFER_REASONS:
+        reason="unclassified_deferral"
+    if reason in NO_UPLOAD_REASONS:
+        print("ARCHIVE_RELAY_NO_NEW_UPLOAD "+reason,flush=True)
+        write_summary("NO_NEW_UPLOAD",reason)
+        return 0
+    print("ARCHIVE_RELAY_DEFERRED "+reason,flush=True)
+    print("::warning::No archive uploaded; existing safety admission deferred the transfer",flush=True)
+    write_summary("DEFERRED",reason)
+    return 1
+
 def main():
     link=os.environ.get('ONEDRIVE_REQUEST_URL','').strip()
     if not link: raise ValueError('file_request_missing')
     state=handshake()
     # Never start another large export merely because code was updated.
     if os.getenv('GITHUB_EVENT_NAME')=='push':
-        return 0 if recovery_probe(link) in CONFIRMED_STATES else 1
+        probe_state=recovery_probe(link)
+        write_summary("PROBE_CONFIRMED" if probe_state in CONFIRMED_STATES else "PROBE_UNCERTAIN")
+        return 0 if probe_state in CONFIRMED_STATES else 1
     r=call('POST','start',json={})
     if r.status_code==429:
-        print('ARCHIVE_RELAY_DEFERRED '+str(r.json().get('error','budget')),flush=True);return 0
+        return handle_deferral(r)
     safe_http_error('start',r);status=r.json();job=status['id']
     deadline=time.monotonic()+900
     while status['phase']=='building' and time.monotonic()<deadline:
@@ -192,7 +235,9 @@ def main():
         r=call('GET','status');safe_http_error('poll',r);status=r.json()
         if status.get('id')!=job: raise ValueError('job_changed')
     if status['phase']!='ready':
-        print('ARCHIVE_RELAY_NOT_READY '+str(status.get('error','timeout')),flush=True);return 1
+        print('ARCHIVE_RELAY_NOT_READY',flush=True)
+        write_summary("ARCHIVE_NOT_READY")
+        return 1
     with tempfile.TemporaryDirectory() as tmp:
         path=Path(tmp)/'pending.trbk';digest=hashlib.sha256();size=0
         with call('GET','download',stream=True) as r:
@@ -214,6 +259,7 @@ def main():
         r=call('POST','receipt',json={'name':name,'sha256':digest.hexdigest(),'bytes':size,'job_id':job,'state':state})
         safe_http_error('receipt',r)
         print('ARCHIVE_RELAY '+state+' '+name+' bytes='+str(size),flush=True)
+        write_summary(state if state in CONFIRMED_STATES else "UPLOAD_UNCERTAIN")
         return 0 if state in CONFIRMED_STATES else 1
 
 if __name__=='__main__':

@@ -1,7 +1,9 @@
 name: Automatic encrypted OneDrive archive
 on:
   schedule:
-    - cron: '15 1 * * *'
+    # Retry opportunities in the same overnight window; admission and
+    # cooldowns still prevent overlapping or duplicate heavy exports.
+    - cron: '37 1,3,5 * * *'
   workflow_dispatch:
   push:
     branches: [main]
