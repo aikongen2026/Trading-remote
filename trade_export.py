@@ -75,7 +75,7 @@ def _sanitize(obj: Any) -> Any:
                 continue
             out[key] = _sanitize(v)
         return out
-    if isinstance(obj, list):
+    if isinstance(obj, (list, tuple)):
         return [_sanitize(x) for x in obj]
     return obj
 
@@ -512,7 +512,17 @@ def _json_chunks(value: Any):
             yield from _json_chunks(item)
             separator = ","
         yield "}"
-    elif isinstance(value, (list, tuple, DiskRows)):
+    elif isinstance(value, DiskRows):
+        # DiskRows yields one already size-bounded JSON row. Serialize the
+        # sanitized row once instead of emitting hundreds of tiny fragments.
+        # Never materialize the complete collection or the ZIP in memory.
+        yield "["
+        for index,item in enumerate(value):
+            if index:
+                yield ","
+            yield json.dumps(_sanitize(item),ensure_ascii=False,separators=(",",":"),default=str)
+        yield "]"
+    elif isinstance(value, (list, tuple)):
         yield "["
         for index, item in enumerate(value):
             if index:
@@ -557,6 +567,8 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None, *, store=None
     state = Path(state_dir)
     errors: List[str] = []
 
+    if store:
+        store.stage("BROKER_HISTORY")
     if api is None:
         cfg = trading_bot.load_cfg()
         api = trading_bot.AlpacaRest(cfg)
@@ -610,6 +622,8 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None, *, store=None
 
     api_errors = list(errors)
     portfolio_rows = _portfolio_rows(history)
+    if store:
+        store.stage("DECISION_JOURNAL")
     decisions = (store.add("decisions", journal_rows(state, "decisions", _iso(since), _iso(now), errors)).select(order="stamp,seq")
                  if store else _learning_rows(state, since, now))
     status = _read_json(state / "status.json", {})
@@ -1144,6 +1158,7 @@ def _build_ai_analysis_export(days, state_dir, bot_version, api=None, *, output=
     ledger = data.get("trade_ledger")
     if ledger is None:
         ledger = _trade_ledger(fills)
+    store.stage("TRADE_DIAGNOSTICS")
     # Preserve the historical CSV-derived field types without serializing an
     # intermediate archive or keeping duplicate raw byte buffers in memory.
     decisions = _csv_compatible_rows(decisions, inplace=True)
@@ -1205,8 +1220,11 @@ def _build_ai_analysis_export(days, state_dir, bot_version, api=None, *, output=
             "exit_slippage_vs_decision_bps": round((xp/xdp-1.0)*10000.0, 3) if xp>0 and xdp>0 else None,
         })
         enriched.append(row)
+    store.stage("MARKET_PATHS")
     trade_bars, bar_errors = _fetch_trade_bars(api, enriched, manifest, days, _store=store)
+    store.stage("RUNTIME_AUDIT")
     evidence = runtime_evidence(store, state_dir, manifest.get("range_start_utc"), manifest.get("range_end_utc"))
+    store.stage("TRADE_DIAGNOSTICS")
     path_sources = {}
     for symbol in {str(t.get("symbol") or "").upper() for t in enriched}:
         historical = trade_bars.get(symbol) or []
@@ -1245,6 +1263,7 @@ def _build_ai_analysis_export(days, state_dir, bot_version, api=None, *, output=
     diagnostics["by_entry_version"] = {
         version: _metric_block(enriched.select("version=?", (version,)))
         for version in enriched.distinct("version")}
+    store.stage("SHADOW_HISTORY")
     shadow_rows = store.add("shadow", journal_rows(state_dir, "shadow_signals", manifest.get("range_start_utc"),
                                                   manifest.get("range_end_utc"), manifest["errors"]))
     shadow_summary: Dict[str, Any] = {}
@@ -1264,6 +1283,7 @@ def _build_ai_analysis_export(days, state_dir, bot_version, api=None, *, output=
         else:
             shadow_summary[model] = {"samples": 0, "win_rate_pct": None, "avg_return_bps": None}
     diagnostics["champion_challenger"] = shadow_summary
+    store.stage("BROKER_ARCHIVE")
     archive = broker_evidence(store, state_dir, manifest.get("range_start_utc"), manifest.get("range_end_utc"))
     diagnostics["api_history_complete"] = not bool(manifest.get("api_errors", manifest.get("errors")))
     diagnostics["evidence_read_complete"] = not bool(manifest.get("errors") or evidence["errors"] or archive.get("warning"))
@@ -1313,6 +1333,7 @@ def _build_ai_analysis_export(days, state_dir, bot_version, api=None, *, output=
                                     "minimum_headroom_mib": 64, "partial_report_on_resource_pressure": False}
     payload["meta"] = ai_manifest
     out = output if output is not None else io.BytesIO()
+    store.stage("ZIP_WRITING")
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         _write_json_member(zf, "AI_ANALYSE.json", payload)
     return (out.getvalue() if output is None else out), ai_manifest

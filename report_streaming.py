@@ -14,12 +14,24 @@ import shutil
 import sqlite3
 import tempfile
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import closing,contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 
 
 MAX_ROW_CHARACTERS = 2 * 1024 * 1024  # at most 8 MiB encoded UTF-8
+_PROGRESS = ContextVar("report_progress",default=None)
+
+
+@contextmanager
+def progress_reporting(callback):
+    """Only the current report worker receives bounded aggregate progress."""
+    token=_PROGRESS.set(callback)
+    try:
+        yield
+    finally:
+        _PROGRESS.reset(token)
 
 
 def decoded(raw):
@@ -204,6 +216,8 @@ class ReportStore:
         self.db.execute("CREATE INDEX fifo_symbol ON fifo_lots(symbol,seq)")
         self.db.execute("CREATE TABLE fill_ids(identity TEXT PRIMARY KEY)")
         self.inserted = 0
+        self.stage_name = 'PREPARING'
+        self.progress = _PROGRESS.get()
 
     def __enter__(self):
         return self
@@ -216,6 +230,14 @@ class ReportStore:
             self.db.close()
         finally:
             self.directory.cleanup()
+
+    def stage(self,name):
+        self.stage_name=name
+        self._notify_progress()
+
+    def _notify_progress(self):
+        if self.progress is not None:
+            self.progress(self.stage_name,self.inserted)
 
     def check_resources(self):
         # Jobs fail cleanly before exhausting the shared service. No partial
@@ -232,6 +254,7 @@ class ReportStore:
                 raise RuntimeError(reason if reason.startswith(("REPORT_", "MEMORY_STATUS_UNAVAILABLE")) else "REPORT_MEMORY_PRESSURE")
         if shutil.disk_usage(self.directory.name).free < 64 * 1024 * 1024:
             raise RuntimeError("REPORT_TEMPORARY_SPACE_LOW")
+        self._notify_progress()
 
     def rows(self, name):
         return DiskRows(self, name)
@@ -241,6 +264,7 @@ class ReportStore:
         for row in rows:
             result.append(row)
         self.db.commit()
+        self._notify_progress()
         return result
 
     def append(self, name, row, *, identity=None, replace=False):

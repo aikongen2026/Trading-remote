@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import secrets
 import shutil
 import tempfile
@@ -25,8 +26,10 @@ class AnalysisJobs:
         self.job = None
 
     def _discard(self):
-        if self.job and self.job.get('handle'):
-            self.job['handle'].close()
+        if self.job:
+            for key in ('download_handle','handle'):
+                if self.job.get(key):
+                    self.job[key].close()
         self.job = None
 
     def _expire(self):
@@ -40,7 +43,7 @@ class AnalysisJobs:
         job = self.job
         return {key: job.get(key) for key in (
             'id', 'days', 'phase', 'started_utc', 'filename', 'size_bytes',
-            'sha256', 'error', 'memory_before', 'memory_after')}
+            'sha256', 'error', 'memory_before', 'memory_after','stage','rows_processed')}
 
     def status(self, job_id=None):
         with self.lock:
@@ -82,6 +85,7 @@ class AnalysisJobs:
                     'started_utc': datetime.now(timezone.utc).isoformat(),
                     'filename': f'TradingBot_AI_ANALYSE_{days}d_{stamp}UTC.zip',
                     'memory_before': memory_snapshot(), 'error': '',
+                    'stage':'PREPARING','rows_processed':0,
                 }
                 worker = threading.Thread(target=self._build,
                     args=(job_id, days, state_dir, version), name='analysis-export', daemon=True)
@@ -92,13 +96,27 @@ class AnalysisJobs:
                 self._discard()
                 raise
 
+    def _progress(self,job_id,stage,rows):
+        with self.lock:
+            if not self.job or self.job['id']!=job_id or self.job['phase']!='building':
+                return
+            changed=self.job.get('stage')!=stage
+            self.job.update(stage=stage,rows_processed=rows)
+        if changed:
+            print('ANALYSIS_EXPORT_PROGRESS '+json.dumps({'stage':stage,'rows_processed':rows}),flush=True)
+
     def _build(self, job_id, days, state_dir, version):
         handle = None
         started = time.monotonic()
         try:
             print('ANALYSIS_EXPORT_START ' + json.dumps({'days': days, 'memory': memory_snapshot()}), flush=True)
             from trade_export import build_ai_analysis_export_file
-            handle, manifest = build_ai_analysis_export_file(days, state_dir, version)
+            from report_streaming import progress_reporting
+            with progress_reporting(lambda stage,rows:self._progress(job_id,stage,rows)):
+                handle, manifest = build_ai_analysis_export_file(days, state_dir, version)
+            with self.lock:
+                rows=self.job.get('rows_processed',0) if self.job and self.job['id']==job_id else 0
+            self._progress(job_id,'VERIFYING',rows)
             digest = hashlib.sha256()
             size = 0
             while chunk := handle.read(256 * 1024):
@@ -109,7 +127,7 @@ class AnalysisJobs:
                 if not self.job or self.job['id'] != job_id:
                     handle.close()
                     return
-                self.job.update(phase='ready', handle=handle, size_bytes=size,
+                self.job.update(phase='ready', stage='READY', handle=handle, size_bytes=size,
                     sha256=digest.hexdigest(), schema=manifest.get('export_schema', ''),
                     finished=time.monotonic(), memory_after=memory_snapshot())
                 handle = None  # the job owns the descriptor until download/expiry
@@ -138,14 +156,33 @@ class AnalysisJobs:
                 return None, 'report_expired'
             if self.job['phase'] != 'ready':
                 return None, 'report_not_ready'
-            self.job['phase'] = 'downloading'
-            self.job['handle'].seek(0)
-            return dict(self.job), ''
+            # The WSGI response owns a duplicate descriptor, not the cached
+            # archive. Aborted network/local writes can retry the same ZIP
+            # within the original fixed TTL; no new file or concurrent stream.
+            fd=None
+            try:
+                fd=os.dup(self.job['handle'].fileno())
+                os.lseek(fd,0,os.SEEK_SET)
+                download=os.fdopen(fd,'rb',buffering=0)
+                fd=None
+            except OSError:
+                if fd is not None:
+                    os.close(fd)
+                return None,'report_download_failed'
+            self.job.update(phase='downloading',download_handle=download)
+            return {**self.job,'handle':download}, ''
 
-    def finish_download(self, job_id):
+    def finish_download(self, job_id, handle=None):
         with self.lock:
-            if self.job and self.job['id'] == job_id:
-                self._discard()
+            if self.job and self.job['id']==job_id and self.job['phase']=='downloading':
+                current=self.job.get('download_handle')
+                if handle is not None and current is not handle:
+                    return
+                if current is not None:
+                    current.close()
+                self.job.pop('download_handle',None)
+                self.job['phase']='ready'
+                self._expire()
 
 
 ANALYSIS_JOBS = AnalysisJobs()
