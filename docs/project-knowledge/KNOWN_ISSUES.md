@@ -106,3 +106,7 @@ Repooppsettet er verifisert på `codex/cloud-paper-sim-dev`. Arbeidsområdet må
 
 ### 2026-12-08 — PR 133 runtime intake acceptance update
 Historical staged-package fitting is now implemented, deployed and observed through the existing worker on main 59d81bf. Do not repeat the completed ingestion or infer that research fits are deployed entry/exit models. The operational validation/promotion, raw-journal integration, crypto path coverage, direct OneDrive server ingestion and complete prospective evidence remain separate incomplete items. The 30-day report timeout and direct cloud delivery remain separate work. No change to market session or risk gates. Independent Codex review was unavailable due to the previously observed usage limit; no new paid capacity used.
+
+
+### 2026-12-09 — PR 134 — full crypto catalog research release
+PR 134 is merged and deployed on 64a91f9, 780 unit tests, safety test, 10 exact-head workflow successes, three postmerge successes. Direct provider quote access and existing trading-engine health verified; the first expanded worker scan and new crypto fills remain unverified. A pending frozen research window intentionally survives a restart until settlement; distinguish the provider catalog from scanned and eligible counts. Intermittent Loki HTTP 503 recovered during the verification without service restart. No risk changes, model promotion, or order injection. Keep legitimate edge gates and existing seven-symbol order authorization.

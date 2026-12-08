@@ -25,3 +25,5 @@ Eksakt PAPER/SIM-endpoint og kontokontroll. Ekstern Alpaca-kobling kan være beg
 
 - PR 107: `world_market_context.py` and `AlpacaRest.delayed_context_bars`: one reserved historical SIP request per existing world refresh when current ETF measurements are lacking. Separate display-only context; original quote/market reaction gates remain unchanged. `IntelligenceEngine.refresh_crypto_context` reuses engine quotes in a separate display cache. Calendar and publication check times are shown explicitly.
 
+
+- PR 134: `crypto_universe_research.py` retains USD frozen policy windows and adds bounded cross-pair catalog context, archived under `crypto_catalog_observed`. Native quote currencies are not converted into USD or ranked by mixed-currency turnover. The dashboard separates trading-stream symbols, catalog and attempted/complete research coverage. No second worker or order client. First full scan may be deferred until a restored pending USD window is settled; process startup is not scan acceptance.
