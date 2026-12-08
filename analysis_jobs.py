@@ -136,7 +136,8 @@ class AnalysisJobs:
                     handle.close()
                     return
                 self.job.update(phase='ready', stage='READY', handle=handle, size_bytes=size,
-                    sha256=digest.hexdigest(), schema=manifest.get('export_schema', ''),\n                    paper=manifest.get('paper') is True,
+                    sha256=digest.hexdigest(), schema=manifest.get('export_schema', ''),
+                    paper=manifest.get('paper') is True,
                     finished=time.monotonic(), memory_after=memory_snapshot())
                 handle = None  # the job owns the descriptor until download/expiry
             print('ANALYSIS_EXPORT_READY ' + json.dumps({'days': days, 'bytes': size,

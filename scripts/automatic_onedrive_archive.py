@@ -237,7 +237,10 @@ def main():
     r=call('POST',prefix+'start',json={"days":days} if days else {})
     if r.status_code==429:
         return handle_deferral(r)
-    safe_http_error('start',r);status=r.json();job=status['id']\n    if days and (not isinstance(job,str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,128}',job) or status.get('days')!=days):\n        raise ValueError('report_job_mismatch')\n    query='?job='+job if days else ''
+    safe_http_error('start',r);status=r.json();job=status['id']
+    if days and (not isinstance(job,str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,128}',job) or status.get('days')!=days):
+        raise ValueError('report_job_mismatch')
+    query='?job='+job if days else ''
     deadline=time.monotonic()+900
     while status['phase']=='building' and time.monotonic()<deadline:
         time.sleep(12)
@@ -267,7 +270,10 @@ def main():
         state=upload(final,link)
         r=call('POST',prefix+'receipt',json={'name':name,'sha256':digest.hexdigest(),'bytes':size,'job_id':job,'state':state})
         safe_http_error('receipt',r)
-        if days:\n            print('ANALYSIS_RELAY '+state,flush=True)\n        else:\n            print('ARCHIVE_RELAY '+state+' '+name+' bytes='+str(size),flush=True)
+        if days:
+            print('ANALYSIS_RELAY '+state,flush=True)
+        else:
+            print('ARCHIVE_RELAY '+state+' '+name+' bytes='+str(size),flush=True)
         write_summary(state if state in CONFIRMED_STATES else "UPLOAD_UNCERTAIN")
         return 0 if state in CONFIRMED_STATES else 1
 
