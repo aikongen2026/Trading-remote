@@ -82,3 +82,5 @@ Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og veri
 | 2026-12-08 | [131](https://github.com/aikongen2026/Trading-remote/pull/131) | Signed manual encrypted analysis delivery; six targeted tests, 774 offline tests, safety and seven workflows passed on bd1e499. Unmerged to protect active production export; no live cloud transfer verified. |
 
 | 2026-12-08 | [130](https://github.com/aikongen2026/Trading-remote/pull/130) | Production seven-day ZIP completed and OneDrive destination listing matched exact server size. Full readback and content verification remain open. No risk or history changes. |
+
+| 2026-12-08 | [133](https://github.com/aikongen2026/Trading-remote/pull/133) | Private offline historical sample fitting adapter reusing existing V7; head f75f1dc, 772 offline tests, safety and seven GitHub checks passed. Open, not deployed. Private evidence kept outside repository; no model promotion, risk or execution changes. |

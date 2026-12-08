@@ -97,3 +97,8 @@ Repooppsettet er verifisert på `codex/cloud-paper-sim-dev`. Arbeidsområdet må
 
 ### 2026-12-08 — report acceptance update
 - PR 130: seven-day production report built and independently listed in OneDrive with matching server byte count. Byte-for-byte remote readback, ZIP integrity, complete coverage, 30-day completion, and V7 training remain unverified. Existing PR 131 relay is not a direct server-to-OneDrive transport; authenticated Graph/rclone connection and companion manifest remain follow-up requirements. No duplicate export or production change in this acceptance check.
+
+
+### 2026-12-08 — PR 133 — private offline report learning
+- PR 133 is tested but unmerged, by design offline only. Do not mistake private report-derived samples or historical reference fits for a trained production V7 model. Direct private source transfer, complete compatible price-path evidence, and independent prospective validation remain separate acceptance criteria. Do not upload private training bundles, report records or coefficients into the public repository.
+- Exact protection-related risk events warrant broker/order-state investigation; an inferred reason or aggregate loss does not prove a software defect. Existing stops and ownership/risk gates must remain unchanged until any technical defect is reproduced and independently tested.
