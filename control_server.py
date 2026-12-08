@@ -3209,7 +3209,11 @@ def api_export():
             return jsonify(ok=False, error=memory['error'], memory=memory), 503
         print('ANALYSIS_EXPORT_LEGACY_START ' + json.dumps({'days': days, 'memory': memory_snapshot()}), flush=True)
         from trade_export import build_ai_analysis_export_file
-        export_file, manifest = build_ai_analysis_export_file(days, STATE_DIR, BOT_VERSION)
+        from analysis_jobs import MAX_BUILD_SECONDS
+        from report_streaming import report_deadline
+        import time
+        with report_deadline(time.monotonic() + MAX_BUILD_SECONDS):
+            export_file, manifest = build_ai_analysis_export_file(days, STATE_DIR, BOT_VERSION)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         filename = f"TradingBot_AI_ANALYSE_{days}d_{stamp}UTC.zip"
         resp = send_file(export_file, mimetype="application/zip", as_attachment=True, download_name=filename, max_age=0, conditional=False)
@@ -3224,7 +3228,8 @@ def api_export():
     except Exception as exc:
         if export_file is not None:
             export_file.close()
-        return jsonify({"ok": False, "error": "export_failed", "detail": str(exc)[:500]}), 500
+        code = "REPORT_BUILD_TIMEOUT" if str(exc) == "REPORT_BUILD_TIMEOUT" else "export_failed"
+        return jsonify({"ok": False, "error": code}), 500
     finally:
         _EXPORT_LOCK.release()
 

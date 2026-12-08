@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from memory_runtime import HEAVY_WORK_LOCK, export_memory_status, memory_snapshot
 
 READY_SECONDS = 900
+MAX_BUILD_SECONDS = 13 * 60
 
 
 class AnalysisJobs:
@@ -41,9 +42,12 @@ class AnalysisJobs:
         if not self.job:
             return {'phase': 'idle'}
         job = self.job
-        return {key: job.get(key) for key in (
+        result = {key: job.get(key) for key in (
             'id', 'days', 'phase', 'started_utc', 'filename', 'size_bytes',
             'sha256', 'error', 'memory_before', 'memory_after','stage','rows_processed')}
+        end = job.get('finished', time.monotonic())
+        result['elapsed_seconds'] = max(0, int(end - job.get('started_monotonic', end)))
+        return result
 
     def status(self, job_id=None):
         with self.lock:
@@ -83,6 +87,7 @@ class AnalysisJobs:
                 self.job = {
                     'id': job_id, 'days': days, 'phase': 'building',
                     'started_utc': datetime.now(timezone.utc).isoformat(),
+                    'started_monotonic': time.monotonic(),
                     'filename': f'TradingBot_AI_ANALYSE_{days}d_{stamp}UTC.zip',
                     'memory_before': memory_snapshot(), 'error': '',
                     'stage':'PREPARING','rows_processed':0,
@@ -111,18 +116,21 @@ class AnalysisJobs:
         try:
             print('ANALYSIS_EXPORT_START ' + json.dumps({'days': days, 'memory': memory_snapshot()}), flush=True)
             from trade_export import build_ai_analysis_export_file
-            from report_streaming import progress_reporting
-            with progress_reporting(lambda stage,rows:self._progress(job_id,stage,rows)):
+            from report_streaming import progress_reporting, report_deadline, check_report_deadline
+            with report_deadline(started + MAX_BUILD_SECONDS), progress_reporting(lambda stage,rows:self._progress(job_id,stage,rows)):
                 handle, manifest = build_ai_analysis_export_file(days, state_dir, version)
-            with self.lock:
-                rows=self.job.get('rows_processed',0) if self.job and self.job['id']==job_id else 0
-            self._progress(job_id,'VERIFYING',rows)
-            digest = hashlib.sha256()
-            size = 0
-            while chunk := handle.read(256 * 1024):
-                digest.update(chunk)
-                size += len(chunk)
-            handle.seek(0)
+                check_report_deadline()
+                with self.lock:
+                    rows=self.job.get('rows_processed',0) if self.job and self.job['id']==job_id else 0
+                self._progress(job_id,'VERIFYING',rows)
+                digest = hashlib.sha256()
+                size = 0
+                while chunk := handle.read(256 * 1024):
+                    check_report_deadline()
+                    digest.update(chunk)
+                    size += len(chunk)
+                check_report_deadline()
+                handle.seek(0)
             with self.lock:
                 if not self.job or self.job['id'] != job_id:
                     handle.close()
@@ -139,7 +147,7 @@ class AnalysisJobs:
             failure = str(exc).split(':', 1)[0]
             code = failure if failure in {
                 'REPORT_MEMORY_PRESSURE', 'REPORT_TEMPORARY_SPACE_LOW',
-                'MEMORY_STATUS_UNAVAILABLE', 'REPORT_ROW_TOO_LARGE'} else 'report_build_failed'
+                'MEMORY_STATUS_UNAVAILABLE', 'REPORT_ROW_TOO_LARGE', 'REPORT_BUILD_TIMEOUT'} else 'report_build_failed'
             with self.lock:
                 if self.job and self.job['id'] == job_id:
                     self.job.update(phase='error', error=code, finished=time.monotonic(),
