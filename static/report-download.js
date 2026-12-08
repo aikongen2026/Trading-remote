@@ -16,6 +16,7 @@
     MEMORY_STATUS_UNAVAILABLE: 'Minnekontrollen er utilgjengelig. Rapporten er satt på vent for å beskytte driften.',
     REPORT_TEMPORARY_SPACE_LOW: 'For lite midlertidig plass til hele rapporten. Kildedataene er beholdt.',
     report_temporary_space_low: 'For lite midlertidig plass til hele rapporten. Kildedataene er beholdt.',
+    REPORT_BUILD_TIMEOUT: 'Rapporten overskred tidsgrensen og ble avsluttet kontrollert. Kildedataene er beholdt. Prøv på nytt.',
     REPORT_ROW_TOO_LARGE: 'En historikkpost er for stor til trygg rapportbygging. Ingen ufullstendig rapport lastes ned.',
     report_expired: 'Rapporten er utløpt eller tjenesten har startet på nytt. Start en ny rapport.',
     report_build_failed: 'Rapporten kunne ikke bygges. Ingen ufullstendig rapport lastes ned.',
@@ -86,24 +87,45 @@
     ZIP_WRITING:'Komprimerer ZIP',VERIFYING:'Kontrollerer filen'};
   const mb = bytes => (bytes / (1024*1024)).toFixed(1) + ' MiB';
 
-  async function saveReady(job) {
+  function nativeDownload(job, note = '') {
+    const link = document.createElement('a');
+    link.href = '/api/export?job=' + encodeURIComponent(job.id);
+    link.download = job.filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    message((note ? note + ' ' : '') + 'Rapporten er klar, og nedlastingen er startet. Velg OneDrive-mappen ved lagring.');
+    sessionStorage.removeItem(stateKey);
+  }
+
+  async function saveReady(job, useFolder = true) {
     const url = '/api/export?job=' + encodeURIComponent(job.id);
-    if (folder) {
-      if (await folder.queryPermission({mode: 'readwrite'}) !== 'granted') throw new Error('folder_permission');
+    if (folder && useFolder) {
+      try {
+        if (await folder.queryPermission({mode: 'readwrite'}) !== 'granted') {
+          nativeDownload(job, 'Tilgang til valgt mappe mangler.'); return;
+        }
+      } catch (_) {
+        nativeDownload(job, 'Valgt mappe er utilgjengelig.'); return;
+      }
       try {
         await folder.getFileHandle(job.filename);
-        throw new Error('existing_file');
+        nativeDownload(job, 'Filen i valgt mappe ble ikke overskrevet.'); return;
       } catch (e) {
-        if (e.name !== 'NotFoundError') throw e;
+        if (e.name !== 'NotFoundError') {
+          nativeDownload(job, 'Valgt mappe er utilgjengelig.'); return;
+        }
       }
       let writable;
       let created = false;
       let bytes = 0;
       let reader;
+      let transferStarted = false;
       try {
         const target = await folder.getFileHandle(job.filename, {create: true});
         created = true;
         writable = await target.createWritable();
+        transferStarted = true;
         const response = await fetch(url, {credentials: 'same-origin', cache: 'no-store'});
         if (!response.ok || !response.body) throw new Error('report_download_failed');
         reader = response.body.getReader();
@@ -127,32 +149,28 @@
         if (writable) await writable.abort().catch(() => {});
         // This name was proved absent before creating the new temporary output.
         if (created) await folder.removeEntry(job.filename).catch(() => {});
-        throw e;
+        // A local failure before the network request can safely fall back
+        // to the ordinary browser download without a second server build.
+        if (!transferStarted) { nativeDownload(job, 'Kunne ikke skrive til valgt mappe.'); return; }
+        throw new Error(e.message === 'report_download_incomplete' ? e.message : 'report_download_failed');
       }
     } else {
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = job.filename;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      message('Rapporten er klar, og nedlastingen er startet. Velg OneDrive-mappen ved lagring.');
+      nativeDownload(job); return;
     }
     sessionStorage.removeItem(stateKey);
   }
 
-  async function follow(job) {
-    const started = Date.now();
+  async function follow(job, useFolder = true) {
     while (job.phase === 'building') {
       const stage=stages[job.stage] || 'Bygger rapport';
       const rows=Number.isFinite(job.rows_processed) ? ' · ' + job.rows_processed.toLocaleString('nb-NO') + ' bearbeidede poster' : '';
       message('Bygger rapport for ' + job.days + ' dager: ' + stage + rows + ' · ' +
-        Math.floor((Date.now()-started)/1000) + ' sekunder. Filen lagres når den er klar.');
+        (Number.isFinite(job.elapsed_seconds) ? job.elapsed_seconds + ' sekunder' : 'tid ikke tilgjengelig') + '. Filen lagres når den er klar.');
       await new Promise(resolve => setTimeout(resolve, 2500));
       job = await jsonRequest('/api/analysis/status?job=' + encodeURIComponent(job.id));
     }
     if (job.phase !== 'ready') throw new Error(job.error || 'report_build_failed');
-    await saveReady(job);
+    await saveReady(job, useFolder);
   }
 
   function setBusy(value) {
@@ -165,15 +183,20 @@
     if (busy) return;
     setBusy(true);
     try {
-      if (folder && await folder.queryPermission({mode: 'readwrite'}) !== 'granted') {
-        if (await folder.requestPermission({mode: 'readwrite'}) !== 'granted') throw new Error('folder_permission');
+      let useFolder = true;
+      if (folder) {
+        try {
+          if (await folder.queryPermission({mode: 'readwrite'}) !== 'granted') {
+            useFolder = await folder.requestPermission({mode: 'readwrite'}) === 'granted';
+          }
+        } catch (_) { useFolder = false; }
       }
       const days = Math.max(1, Math.min(30, parseInt(el('exportDays').value, 10) || 7));
       message('Kontrollerer plass og arbeidsminne …');
       const job = await jsonRequest('/api/analysis/start', {method: 'POST',
         headers: {'Content-Type': 'application/json'}, body: JSON.stringify({days})});
       sessionStorage.setItem(stateKey, job.id);
-      await follow(job);
+      await follow(job, useFolder);
     } catch (e) {
       message(errorText(e.message));
     } finally { setBusy(false); }

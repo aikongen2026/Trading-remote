@@ -13,6 +13,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import time
 from collections.abc import Mapping
 from contextlib import closing,contextmanager
 from contextvars import ContextVar
@@ -22,6 +23,7 @@ from pathlib import Path
 
 MAX_ROW_CHARACTERS = 2 * 1024 * 1024  # at most 8 MiB encoded UTF-8
 _PROGRESS = ContextVar("report_progress",default=None)
+_DEADLINE = ContextVar("report_deadline", default=None)
 
 
 @contextmanager
@@ -32,6 +34,34 @@ def progress_reporting(callback):
         yield
     finally:
         _PROGRESS.reset(token)
+
+
+@contextmanager
+def report_deadline(deadline):
+    """Cooperative deadline scoped to one report, not the trading engine."""
+    token = _DEADLINE.set(deadline)
+    try:
+        yield
+        check_report_deadline()
+    except sqlite3.Error:
+        check_report_deadline()
+        raise
+    finally:
+        _DEADLINE.reset(token)
+
+
+def check_report_deadline():
+    deadline = _DEADLINE.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise RuntimeError("REPORT_BUILD_TIMEOUT")
+
+
+def _install_deadline(db):
+    deadline = _DEADLINE.get()
+    if deadline is not None:
+        # SQLite interrupts its own statement; the worker still owns all
+        # resources and the heavy-work lock until normal exception cleanup.
+        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10000)
 
 
 def decoded(raw):
@@ -111,6 +141,34 @@ class DiskRows:
 
     def first(self, default=None):
         return next(iter(self.select(limit=1)), default)
+
+    def first_order_event(self, kind, order_id, client_order_id, *, latest_sequence=False):
+        """Find an exact ID via narrow indexes, retaining existing filters/order."""
+        order = "seq DESC" if latest_sequence else "stamp,seq"
+        queries, params = [], []
+        for column, index, value in (
+            ("order_id", "report_order", order_id),
+            ("client_order_id", "report_client_order", client_order_id),
+        ):
+            if value is None or value == "":
+                continue
+            queries.append(
+                "SELECT seq,stamp FROM (SELECT seq,stamp FROM report_rows INDEXED BY "
+                + index + f" WHERE collection=? AND ({self.where}) AND event_kind=? AND {column}=?"
+                + f" ORDER BY {order} LIMIT 1)"
+            )
+            params.extend((self.name, *self.params, kind, value))
+        if not queries:
+            return None
+        check_report_deadline()
+        found = self.store.db.execute(
+            "SELECT seq FROM (" + " UNION ALL ".join(queries) + f") ORDER BY {order} LIMIT 1",
+            params).fetchone()
+        if found is None:
+            return None
+        raw = self.store.db.execute("SELECT payload FROM report_rows WHERE seq=?", found).fetchone()[0]
+        row = decoded(raw)
+        return self.transform(row) if self.transform else row
 
     def distinct(self, column):
         # Column names are internal constants, never user input.
@@ -218,6 +276,7 @@ class ReportStore:
         self.inserted = 0
         self.stage_name = 'PREPARING'
         self.progress = _PROGRESS.get()
+        _install_deadline(self.db)
 
     def __enter__(self):
         return self
@@ -236,10 +295,12 @@ class ReportStore:
         self._notify_progress()
 
     def _notify_progress(self):
+        check_report_deadline()
         if self.progress is not None:
             self.progress(self.stage_name,self.inserted)
 
     def check_resources(self):
+        check_report_deadline()
         # Jobs fail cleanly before exhausting the shared service. No partial
         # archive is published by the caller when this raises.
         try:
@@ -268,6 +329,7 @@ class ReportStore:
         return result
 
     def append(self, name, row, *, identity=None, replace=False):
+        check_report_deadline()
         raw = json.dumps(row, ensure_ascii=False, separators=(",", ":"), default=str)
         if len(raw) > MAX_ROW_CHARACTERS:
             raise RuntimeError("REPORT_ROW_TOO_LARGE")
@@ -300,6 +362,7 @@ def readonly_database(path):
     db.execute("PRAGMA temp_store=FILE")
     db.execute("PRAGMA mmap_size=0")
     db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8 * 1024 * 1024)
+    _install_deadline(db)
     return db
 
 
@@ -343,6 +406,7 @@ def journal_rows(state, table, since, until, errors):
     except sqlite3.DataError as exc:
         raise RuntimeError("REPORT_ROW_TOO_LARGE") from exc
     except (sqlite3.Error, ValueError, TypeError) as exc:
+        check_report_deadline()
         errors.append(f"{table}: {type(exc).__name__}: {str(exc)[:200]}")
 
 
@@ -373,6 +437,7 @@ def runtime_evidence(store, state, start, end):
         except sqlite3.DataError as exc:
             raise RuntimeError("REPORT_ROW_TOO_LARGE") from exc
         except (sqlite3.Error, ValueError, TypeError) as exc:
+            check_report_deadline()
             errors.append(f"{table}: {type(exc).__name__}: {str(exc)[:200]}")
     store.db.commit()
     return result
@@ -401,6 +466,7 @@ def broker_evidence(store, state, start, end):
     except sqlite3.DataError as exc:
         raise RuntimeError("REPORT_ROW_TOO_LARGE") from exc
     except (sqlite3.Error, ValueError, TypeError) as exc:
+        check_report_deadline()
         result["warning"] = f"{type(exc).__name__}: {str(exc)[:200]}"
     store.db.commit()
     return result

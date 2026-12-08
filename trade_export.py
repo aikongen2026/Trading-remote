@@ -31,7 +31,7 @@ from typing import Any, Dict, Iterable, List, Tuple, Optional
 
 import trading_bot
 from report_streaming import (ReportStore, DiskRows, OrderMap, FieldCounts, journal_rows, runtime_evidence,
-                              broker_evidence, timestamp as report_timestamp)
+                              broker_evidence, timestamp as report_timestamp, check_report_deadline)
 
 SENSITIVE_KEYS = {
     "alpaca_key", "alpaca_secret", "apca_api_key_id", "apca_api_secret_key",
@@ -128,7 +128,9 @@ def _fetch_orders(api: Any, since: datetime, max_records: int = 50000, until: da
             "status": "all", "limit": 500, "direction": "desc", "nested": "true",
             "after": _iso(since), "until": _iso(cursor_until),
         }
+        check_report_deadline()
         page = api._req("GET", f"{api.cfg.trading_base}/v2/orders", params=params)
+        check_report_deadline()
         if not isinstance(page, list):
             raise RuntimeError("Order history incomplete: unexpected response type")
         if not page:
@@ -184,7 +186,9 @@ def _fetch_activities(api: Any, since: datetime, until: datetime, max_records: i
         }
         if token:
             params["page_token"] = token
+        check_report_deadline()
         page = api._req("GET", f"{api.cfg.trading_base}/v2/account/activities", params=params)
+        check_report_deadline()
         if not isinstance(page, list):
             raise RuntimeError("Activity history incomplete: unexpected response type")
         if not page:
@@ -573,12 +577,14 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None, *, store=None
         cfg = trading_bot.load_cfg()
         api = trading_bot.AlpacaRest(cfg)
 
+    check_report_deadline()
     try:
         account_raw = api.account()
     except Exception as exc:
         if isinstance(exc, MemoryError):
             raise
         account_raw = {}; errors.append(f"account: {exc}")
+    check_report_deadline()
     try:
         positions = api.positions()
         if not isinstance(positions, list): positions = []
@@ -605,13 +611,17 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None, *, store=None
         errors.append("Order detail lookup incomplete: over 1000 missing orders")
     for oid in missing_ids[:1000]:
         try:
+            check_report_deadline()
             order=api._req("GET", f"{api.cfg.trading_base}/v2/orders/{oid}")
+            check_report_deadline()
             if isinstance(order,dict) and order.get("id"): orders.append(order)
             else: errors.append("Missing order detail: " + oid)
         except Exception as exc:
+            check_report_deadline()
             if isinstance(exc, MemoryError):
                 raise
             errors.append(f"order_detail:{oid}:{type(exc).__name__}")
+    check_report_deadline()
     try:
         history = api.portfolio_history(f"{days}D", "1H", continuous=True)
         if not isinstance(history, dict): history = {}
@@ -620,6 +630,7 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None, *, store=None
             raise
         history = {}; errors.append(f"portfolio_history: {exc}")
 
+    check_report_deadline()
     api_errors = list(errors)
     portfolio_rows = _portfolio_rows(history)
     if store:
@@ -857,8 +868,7 @@ def _exact_decision(decisions, kind, order):
     if not oid and not cid:
         return None
     if isinstance(decisions, DiskRows):
-        return decisions.select("event_kind=? AND ((order_id<>'' AND order_id=?) OR (client_order_id<>'' AND client_order_id=?))",
-                                (kind, oid, cid), order="stamp,seq", limit=1).first()
+        return decisions.first_order_event(kind, oid, cid)
     return next((d for d in decisions if d.get("event_type") == kind and
                  ((cid and d.get("client_order_id") == cid) or (oid and d.get("order_id") == oid))), None)
 
@@ -1058,7 +1068,9 @@ def _fetch_trade_bars(api: Any, trades: List[Dict[str, Any]], manifest: Dict[str
                             params.update(feed=feed, adjustment="raw")
                         if token:
                             params["page_token"] = token
+                        check_report_deadline()
                         result = api._req("GET", f"{data_base}{endpoint}", params=params)
+                        check_report_deadline()
                         if not isinstance(result, dict) or not isinstance(result.get("bars", {}), dict):
                             raise RuntimeError("unexpected market-bar response")
                         page = result.get("bars", {}).get(symbol) or []
@@ -1240,9 +1252,8 @@ def _build_ai_analysis_export(days, state_dir, bot_version, api=None, *, output=
     completed = store.rows("completed_trades")
     for row in enriched:
         row["market_path"] = _trade_path_stats(row, trade_bars.get(str(row.get("symbol") or "").upper(), []))
-        risk_event = evidence["events"].select(
-            "event_kind='RISK_EXIT' AND ((order_id<>'' AND order_id=?) OR (client_order_id<>'' AND client_order_id=?))",
-            (row.get("exit_order_id"), row.get("exit_client_order_id")), order="seq DESC", limit=1).first()
+        risk_event = evidence["events"].first_order_event(
+            "RISK_EXIT", row.get("exit_order_id"), row.get("exit_client_order_id"), latest_sequence=True)
         row["exit_risk_event_exact"] = risk_event
         if risk_event and risk_event["data"].get("reason"):
             row["exit_reason_inferred"] = risk_event["data"]["reason"]

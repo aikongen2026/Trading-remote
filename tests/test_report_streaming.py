@@ -74,6 +74,32 @@ class StreamingReportTests(unittest.TestCase):
             self.assertEqual(trade_export._exact_decision(rows, "ENTRY", {"id": "buy"}), before)
             self.assertIsNone(trade_export._exact_decision(rows, "ENTRY", {"id": "missing"}))
 
+    def test_exact_order_lookup_does_not_scan_entire_decision_history(self):
+        # The cutoff and ORDER BY previously caused SQLite to choose the time
+        # index instead of the order identity indexes, scanning unrelated rows.
+        with ReportStore() as store:
+            rows = store.rows("decisions")
+            store.db.executemany(
+                "INSERT INTO report_rows(collection,event_kind,order_id,client_order_id,stamp,payload) VALUES(?,?,?,?,?,?)",
+                (("decisions","EXIT_REQUEST",str(i),"client-"+str(i),i,"{}") for i in range(50000)))
+            store.db.commit()
+            rows.append({"event_type":"EXIT_REQUEST","order_id":"target","ts":51000,"price":3})
+            rows.append({"event_type":"EXIT_REQUEST","client_order_id":"target-client","ts":50500,"price":2})
+            rows.append({"event_type":"EXIT_REQUEST","order_id":"target","ts":52000,"price":4})
+            filtered = rows.select("stamp<=?", (51500,))
+            steps = [0]
+            def count_steps():
+                steps[0] += 1
+                return 0
+            store.db.set_progress_handler(count_steps, 1000)
+            try:
+                actual = trade_export._exact_decision(filtered,"EXIT_REQUEST",{"id":"target","client_order_id":"target-client"})
+                self.assertEqual(actual["price"], 2)
+                self.assertIsNone(trade_export._exact_decision(filtered,"EXIT_REQUEST",{"id":"missing"}))
+                self.assertLess(steps[0], 20, "Identity lookups scanned unrelated journal rows")
+            finally:
+                store.db.set_progress_handler(None, 0)
+
     def test_runtime_and_broker_streams_apply_time_window_without_database_writes(self):
         with tempfile.TemporaryDirectory() as state, ReportStore() as store:
             root = Path(state)

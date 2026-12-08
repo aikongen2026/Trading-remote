@@ -241,6 +241,42 @@ class AnalysisJobTests(unittest.TestCase):
         self.release.set()
         self.assertEqual(self.terminal()['phase'],'ready')
 
+    def test_elapsed_time_is_server_authoritative_after_browser_reload(self):
+        entered = threading.Event()
+        def blocking_builder(*args):
+            entered.set()
+            self.release.wait(3)
+            return self.make_file(*args)
+        self.builder.side_effect = blocking_builder
+        state, code = self.start()
+        self.assertEqual(code, 202)
+        self.assertTrue(entered.wait(1))
+        with self.manager.lock:
+            # The browser reloads long after the job started.
+            self.manager.job["started_monotonic"] = time.monotonic() - 125
+        status = self.manager.status(state["id"])
+        self.assertGreaterEqual(status.get("elapsed_seconds", -1), 125)
+        self.assertLess(status["elapsed_seconds"], 130)
+        self.release.set()
+        self.assertEqual(self.terminal()["phase"], "ready")
+
+    def test_deadline_fails_closed_and_releases_lock_only_after_worker_unwinds(self):
+        from report_streaming import ReportStore
+        def overdue_builder(*args):
+            with ReportStore() as store:
+                store.stage("DECISION_JOURNAL")
+                self.fail("Overdue report continued after its checkpoint")
+        self.builder.side_effect = overdue_builder
+        # Zero budget forces the first real report-stage checkpoint to expire.
+        with patch.object(jobs, "MAX_BUILD_SECONDS", 0, create=True):
+            self.start()
+            status = self.terminal()
+        self.assertEqual(status["phase"], "error")
+        self.assertEqual(status["error"], "REPORT_BUILD_TIMEOUT")
+        self.assertIsNone(status["size_bytes"])
+        self.assertFalse(self.heavy_lock.locked())
+        self.assertEqual(self.manager.begin_download(status["id"]), (None, "report_not_ready"))
+
     def test_invalid_days_never_allocate_or_start(self):
         for value in (True, False, "3", None, 0, 31, -5, 3.0, [], {}):
             result, code = self.start(value)
