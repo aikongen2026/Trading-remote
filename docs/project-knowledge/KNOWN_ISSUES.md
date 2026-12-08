@@ -76,3 +76,8 @@ See main docs TRAINING_CACHE_HEADROOM.md, FLAT_QUOTE_REST_REUSE.md, ALPACA_QUOTA
 ### 2026-12-08 · Publisering av Codex Cloud og Legacy-tilknytning
 
 Repooppsettet er verifisert på `codex/cloud-paper-sim-dev`. Arbeidsområdet må bekrefte Legacy-miljøet som GitHub bruker, publisere den repo-spesifikke miljømalen og verifisere en ny Codex-oppgave fra den publiserte versjonen. Innstillingene var utilgjengelige fra utviklingsøkten.
+
+
+### 2026-12-08 — archive scheduling correction
+- Supersedes earlier pending PR 127: deployment of 2ee9632 verified with PAPER/SIM startup. The stale temporary report was interrupted; original data retained. PR 128 has test-first failures for authoritative elapsed time and cooperative deadline; no deployment or direct cloud report support yet.
+- PR 129 merged: missed overnight backup due to GitHub schedule delay and misleading success on session deferral. Three safe opportunities in the existing workflow and explicit outcomes, 763 tests and independent Codex review passed. New archive delivery, destination readback and authenticated recovery still require evidence; preserve all original session and resource safeguards. No deletion or automatic restore. V7 training uses compatible active journals, and archive transfer is not proof of a trained or validated model.

@@ -70,3 +70,6 @@ Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og veri
 | 2026-12-08 | [126](https://github.com/aikongen2026/Trading-remote/pull/126) | Fixed rejected-reason categories, nonoverlapping descriptive marks and explicit no-profit evaluation for data/protection/unknown gates. 755 unit tests, safety test, seven premerge workflows; merged e69bf12. Runtime verification pending. |
 
 | 2026-12-08 | [09fe606](https://github.com/aikongen2026/Trading-remote/commit/09fe6069dff73e18897f88f8a35d14088f6b9378) | Publiserte og testet Codex-oppsett på separat utviklingsbranch. Se miljøstatus i PROJECT_STATUS.md. |
+
+| 2026-12-08 | [127](https://github.com/aikongen2026/Trading-remote/pull/127) | Cache-aware V7 resource admission and bounded analysis export progress/retry. 760 tests, safety and Codex review passed; 2ee9632 live at 19:43:38 UTC with PAPER/SIM verified. Temporary stalled report interrupted; source data retained. |
+| 2026-12-08 | [129](https://github.com/aikongen2026/Trading-remote/pull/129) | Recover missed encrypted archive windows in existing workflow; distinguish deferral from actual upload. 763 tests, safety, seven premerge workflows and Codex review passed; merged 2a69b37. Full new archive/readback/restore unverified. No risk, guard or history changes. |
