@@ -2794,7 +2794,13 @@ function hudNavigate(target){
     if(target==='market'){
       const health=st.intelligence?.source_health||{};
       add('Aksjefeed',st.market_data?.stock_feed);
-      add('Kryptofeed',health.crypto_stream);
+      add('Kryptofeed (handelsstrøm)',health.crypto_stream);
+      const discovery=st.intelligence?.world?.crypto_discovery||{},full=discovery.full_catalog||{};
+      add('Krypto: tilgjengelige analysepar',full.catalog_count??discovery.catalog_count??'Ukjent');
+      add('Krypto: USD / øvrige valutakryss',full.catalog_count==null?'Ukjent':full.usd_count+' / '+full.cross_count);
+      add('Krypto: undersøkt ved siste observasjon',full.quote_attempted_count??discovery.scanned_count??'Ukjent');
+      add('Krypto: komplett kursgrunnlag',full.complete_bars??discovery.complete_bars??'Ukjent');
+      add('Krypto: forskningsstatus',full.state||discovery.state||'Venter');
       add('Aksjestrøm',health.stock_stream);
       add('Nyheter',health.alpaca_news);
       add('GDELT',health.gdelt);
