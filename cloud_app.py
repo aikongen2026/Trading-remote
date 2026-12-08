@@ -436,7 +436,8 @@ def ai_training_scheduler():
                     print('TRADING_V7_FORWARD_SHADOW_ERROR '+type(exc).__name__,flush=True)
                 event=tick(trading_bot.STATE_DIR,history_fetch=lambda feed,symbol,at,n:
                     fetch_alpaca_window(cfg,feed,symbol,at,n))
-                signature=(event.get('state'),event.get('model_id'),event.get('next_due_epoch'))
+                signature=(event.get('state'),event.get('model_id'),event.get('next_due_epoch'),
+                           (event.get('private_report_learning') or {}).get('state'))
                 if event['state']!='CURRENT' or signature!=last_reported:
                     print('TRADING_AI_V6_TRAINING '+json.dumps(event,sort_keys=True),flush=True)
                 last_reported=signature

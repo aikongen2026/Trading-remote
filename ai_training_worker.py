@@ -107,6 +107,32 @@ def runtime_training_allowed(budget):
     return (budget.get('new_entries_blocked') is False and
             type(remaining) is int and remaining>=16*MIB)
 
+def private_report_step(root, now, budget):
+    """Fit staged private historical evidence in the existing worker once."""
+    parent = root / "private_v7_research"
+    if not parent.exists() and not parent.is_symlink():
+        return None
+    from private_v7_report import evaluate, state, MAX_RESULT_BYTES
+
+    def storage_ok(value):
+        remaining = value.get("remaining_bytes")
+        return (small_research_allowed(value) and value.get("new_entries_blocked") is not True
+                and type(remaining) is int and remaining >= 24*MIB + MAX_RESULT_BYTES)
+
+    if not storage_ok(budget):
+        return state("STORAGE_DEFERRED")
+    if not HEAVY_WORK_LOCK.acquire(blocking=False):
+        return state("HEAVY_WORK_DEFERRED")
+    try:
+        memory_ok = TrainingAdmission(root)
+        if not memory_ok():
+            return state("MEMORY_DEFERRED")
+        return evaluate(parent, now, memory_ok=memory_ok,
+                        storage_ok=lambda: storage_ok(disk_budget(root, refresh=True)))
+    finally:
+        HEAVY_WORK_LOCK.release()
+
+
 def tick(state_dir, now=None, *, history_fetch=None):
     """Run at most every six hours per completed model report; retry deferrals.
 
@@ -147,6 +173,11 @@ def tick(state_dir, now=None, *, history_fetch=None):
     journal_reader_changed=bool(old_journal and old_journal.get('journal_reader')!=JOURNAL_READER)
     current=current and not plan_changed and not v7_path_changed and not v7_sampling_changed and not replay_changed and not signal_changed and not replay_coverage_changed and not journal_reader_changed
     budget=disk_budget(root,refresh=True)
+    private = private_report_step(root, now, budget)
+    if private and private["state"] == "FITTED":
+        # One bounded historical fit in this scheduler turn; ordinary live
+        # research resumes on the next normal tick. Never change active model.
+        return {"state":"PRIVATE_REPORT_FITTED", "private_report_learning":private}
     if current:
         if budget.get('telemetry_allowed') is True:
             try:
@@ -157,7 +188,8 @@ def tick(state_dir, now=None, *, history_fetch=None):
             except (OSError,ValueError,TypeError,sqlite3.Error) as exc:
                 return {'state':'ARCHIVE_DEFERRED','error_type':type(exc).__name__}
         return {'state':'CURRENT','asof':old.get('asof'),'next_due_epoch':age+21600,
-                'model_id':old.get('model_id'),'stock_universe_count':universe_meta['universe_count']}
+                'model_id':old.get('model_id'),'stock_universe_count':universe_meta['universe_count'],
+                **({'private_report_learning':private} if private is not None else {})}
     if not (small_research_allowed(budget) or runtime_training_allowed(budget)):
         return {'state':'STORAGE_DEFERRED'}
     if not HEAVY_WORK_LOCK.acquire(blocking=False):
