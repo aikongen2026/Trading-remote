@@ -81,3 +81,7 @@ Repooppsettet er verifisert på `codex/cloud-paper-sim-dev`. Arbeidsområdet må
 ### 2026-12-08 — archive scheduling correction
 - Supersedes earlier pending PR 127: deployment of 2ee9632 verified with PAPER/SIM startup. The stale temporary report was interrupted; original data retained. PR 128 has test-first failures for authoritative elapsed time and cooperative deadline; no deployment or direct cloud report support yet.
 - PR 129 merged: missed overnight backup due to GitHub schedule delay and misleading success on session deferral. Three safe opportunities in the existing workflow and explicit outcomes, 763 tests and independent Codex review passed. New archive delivery, destination readback and authenticated recovery still require evidence; preserve all original session and resource safeguards. No deletion or automatic restore. V7 training uses compatible active journals, and archive transfer is not proof of a trained or validated model.
+
+
+### 2026-12-08 — report reliability follow-up
+- PR 128 merged after 766 tests, 12 browser regressions, ten CI workflows and clean Codex review. Corrected indexed order lookup, server elapsed time, cooperative 780-second build deadline and normal download fallback. Deadline is cooperative, not a guarantee of hard wall-clock termination during a blocked external call. Verify actual running revision, real seven-day report completion and destination; no claim of direct cloud report upload. Existing safety, history and backup policy unchanged.

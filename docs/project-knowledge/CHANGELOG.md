@@ -73,3 +73,5 @@ Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og veri
 
 | 2026-12-08 | [127](https://github.com/aikongen2026/Trading-remote/pull/127) | Cache-aware V7 resource admission and bounded analysis export progress/retry. 760 tests, safety and Codex review passed; 2ee9632 live at 19:43:38 UTC with PAPER/SIM verified. Temporary stalled report interrupted; source data retained. |
 | 2026-12-08 | [129](https://github.com/aikongen2026/Trading-remote/pull/129) | Recover missed encrypted archive windows in existing workflow; distinguish deferral from actual upload. 763 tests, safety, seven premerge workflows and Codex review passed; merged 2a69b37. Full new archive/readback/restore unverified. No risk, guard or history changes. |
+
+| 2026-12-08 | [128](https://github.com/aikongen2026/Trading-remote/pull/128) | Indexed report identity lookup, cooperative timeout, authoritative elapsed time and browser download fallback; 766 unit tests, 12 browser regressions, ten premerge workflows and clean Codex review. Merged 91755f2; deployment initiated, full report delivery unverified. |
