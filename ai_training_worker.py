@@ -171,7 +171,10 @@ def tick(state_dir, now=None, *, history_fetch=None):
                              old_replay.get('coverage_plan')!=REPLAY_COVERAGE_PLAN)
     old_journal=(((old.get('sources') or {}).get('decisions') or {}).get('stock_coverage') or {})
     journal_reader_changed=bool(old_journal and old_journal.get('journal_reader')!=JOURNAL_READER)
-    current=current and not plan_changed and not v7_path_changed and not v7_sampling_changed and not replay_changed and not signal_changed and not replay_coverage_changed and not journal_reader_changed
+    from v7_multistrategy import SCHEMA as MULTISTRATEGY_SCHEMA
+    multistrategy_changed=(old_v7.get('schema')==SCHEMA and
+        ((old.get('sources') or {}).get('v7_multistrategy') or {}).get('schema')!=MULTISTRATEGY_SCHEMA)
+    current=current and not plan_changed and not v7_path_changed and not v7_sampling_changed and not replay_changed and not signal_changed and not replay_coverage_changed and not journal_reader_changed and not multistrategy_changed
     budget=disk_budget(root,refresh=True)
     private = private_report_step(root, now, budget)
     if private and private["state"] == "FITTED":
