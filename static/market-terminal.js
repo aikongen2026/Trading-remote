@@ -227,7 +227,7 @@
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
 
   const state = {
-    opened:false,bound:false,status:null,symbol:'',interval:'5m',data:null,bars:[],markers:[],
+    opened:false,bound:false,status:null,symbol:'',allSelected:false,interval:'5m',data:null,bars:[],markers:[],
     selection:0,request:0,chartAbort:null,statusAbort:null,timer:null,libraryPromise:null,symbolOptionsKey:null,
     charts:[],series:null,markerPlugin:null,priceLines:[],observer:null,previousFocus:null,
     previousOverflow:'',fit:true,rangeBusy:false,prefs:null,paneObserver:null,levelTimer:null,levelKey:'',cooldowns:new Map(),statusTimer:null
@@ -306,8 +306,8 @@
     });
     return state.libraryPromise;
   }
-  function pnlModel(row) {
-    if(window.TradingSymbolPnl?.model)return window.TradingSymbolPnl.model(row?.pnl);
+  function pnlModel(row,now) {
+    if(window.TradingSymbolPnl?.model)return window.TradingSymbolPnl.model(row?.pnl,now);
     return {realized:{label:'Realisert',text:'Ukjent',className:'symbolPnlUnknown',detail:'Venter på verifisert historikk.'},
       open:{label:'Åpen',text:'Ukjent',className:'symbolPnlUnknown',detail:'Venter på verifisert posisjon.'}};
   }
@@ -355,7 +355,8 @@
     const key=JSON.stringify(entries);
     if(key!==state.symbolOptionsKey){
       const placeholder=make('option','','Velg symbol …');placeholder.value='';placeholder.disabled=true;
-      const options=[placeholder];
+      const allOption=make('option','','Alle');allOption.value='__all__';
+      const options=[placeholder,allOption];
       for(const [market,label] of [['STOCK','Aksjer / ETF'],['CRYPTO','Krypto']]){
         const group=make('optgroup');group.label=label;
         for(const [symbol,kind] of entries)if(kind===market){
@@ -367,7 +368,30 @@
     }
     // Rebuilding a native select clears any option not present in its list.
     // Synchronize from the actual chart selection, not the current filter.
-    if(control.value!==state.symbol)control.value=state.symbol;
+    const selected=state.allSelected?'__all__':state.symbol;
+    if(control.value!==selected)control.value=selected;
+  }
+  function renderAllResults(all) {
+    if(!state.allSelected)return;
+    const now=Date.now(),rows=[];
+    for(const item of sortRows(all,'results')){
+      const model=pnlModel(item.row,now),row=make('tr');
+      const name=make('th','',item.symbol);name.setAttribute('scope','row');
+      const realized=make('td',model.realized.className,model.realized.text);
+      const opened=make('td',model.open.className,model.open.text);
+      realized.title=model.realized.detail;opened.title=model.open.detail;
+      row.append(name,make('td','',item.market==='CRYPTO'?'Krypto':'Aksje / ETF'),realized,opened);rows.push(row);
+    }
+    replace($('mtAllRows'),rows);
+    text('mtAllSummary',rows.length?
+      rows.length+' symboler i appen · Verifisert resultatgrunnlag per symbol. Realisert brutto siste 7 dager; åpne resultater fra meglersnapshot. Ukjent, utdatert og ufullstendig vises uten å beregne en misvisende totalsum.':
+      'Venter på symbolliste og verifisert resultatgrunnlag.');
+  }
+  function showAllView(enabled) {
+    state.allSelected=enabled;
+    if($('mtSingleChart'))$('mtSingleChart').hidden=enabled;
+    if($('mtAllResults'))$('mtAllResults').hidden=!enabled;
+    for(const id of ['mtInterval','mtSma','mtBands','mtRsi','mtMacd'])if($(id))$(id).disabled=enabled;
   }
   function renderWatchlist() {
     if(!state.opened)return;
@@ -392,7 +416,7 @@
     if(!elements.length)elements.push(make('p','mtMuted',all.length?'Ingen symboler passer filteret.':'Symbollisten er ikke tilgjengelig ennå.'));
     replace(list,elements);
     if(focused)elements.find(element=>element.dataset?.symbol===focused)?.focus({preventScroll:true});
-    updateSymbolOptions(all);
+    updateSymbolOptions(all);renderAllResults(all);
   }
   function freshSnapshot(position) {
     if(!position || !['OK','FLAT'].includes(position.state))return false;
@@ -412,7 +436,7 @@
   }
   function renderPosition() {
     const node=$('mtPosition');if(!node)return;
-    if(!state.symbol){replace(node,[make('p','mtMuted','Velg et symbol for å se posisjon og resultat.')]);return;}
+    if(!state.symbol){replace(node,[make('p','mtMuted',state.allSelected?'Alle symboler – se resultatoversikten.':'Velg et symbol for å se posisjon og resultat.')]);return;}
     const previousDetails=Array.from(node.children).find(child=>child.tagName==='DETAILS');
     const restoreFocus=previousDetails?.contains(document.activeElement);
     const children=[make('h3','',state.symbol+' · PAPER')], row=currentRow(),p=row?.pnl;
@@ -743,6 +767,14 @@
     }
   }
   function select(value) {
+    if(value==='__all__'){
+      state.selection++;abortChart();cancelTimer();state.symbol='';
+      showAllView(true);clearData();disposeCharts();
+      if($('mtRefresh'))$('mtRefresh').disabled=true;
+      if($('mtTradingView'))$('mtTradingView').hidden=true;
+      if($('mtSymbol'))$('mtSymbol').removeAttribute('aria-invalid');
+      renderWatchlist();return;
+    }
     // A stock typed while viewing crypto is still a stock; only an exact known
     // watchlist match may supply market metadata to canonicalisation.
     const match=rowValues(state.status).find(item=>item.symbol.replace('/','')===String(value||'').trim().toUpperCase().replace('/',''));
@@ -750,6 +782,7 @@
     if(!symbol){setStatus(errors.invalid_symbol,true);if($('mtSymbol'))$('mtSymbol').setAttribute('aria-invalid','true');return;}
     if($('mtSymbol'))$('mtSymbol').removeAttribute('aria-invalid');
     if(symbol===state.symbol && (state.data || state.chartAbort)){updateSymbolOptions(rowValues(state.status));return;}
+    showAllView(false);
     state.selection++;abortChart();cancelTimer();state.symbol=symbol;state.fit=true;clearData();savePrefs();
     const anchor=$('mtTradingView');if(anchor){anchor.href=publicLink(symbol);anchor.target='_blank';anchor.rel='noopener noreferrer';anchor.hidden=false;}
     renderWatchlist();refresh(true);
@@ -836,7 +869,7 @@
     state.interval=preferred.interval;if($('mtInterval'))$('mtInterval').value=state.interval;
     for(const [id,key] of [['mtSma','sma'],['mtBands','bands'],['mtRsi','rsi'],['mtMacd','macd']])if($(id))$(id).checked=preferred[key];
     if($('mtRsiChart'))$('mtRsiChart').hidden=!preferred.rsi;if($('mtMacdChart'))$('mtMacdChart').hidden=!preferred.macd;
-    state.symbol='';clearData();
+    state.symbol='';showAllView(false);clearData();
     setStatus('Velg et symbol for å hente kursgrafen.');
     setEmpty('Velg et symbol i nedtrekksmenyen for å se grafen.');
     if($('mtRefresh'))$('mtRefresh').disabled=true;

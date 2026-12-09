@@ -15,7 +15,7 @@
     </section>
     <div id="mtChartWorkspace" class="mtWorkspace">
       <div class="mtToolbar">
-        <label class="mtSymbolLabel">Symbol<select id="mtSymbol" aria-label="Velg aksje, ETF eller kryptopar"><option value="" disabled selected>Velg symbol …</option></select></label>
+        <label class="mtSymbolLabel">Symbol<select id="mtSymbol" aria-label="Velg aksje, ETF eller kryptopar"><option value="" disabled selected>Velg symbol …</option><option value="__all__">Alle</option></select></label>
         <label>Intervall<select id="mtInterval" aria-label="Tidsintervall per lysestake"><option value="1m">1 min</option><option value="5m" selected>5 min</option><option value="15m">15 min</option><option value="1h">1 time</option><option value="1d">1 dag</option></select></label>
         <div class="mtIndicators" role="group" aria-label="Indikatorer">
           <label><input id="mtSma" type="checkbox" checked>SMA 20 / 50</label>
@@ -27,7 +27,7 @@
         <a id="mtTradingView" hidden target="_blank" rel="noopener noreferrer">Åpne i TradingView ↗</a>
       </div>
       <div class="mtGrid">
-        <main class="mtCharts">
+        <main id="mtSingleChart" class="mtCharts">
           <div id="mtStatus" class="mtStatus" role="status" aria-live="polite">Velg et symbol for å hente kursgrafen.</div>
           <div id="mtAlternative" class="mtStatusActions" hidden><button id="mtOneMinute" type="button">Vis 1-minuttsgraf fra boten</button><span id="mtAlternativeNote"></span></div>
           <div id="mtOhlc" class="mtOhlc">Kurs · åpning · høy · lav · slutt · volum</div>
@@ -49,6 +49,11 @@
             <div class="mtTradeScroll"><table><thead><tr><th>Tidspunkt</th><th>Side</th><th>Antall</th><th>Pris · USD</th><th>Resultat · brutto</th></tr></thead><tbody id="mtFills"></tbody></table></div>
           </details>
         </main>
+        <section id="mtAllResults" class="mtCharts mtAllResults" aria-labelledby="mtAllTitle" hidden>
+          <h3 id="mtAllTitle">Alle symboler · Resultatoversikt</h3>
+          <p id="mtAllSummary" class="mtMuted"></p>
+          <table><thead><tr><th scope="col">Symbol</th><th scope="col">Marked</th><th scope="col">Realisert brutto · USD</th><th scope="col">Åpen posisjon · USD</th></tr></thead><tbody id="mtAllRows"></tbody></table>
+        </section>
         <aside class="mtSidebar" aria-label="Observasjonsliste og posisjon">
           <div class="mtSidebarHead"><h3>Botens symboler og handler</h3><p id="mtListCount">Henter symbolliste …</p></div>
           <input id="mtSearch" type="search" placeholder="Søk symbol …" aria-label="Søk i observasjonslisten" autocomplete="off">
