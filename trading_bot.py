@@ -1520,6 +1520,37 @@ def intelligence_from_status(st: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def crypto_entry_journal_record(intel, st, plan, response, client_order_id, quote_at_submit):
+    """Preserve actual pre-submission evidence; a broker response is not a fill."""
+    row = intelligence_with_plan(intel, plan)
+    snapshot = intelligence_from_status(st)
+    previous_context = row.get("context_json")
+    context = dict(previous_context) if isinstance(previous_context, dict) else {}
+    context.update(snapshot["context_json"])
+    context["debug"] = dict(context.get("debug") or {})
+    context["debug"]["quote_age_sec"] = quote_at_submit.get("age_sec")
+    context["debug"]["quote_fresh"] = quote_at_submit.get("fresh")
+    context["plan"] = dict(plan)
+    # Geometry must be the submitted plan, not a later runtime default.
+    context["trail_activate_pct"] = plan.get("trailing_activate_pct")
+    context["trail_stop_pct"] = plan.get("trailing_stop_pct")
+    context["forecast_horizon_min"] = plan.get("horizon_min")
+    broker = response if isinstance(response, dict) else {}
+    context["broker_submission"] = {key: broker.get(key) for key in (
+        "status", "submitted_at", "filled_at", "filled_qty", "filled_avg_price")}
+    row.update({
+        "bot_version": runtime_bot_version(),
+        "event_type": "ENTRY",
+        "client_order_id": client_order_id,
+        "order_id": broker.get("id"),
+        "position_qty": st.get("pos_qty"),
+        "spread_bps": snapshot.get("spread_bps"),
+        "quote_age_sec": quote_at_submit.get("age_sec"),
+        "context_json": context,
+    })
+    return row
+
+
 def maybe_handle_test_orders(api, control, notes):
     # Legacy requests were persistent and could be executed repeatedly.
     # New dashboard test buttons validate only, without any broker order.
@@ -3592,7 +3623,8 @@ def main() -> None:
                                         st["action"] = "WAIT_CONTROL_CHANGED"
                                         symbols_state[sym] = st
                                         continue
-                                    if not quote_health(st.get("bid"), st.get("ask"), st.get("quote_time"), time.time(), max(quote_stale_sec, 30))["fresh"]:
+                                    entry_quote_health = quote_health(st.get("bid"), st.get("ask"), st.get("quote_time"), time.time(), max(quote_stale_sec, 30))
+                                    if not entry_quote_health["fresh"]:
                                         st["action"] = "QUOTE_STALE"
                                         symbols_state[sym] = st
                                         continue
@@ -3606,6 +3638,7 @@ def main() -> None:
                                     from execution_guard import make_client_order_id as _make_cid
                                     entry_cid = _make_cid("tbe-", "CRYPTO", sym)
                                     execution_guard.block_entry("CRYPTO", sym, "entry_submitting", entry_cid)
+                                    entry_observed_at = utc_now_iso()
                                     entry_response = api.submit_notional_order(sym, "buy", notional, tif="gtc", order_type="market", client_order_id=entry_cid)
                                     execution_guard.block_entry("CRYPTO", sym, "entry_submitted", entry_cid)
                                     plan_to_save = profit_plan.to_dict() if profit_plan is not None else {
@@ -3629,9 +3662,8 @@ def main() -> None:
                                         f"p={plan_to_save.get('probability_up_pct')}% intel={float(intel.get('score', 0)):.1f}"
                                     )
                                     if intelligence_enabled:
-                                        intel_log = intelligence_with_plan(intel, plan_to_save)
-                                        intel_log.update({"bot_version": runtime_bot_version(), "event_type": "ENTRY", "client_order_id": entry_cid})
-                                        intelligence.record_decision(sym, "CRYPTO", st.get("price"), sig, st["action"], intel_log)
+                                        intel_log = crypto_entry_journal_record(intel, st, plan_to_save, entry_response, entry_cid, entry_quote_health)
+                                        intelligence.record_decision(sym, "CRYPTO", st.get("price"), sig, st["action"], intel_log, observed_at=entry_observed_at)
                                     crypto_position_count += 1
                             else:
                                 st["action"] = "QUOTE_STALE" if quote_is_stale and st["pos_qty"] <= 0 else "HOLD"
