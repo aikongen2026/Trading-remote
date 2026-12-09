@@ -204,7 +204,8 @@ def tick(state_dir, now=None, *, history_fetch=None):
                     'stock_plan_changed':plan_changed,'v7_path_changed':v7_path_changed,
                     'v7_sampling_changed':v7_sampling_changed,'v7_replay_changed':replay_changed,
                     'v7_signal_changed':signal_changed,'v7_replay_coverage_changed':replay_coverage_changed,
-                    'journal_reader_changed':journal_reader_changed}
+                    'journal_reader_changed':journal_reader_changed,
+                    'v7_multistrategy_changed':multistrategy_changed}
         history=load_long_history(root)
         live=load_candles(root)
         for s in SYMBOLS:

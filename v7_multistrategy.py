@@ -100,6 +100,9 @@ def evaluate_series(bars, market, now, *, cap=MAX_SYMBOL_WINDOWS, guard=lambda:T
     if len(slots)>cap:
         slots=slots[:1] if cap==1 else [slots[round(i*(len(slots)-1)/(cap-1))] for i in range(cap)]
     meta['slots_planned']=len(slots)
+    if not guard():
+        meta['partial']=True
+        return [],meta
     rows=[]
     for i,n in slots:
         if not guard():

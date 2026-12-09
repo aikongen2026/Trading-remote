@@ -46,7 +46,7 @@ class MultiStrategyTests(unittest.TestCase):
             self.assertIsNone(votes['trend_pullback'])
             self.assertTrue(votes['sma_reference'])
             self.assertEqual(route,'UNKNOWN_HOURLY')
-            hourly=aggregate(minutes(51*60),60)
+            hourly=aggregate(minutes(51*60,BASE-48*3600),60)
             votes,route=decisions(five,hourly,'CRYPTO')
             self.assertEqual(route,'trend_pullback')
             self.assertTrue(votes['adaptive_regime'])
