@@ -82,5 +82,41 @@ class StrategySelectionTests(unittest.TestCase):
         )
 
 
+    def test_unreadable_existing_control_is_preserved_by_engine(self):
+        for raw in ('{"strategy_mode":', '[]'):
+            with self.subTest(raw=raw):
+                self.path.write_text(raw, encoding="utf-8")
+                with patch.object(trading_bot, "CONTROL_PATH", str(self.path)):
+                    effective = trading_bot.ensure_control_file()
+                self.assertEqual(self.path.read_text(encoding="utf-8"), raw)
+                self.assertFalse(effective["armed"])
+                self.assertTrue(effective["paused"])
+                self.assertFalse(effective["test_mode"])
+
+    def test_unreadable_existing_control_rejects_dashboard_read(self):
+        self.path.write_text('{"strategy_mode":', encoding="utf-8")
+        response = self.client.get("/api/control")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), '{"strategy_mode":')
+
+    def test_unreadable_existing_control_rejects_dashboard_update(self):
+        self.path.write_text('{"strategy_mode":', encoding="utf-8")
+        response = self.client.post("/api/control", json={"strategy_mode": "trend"})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), '{"strategy_mode":')
+
+    def test_saved_extended_and_learning_preferences_are_explicit(self):
+        response = self.client.post("/api/control", json={
+            "extended_hours": True, "test_mode": False, "paper_edge_research": True,
+            "strategy_mode": "trend", "crypto_strategy_mode": "trend",
+        })
+        self.assertEqual(response.status_code, 200)
+        control = self.client.get("/api/status").get_json()["selected_control"]
+        self.assertIs(control["extended_hours"], True)
+        self.assertIs(control["test_mode"], False)
+        self.assertIs(control["paper_edge_research"], True)
+        self.assertEqual(response.json["strategy_mode"], "trend")
+
+
 if __name__ == "__main__":
     unittest.main()

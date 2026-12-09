@@ -89,11 +89,15 @@ def safe_write_json(path: os.PathLike[str] | str, data: Any) -> None:
     os.replace(tmp, path)
 
 
+class ControlStateUnavailable(RuntimeError):
+    pass
+
+
 def patch_control(patch: Dict[str, Any]) -> Dict[str, Any]:
     with _CONTROL_LOCK:
-        control = safe_read_json(CONTROL_PATH, {})
+        control = safe_read_json(CONTROL_PATH, None)
         if not isinstance(control, dict):
-            control = {}
+            raise ControlStateUnavailable("control_unavailable")
         control.update(patch)
         control['control_revision'] = secrets.token_hex(12)
         safe_write_json(CONTROL_PATH, control)
@@ -3102,7 +3106,10 @@ def aep_protection_confirm():
 
 @app.get("/api/control")
 def api_control_get():
-    return jsonify(safe_read_json(CONTROL_PATH, {}))
+    control = safe_read_json(CONTROL_PATH, None)
+    if not isinstance(control, dict):
+        return jsonify(ok=False, error="control_unavailable"), 503
+    return jsonify(control)
 
 
 @app.post("/api/control")
@@ -3131,14 +3138,17 @@ def api_control_post():
         if not valid:
             return jsonify(ok=False,error='invalid_'+key),400
     with _CONTROL_LOCK:
-        current = safe_read_json(CONTROL_PATH,{})
+        current = safe_read_json(CONTROL_PATH,None)
         if not isinstance(current,dict):
             return jsonify(ok=False,error='control_unavailable'),503
         if current.get('kill') and patch.get('armed') and not patch.get('paused',False):
             return jsonify(ok=False,error='reset_emergency_stop_first'),409
         if patch.get('kill') is True:
             patch.update(armed=False,paused=True)
-        return jsonify(patch_control(patch))
+        try:
+            return jsonify(patch_control(patch))
+        except ControlStateUnavailable:
+            return jsonify(ok=False, error="control_unavailable"), 503
 
 
 @app.get("/api/status")
@@ -3155,9 +3165,11 @@ def api_status():
         defaults["saxo_sim"] = saxo
     # Under bandwidth savings, the motor status can be minutes behind the
     # preference saved in control.json. Keep the selector on the saved value.
-    saved_control = safe_read_json(CONTROL_PATH, {})
+    saved_control = safe_read_json(CONTROL_PATH, None)
+    if not isinstance(saved_control, dict):
+        defaults['control_unavailable'] = True
     if isinstance(saved_control, dict):
-        defaults['selected_control'] = {k: saved_control[k] for k in ('market_mode','activity_profile','armed','paused','kill','extended_hours','test_mode','control_revision') if k in saved_control}
+        defaults['selected_control'] = {k: saved_control[k] for k in ('market_mode','activity_profile','armed','paused','kill','extended_hours','test_mode','paper_edge_research','control_revision') if k in saved_control}
         selected = saved_control.get("strategy_mode")
         selected_crypto = saved_control.get("crypto_strategy_mode")
         if selected in {"scalp", "hype", "trend", "cross"}:
