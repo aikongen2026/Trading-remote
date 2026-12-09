@@ -2796,11 +2796,17 @@ function hudNavigate(target){
       add('Aksjefeed',st.market_data?.stock_feed);
       add('Kryptofeed (handelsstrøm)',health.crypto_stream);
       const discovery=st.intelligence?.world?.crypto_discovery||{},full=discovery.full_catalog||{};
-      add('Krypto: tilgjengelige analysepar',full.catalog_count??discovery.catalog_count??'Ukjent');
-      add('Krypto: USD / øvrige valutakryss',full.catalog_count==null?'Ukjent':full.usd_count+' / '+full.cross_count);
-      add('Krypto: undersøkt ved siste observasjon',full.quote_attempted_count??discovery.scanned_count??'Ukjent');
-      add('Krypto: komplett kursgrunnlag',full.complete_bars??discovery.complete_bars??'Ukjent');
-      add('Krypto: forskningsstatus',full.state||discovery.state||'Venter');
+      const fullKnown=Number.isInteger(full.catalog_count);
+      const usdOnly=n=>n==null?'Ukjent':n+' (kun USD)';
+      add('Krypto: tilgjengelige analysepar',fullKnown?full.catalog_count+' (siste katalog)':'Ukjent');
+      add('Krypto: USD / øvrige valutakryss',fullKnown?full.usd_count+' / '+full.cross_count:(discovery.catalog_count??'Ukjent')+' / Ukjent');
+      add('Krypto: undersøkt ved siste observasjon',fullKnown?full.quote_attempted_count:usdOnly(discovery.scanned_count));
+      add('Krypto: komplett kursgrunnlag',fullKnown?full.complete_bars:usdOnly(discovery.complete_bars));
+      const observed=Date.parse(fullKnown?full.asof:discovery.asof);
+      add('Krypto: siste katalogobservasjon',Number.isFinite(observed)?new Intl.DateTimeFormat('nb-NO',{timeZone:'Europe/Oslo',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).format(new Date(observed)):'Ukjent');
+      add('Krypto: forskningsstatus',full.restored_from_archive===true?'RESTORED · '+(full.state||'Ukjent'):(full.state||discovery.state||'Venter'));
+      const cryptoRunning=st.paper===true&&st.auth_ok===true&&st.crypto_24_7===true&&st.engine_state==='RUNNING'&&st.armed===true&&st.paused===false&&st.kill===false&&st.test_mode===false;
+      add('Krypto: handelsmotor',cryptoRunning?'PAPER aktiv – signalstyrt':'Ikke bekreftet aktiv',cryptoRunning?'ok':'warn');
       add('Aksjestrøm',health.stock_stream);
       add('Nyheter',health.alpaca_news);
       add('GDELT',health.gdelt);
@@ -2808,11 +2814,15 @@ function hudNavigate(target){
       add('Saxo SIM',st.saxo_sim?.state);
       add('Saxo API-feil',st.saxo_sim?.failed_endpoint||'-');
       const symbols=Object.entries(st.symbols||{}).filter(([sym,x])=>x?.market==='CRYPTO');
+      const evaluated=symbols.filter(([sym,x])=>typeof x.signal==='number'&&Number.isFinite(x.signal));
+      add('Krypto: positive signaler',evaluated.length?evaluated.filter(([sym,x])=>x.signal>0).length+' av '+evaluated.length+' vurdert'+(evaluated.length<symbols.length?' · '+(symbols.length-evaluated.length)+' ukjent':''):'Ikke målt');
+      const cryptoBlocks=Object.entries(st.entry_diagnostics?.crypto_blockers||{});
+      add('Krypto: inngangsblokkeringer',cryptoBlocks.length?cryptoBlocks.map(([k,v])=>k+': '+v).join(', '):'Ingen rapportert');
       const stale=symbols.filter(([sym,x])=>x.debug?.quote_fresh===false||String(x.action||'').startsWith('QUOTE_STALE'));
       const unknown=symbols.filter(([sym,x])=>x.debug?.quote_fresh==null&&!String(x.action||'').startsWith('QUOTE_STALE'));
       const oldBars=symbols.filter(([sym,x])=>x.debug?.bar_fresh===false);
       add('Krypto: gamle kurser',stale.length+' av '+symbols.length+(unknown.length?' • ukjent '+unknown.length:''),stale.length||unknown.length?'warn':'ok');
-      if(stale.length)add('Utdaterte symboler',stale.map(([sym,x])=>sym+' ('+(x.debug?.quote_age_sec??'?')+' s)').join(', '),'warn');
+      if(stale.length)add('Utdaterte symboler',stale.map(([sym,x])=>sym+' ('+(x.debug?.quote_age_sec==null?'kursalder ukjent':x.debug.quote_age_sec+' s')+')').join(', '),'warn');
       add('Krypto: gamle kursbarer',symbols.length?oldBars.length+' av '+symbols.length:'Ikke målt',!symbols.length||oldBars.length?'warn':'ok');
       add('Status',st.engine_state,st.engine_state==='RUNNING'?'ok':'warn');
       const degraded=Object.entries(health).filter(([key,value])=>/DEGRADED|ERR|CONFIG_REQUIRED/.test(String(value||'')));
@@ -2822,7 +2832,7 @@ function hudNavigate(target){
       if(configuration.length)notes.push('Kildeoppsett mangler for '+configuration.map(([key])=>key).join(', ')+'. Dette krever konfigurasjon og løses ikke ved å vente.');
       if(retryable.length)notes.push('Midlertidige kildefeil: '+retryable.map(([key])=>key).join(', ')+'. Nye forsøk styres per kilde. Se kildestatus i Verdenssituasjon for tidspunkt og datagrunnlag.');
       if(!degraded.length)notes.push('Ingen rapporterte kildefeil. Antall nye saker og innholdets alder vises i Verdenssituasjon.');
-      if(stale.length)notes.push('Ferskhetskravet for krypto er ikke oppfylt for '+stale.length+' symboler. Tilkoblet strøm er ikke det samme som ferske kurser. Sikkerhetssperren for nye handler beholdes.');
+      if(stale.length)notes.push('Ferskhetskravet for krypto er ikke oppfylt for '+stale.length+' symboler. Tilkoblet strøm er ikke det samme som ferske kurser. Sikkerhetssperren for nye handler beholdes for berørte symboler.');
       if(notes.length)footerNote='<p class="hudPanelNote">'+safeHtml(notes.join(' '))+'</p>';
     }else{
       const diag=st.entry_diagnostics||{};

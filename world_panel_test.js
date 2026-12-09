@@ -90,3 +90,10 @@ assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/73 kryptopar totalt/);
 assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/ETH\/BTC/);
 assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/0\.50 BTC omsatt/);
 assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/Ingen ordreautoritet/);
+
+// A restored historical observation retains its original time and scope.
+data.world.crypto_discovery.full_catalog.restored_from_archive=true;
+panel.render(data,doc,now);
+assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/Gjenopprettet arkivobservasjon/);
+assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/ikke ny skanning/);
+assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/73 kryptopar totalt/);
