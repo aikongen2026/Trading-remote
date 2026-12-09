@@ -125,3 +125,6 @@ PR 134 is merged and deployed on 64a91f9, 780 unit tests, safety test, 10 exact-
 
 ### 2026-12-09 — crypto ENTRY evidence repaired
 - PR 137 fixes the missing exact plan/quote and broker submission metadata for future crypto ENTRY records. Four red-green regressions, 793 tests, safety and eleven exact-head CI workflows passed. Merged 7d79f4a; verify running deployment and a naturally qualified future order before claiming complete runtime evidence. Prior historical unknown fields remain unknown; exact broker identity is not proof of net P/L. The existing positive-net requirement remains; no verified resumed trading at merge.
+
+### 2026-12-09 — distinguish legacy premarket behavior from current pilot scope
+- The older pre-pilot path supported Extended limit entries; the later explicitly selected PR 116 mode retains regular-session-only entry. Exact archived evidence and isolated predicate replay confirm this difference. Preserve current scope and all guards; changing it is a separate policy/risk decision, not a repair to ProfitEngine. IEX official premarket hours and direct quote evidence explain current pre-feed staleness. Crypto historical accepted EV arithmetic agrees with the current unchanged formula. Runtime fill acceptance remains open; do not claim a repair or trade from a replay.
