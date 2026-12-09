@@ -76,7 +76,7 @@ def read_json(path,limit=256*1024):
 # A restart intentionally loses this slot; the persistent model is untouched.
 _MODEL_LOCK=threading.Lock()
 _MODEL_RUNTIME=None
-MODEL_LIMIT=64*1024
+from research_archive import MAX_JSON as MODEL_LIMIT
 
 def publish_runtime_model(root,raw):
     global _MODEL_RUNTIME
