@@ -15,7 +15,7 @@
     </section>
     <div id="mtChartWorkspace" class="mtWorkspace">
       <div class="mtToolbar">
-        <label class="mtSymbolLabel">Symbol<input id="mtSymbol" list="mtSymbolOptions" value="SPY" maxlength="20" autocomplete="off" spellcheck="false" aria-label="Velg aksje, ETF eller kryptopar"><datalist id="mtSymbolOptions"></datalist></label>
+        <label class="mtSymbolLabel">Symbol<select id="mtSymbol" aria-label="Velg aksje, ETF eller kryptopar"><option value="" disabled selected>Velg symbol …</option></select></label>
         <label>Intervall<select id="mtInterval" aria-label="Tidsintervall per lysestake"><option value="1m">1 min</option><option value="5m" selected>5 min</option><option value="15m">15 min</option><option value="1h">1 time</option><option value="1d">1 dag</option></select></label>
         <div class="mtIndicators" role="group" aria-label="Indikatorer">
           <label><input id="mtSma" type="checkbox" checked>SMA 20 / 50</label>
@@ -23,8 +23,8 @@
           <label><input id="mtRsi" type="checkbox" checked>RSI 14</label>
           <label><input id="mtMacd" type="checkbox">MACD</label>
         </div>
-        <button id="mtRefresh" type="button">↻ Oppdater</button>
-        <a id="mtTradingView" href="https://www.tradingview.com/chart/?symbol=AMEX%3ASPY" target="_blank" rel="noopener noreferrer">Åpne i TradingView ↗</a>
+        <button id="mtRefresh" type="button" disabled>↻ Oppdater</button>
+        <a id="mtTradingView" hidden target="_blank" rel="noopener noreferrer">Åpne i TradingView ↗</a>
       </div>
       <div class="mtGrid">
         <main class="mtCharts">
@@ -33,7 +33,7 @@
           <div id="mtOhlc" class="mtOhlc">Kurs · åpning · høy · lav · slutt · volum</div>
           <div class="mtPriceWrap">
             <div id="mtPriceChart" class="mtPriceChart" aria-label="Kursgraf med faktiske kjøp og salg"></div>
-            <div id="mtChartEmpty" class="mtChartEmpty">Henter kursdata …</div>
+            <div id="mtChartEmpty" class="mtChartEmpty">Velg et symbol i nedtrekksmenyen for å se grafen.</div>
           </div>
           <div id="mtRsiChart" class="mtIndicatorChart" data-indicator="RSI 14" aria-label="Relativ styrkeindeks"></div>
           <div id="mtMacdChart" class="mtIndicatorChart" data-indicator="MACD 12 / 26 / 9" aria-label="MACD" hidden></div>
@@ -58,7 +58,7 @@
           </div>
           <div id="mtWatchlist" class="mtWatchlist" aria-label="Velg symbol"></div>
           <div id="mtPosition" class="mtPosition" aria-live="polite"></div>
-          <p class="mtSmallNote">Velg et symbol for å se kursgrafen og utførte kjøp/salg. Kontohistorikken kan også inneholde manuelle handler. «Posisjoner / handler» viser bekreftede åpne posisjoner og avsluttede handler siste 7 dager. Filtrene endrer bare visningen.</p>
+          <details class="mtSmallNote"><summary>Om symboler og handler</summary><p>Velg et symbol for å se kursgrafen og utførte kjøp/salg. Kontohistorikken kan også inneholde manuelle handler. «Posisjoner / handler» viser bekreftede åpne posisjoner og avsluttede handler siste 7 dager. Filtrene endrer bare visningen.</p></details>
         </aside>
       </div>
     </div>

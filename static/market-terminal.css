@@ -33,8 +33,8 @@
 #mtOverlay .mtWorkspace{display:flex;flex-direction:column;min-height:0;flex:1}
 #mtOverlay .mtToolbar{display:flex;gap:13px;align-items:flex-end;flex-wrap:wrap;padding:11px 18px;border-bottom:1px solid #203346;flex:none;background:#0d1723}
 #mtOverlay .mtToolbar>label{font-size:10px;display:grid;gap:4px;color:#91a8bd}
-#mtOverlay .mtToolbar .mtSymbolLabel{width:130px}
-#mtOverlay .mtToolbar #mtSymbol{font-weight:700;font-size:14px;text-transform:uppercase}
+#mtOverlay .mtToolbar .mtSymbolLabel{width:175px;max-width:100%}
+#mtOverlay .mtToolbar #mtSymbol{width:100%;font-weight:650;font-size:13px;color-scheme:dark;padding-right:24px}
 #mtOverlay .mtToolbar select{height:35px}
 #mtOverlay .mtToolbar>a{align-self:center;margin-left:auto}
 #mtOverlay .mtIndicators{display:flex;gap:11px;align-items:center;flex-wrap:wrap;min-height:35px}
@@ -69,6 +69,9 @@
 #mtOverlay .mtTrades th,#mtOverlay .mtTrades td{padding:7px 10px;white-space:nowrap;text-align:left;border-bottom:1px solid #1b2d40;background:transparent;box-shadow:none}
 #mtOverlay .mtTrades th{font-size:9px;font-weight:600;text-transform:uppercase;color:#8fa8bc}
 #mtOverlay .mtSidebar{min-height:0;overflow:auto;display:flex;flex-direction:column;gap:10px;border-left:1px solid #26394c;background:#0d1927;padding:14px 12px}
+/* Non-list content must keep its intrinsic height. Only the watchlist may shrink.
+   The sidebar itself scrolls when the viewport cannot fit all content. */
+#mtOverlay .mtSidebar>:not(.mtWatchlist){flex:0 0 auto;min-width:0}
 #mtOverlay .mtSidebarHead p{font-size:10px;color:#809bb4;margin-top:3px}
 #mtOverlay .mtFilterRow{display:grid;grid-template-columns:1fr 1fr;gap:7px}
 #mtOverlay .mtFilterRow select{width:100%;font-size:10px;padding:7px 5px}
@@ -84,9 +87,14 @@
 #mtOverlay .mtPositive,#mtOverlay .pos{color:#3cdda7}
 #mtOverlay .mtNegative,#mtOverlay .neg{color:#f77d88}
 #mtOverlay .mtMuted{color:#8ba4b9}
-#mtOverlay .mtPosition{font-size:11px;line-height:1.7;background:#091420;border:1px solid #253b50;border-radius:7px;padding:11px;white-space:pre-line;min-height:72px}
-#mtOverlay .mtPositionLine{display:flex;justify-content:space-between;gap:8px}
-#mtOverlay .mtSmallNote{font-size:10px;color:#819bb2;line-height:1.5}
+#mtOverlay .mtPosition{display:grid;gap:5px;font-size:11px;line-height:1.55;background:#091420;border:1px solid #253b50;border-radius:7px;padding:11px;overflow-wrap:anywhere;min-height:72px}
+#mtOverlay .mtPositionLine{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:3px 8px}
+#mtOverlay .mtPositionLine strong{min-width:0;text-align:right;overflow-wrap:anywhere}
+#mtOverlay .mtPosition small{display:block;line-height:1.5}
+#mtOverlay .mtPositionDetails{border-top:1px solid #253b50;padding-top:7px}
+#mtOverlay .mtPositionDetails summary,#mtOverlay .mtSmallNote summary{cursor:pointer;color:#a9c5d8;font-weight:600;line-height:1.5}
+#mtOverlay .mtPositionDetails p,#mtOverlay .mtSmallNote p{margin-top:6px;overflow-wrap:anywhere}
+#mtOverlay .mtSmallNote{font-size:10px;color:#819bb2;line-height:1.5;overflow-wrap:anywhere}
 #mtOverlay .mtFooter{font-size:9px;color:#7590a7;letter-spacing:.3px;padding:7px 18px;background:#0a1521;border-top:1px solid #213548;flex:none}
 #mtOverlay .mtExternalPanel{padding:16px 18px;display:flex;flex-direction:column;gap:12px;flex:1;min-height:0}
 #mtOverlay .mtExternalIntro{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex:none}
@@ -129,4 +137,4 @@
 @media(max-width:1200px){#mtOverlay .mdFilters{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media(max-width:720px){#mtOverlay .mdPanel{padding:12px}#mtOverlay .mdIntro{flex-direction:column;gap:8px}#mtOverlay .mdFilters{grid-template-columns:repeat(2,minmax(0,1fr))}#mtOverlay .mdEvidence{grid-template-columns:1fr}#mtOverlay .mtViewTabs{padding:1px;gap:1px}#mtOverlay .mdCounts{gap:8px 20px}#mtOverlay .mdCount strong{font-size:16px}}
 @media(max-width:1000px){#mtOverlay .mtToolbar{gap:9px;padding:9px 12px}#mtOverlay .mtGrid{grid-template-columns:minmax(0,1fr) 240px}#mtOverlay .mtIndicators{gap:7px}#mtOverlay .mtToolbar>a{margin-left:0}#mtOverlay .mtChartFoot{justify-content:flex-start;gap:7px 16px}}
-@media(max-width:720px){#mtOverlay{padding:0}#mtOverlay .mtPanel{height:100dvh;border-radius:0;border:0}#mtOverlay .mtHeader{padding:11px 12px}#mtOverlay h2{font-size:16px}#mtOverlay .mtEyebrow{font-size:8px;letter-spacing:.9px}#mtOverlay .mtHeaderActions{gap:4px}#mtOverlay .mtHeaderActions button{font-size:10px;padding:6px 8px}#mtOverlay .mtHeaderActions #mtFullscreen{display:none}#mtOverlay .mtGrid{display:flex;flex-direction:column;overflow:auto}#mtOverlay .mtCharts{overflow:visible;flex:none;min-height:500px}#mtOverlay .mtPriceWrap{height:340px;flex:none}#mtOverlay .mtSidebar{overflow:visible;border-left:0;border-top:1px solid #26394c;flex:none}#mtOverlay .mtWatchlist{max-height:240px;min-height:120px;flex:none}#mtOverlay .mtIndicators{order:3;width:100%;min-height:24px;gap:13px}#mtOverlay .mtToolbar .mtSymbolLabel{width:110px}#mtOverlay .mtToolbar>a{font-size:10px;margin-left:auto}#mtOverlay .mtToolbar button{font-size:10px}#mtOverlay .mtExternalIntro{flex-direction:column}#mtOverlay .mtExternalPanel{padding:12px}#mtOverlay .mtFooter{font-size:8px;padding:5px 12px}}
+@media(max-width:720px){#mtOverlay{padding:0}#mtOverlay .mtPanel{height:100dvh;border-radius:0;border:0}#mtOverlay .mtHeader{padding:11px 12px}#mtOverlay h2{font-size:16px}#mtOverlay .mtEyebrow{font-size:8px;letter-spacing:.9px}#mtOverlay .mtHeaderActions{gap:4px}#mtOverlay .mtHeaderActions button{font-size:10px;padding:6px 8px}#mtOverlay .mtHeaderActions #mtFullscreen{display:none}#mtOverlay .mtGrid{display:flex;flex-direction:column;overflow:auto}#mtOverlay .mtCharts{overflow:visible;flex:none;min-height:500px}#mtOverlay .mtPriceWrap{height:340px;flex:none}#mtOverlay .mtSidebar{overflow:visible;border-left:0;border-top:1px solid #26394c;flex:none}#mtOverlay .mtWatchlist{max-height:240px;min-height:120px;flex:none}#mtOverlay .mtIndicators{order:3;width:100%;min-height:24px;gap:13px}#mtOverlay .mtToolbar .mtSymbolLabel{width:150px}#mtOverlay .mtToolbar>a{font-size:10px;margin-left:auto}#mtOverlay .mtToolbar button{font-size:10px}#mtOverlay .mtExternalIntro{flex-direction:column}#mtOverlay .mtExternalPanel{padding:12px}#mtOverlay .mtFooter{font-size:8px;padding:5px 12px}}
