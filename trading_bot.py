@@ -259,10 +259,22 @@ def ensure_control_file() -> Dict[str, Any]:
     stay intact, while new intelligence defaults and recommended market symbols
     are merged automatically after a cloud code update.
     """
-    control = safe_read_json(CONTROL_PATH, {})
-    if not isinstance(control, dict):
+    try:
+        with open(CONTROL_PATH, "r", encoding="utf-8") as f:
+            control = json.load(f)
+    except FileNotFoundError:
         control = {}
-    changed = not os.path.exists(CONTROL_PATH)
+        changed = True
+    except (OSError, ValueError):
+        control = None
+        changed = False
+    else:
+        changed = False
+    if not isinstance(control, dict):
+        # Preserve unreadable operator state; do not persist default settings.
+        fallback = json.loads(json.dumps(DEFAULT_CONTROL))
+        fallback["_control_file_unavailable"] = True
+        return fallback
 
     old_version = int(control.get("config_version", 0) or 0)
     # Add any newly introduced settings, never overwrite existing user settings.
