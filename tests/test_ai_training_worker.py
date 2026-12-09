@@ -118,6 +118,83 @@ class TrainingWorkerTests(unittest.TestCase):
             self.assertEqual(read_current_model(Path(d)),{})
 
 
+    def expanded_model(self, now, records=900):
+        # Representative bounded structured research diagnostics, not raw
+        # market records or credentials. Retain every cohort and diagnostic.
+        return {'version':VERSION,'asof':datetime.fromtimestamp(now,timezone.utc).isoformat(),
+                'mode':'PAPER_SHADOW_ONLY','order_authority':False,'auto_promotion':False,
+                'model_id':'1123456789abcdef','trained_models':1,
+                'models':{'pilot_stock':{'state':'TRAINED_SHADOW'},
+                          **{'v7_'+kind+'_'+market:{'state':'INSUFFICIENT_EVIDENCE',
+                              'order_authority':False,'auto_promotion':False,'activation_ready':False}
+                              for kind in ('entry','exit') for market in ('stock','crypto')}},
+                'sources':{'v7_replay':{'diagnostics':[
+                    {'observations':i,'matched':i//2,'missing':i-i//2,
+                     'net_mark_bps':-12.25,'coverage_state':'PARTIAL'}
+                    for i in range(records)]}}}
+
+    def test_expanded_v7_model_is_archived_and_read_without_truncation(self):
+        from research_archive import inventory
+        from trading_intelligence_v6 import read_current_model
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            stamp=lambda t:datetime.fromtimestamp(t,timezone.utc).isoformat()
+            (root/'status.json').write_text(json.dumps({'paper':True,'auth_ok':True,'last_update':stamp(NOW)}))
+            old={**self.expanded_model(NOW-21601,1),'model_id':'0123456789abcdef'}
+            (root/MODEL_FILE).write_text(json.dumps(old))
+            new=self.expanded_model(NOW)
+            self.assertGreater(len(json.dumps(new,separators=(',',':')).encode()),65536)
+            self.assertLess(len(json.dumps(new,separators=(',',':')).encode()),262144)
+            with patch('ai_training_worker.disk_budget',return_value={'small_research_allowed':True,'telemetry_allowed':True}),patch('ai_training_worker.admission',return_value=True),patch('ai_training_worker.train',return_value=new):
+                self.assertEqual(tick(root,NOW)['state'],'COMPLETED')
+                self.assertEqual(read_current_model(root),{**new,'storage_mode':'PERSISTENT_FILE'})
+                self.assertEqual(tick(root,NOW+1)['state'],'CURRENT')
+                self.assertEqual(inventory(root)['records']['model'],2)
+            self.assertFalse(HEAVY_WORK_LOCK.locked())
+
+    def test_expanded_v7_model_in_ram_only_preserves_disk_and_authority(self):
+        from trading_intelligence_v6 import read_current_model
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            (root/'status.json').write_text(json.dumps({'paper':True,'auth_ok':True,
+                'last_update':datetime.fromtimestamp(NOW,timezone.utc).isoformat()}))
+            old=self.expanded_model(NOW-21601,1)
+            (root/MODEL_FILE).write_text(json.dumps(old))
+            before={p.name:p.read_bytes() for p in root.iterdir()}
+            new=self.expanded_model(NOW)
+            budget={'small_research_allowed':False,'telemetry_allowed':False,
+                    'new_entries_blocked':False,'remaining_bytes':23*1048576}
+            with patch('ai_training_worker.disk_budget',return_value=budget),patch('ai_training_worker.admission',return_value=True),patch('ai_training_worker.train',return_value=new):
+                self.assertEqual(tick(root,NOW)['state'],'COMPLETED_RAM_ONLY')
+                self.assertEqual(read_current_model(root),{**new,'storage_mode':'VOLATILE_RAM_ONLY'})
+                self.assertEqual(tick(root,NOW+1)['state'],'CURRENT')
+            self.assertEqual(before,{p.name:p.read_bytes() for p in root.iterdir()})
+
+    def test_model_over_archive_budget_remains_deferred_with_size_evidence(self):
+        from trading_intelligence_v6 import read_current_model,publish_runtime_model
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            (root/'status.json').write_text(json.dumps({'paper':True,'auth_ok':True,
+                'last_update':datetime.fromtimestamp(NOW,timezone.utc).isoformat()}))
+            old=self.expanded_model(NOW-21601,1)
+            (root/MODEL_FILE).write_text(json.dumps(old))
+            before={p.name:p.read_bytes() for p in root.iterdir()}
+            new=self.expanded_model(NOW,4000)
+            raw=json.dumps(new,sort_keys=True,allow_nan=False,separators=(',',':')).encode()
+            self.assertGreater(len(raw),262144)
+            with patch('ai_training_worker.disk_budget',return_value={'small_research_allowed':True,'telemetry_allowed':True}),patch('ai_training_worker.admission',return_value=True),patch('ai_training_worker.train',return_value=new):
+                result=tick(root,NOW)
+            self.assertEqual(result,{'state':'SIZE_DEFERRED','model_bytes':len(raw),'limit_bytes':262144})
+            self.assertEqual(before,{p.name:p.read_bytes() for p in root.iterdir()})
+            self.assertEqual(read_current_model(root),{**old,'storage_mode':'PERSISTENT_FILE'})
+            with self.assertRaisesRegex(ValueError,'runtime_model_size'):
+                publish_runtime_model(root,raw)
+            (root/MODEL_FILE).write_bytes(raw)
+            self.assertEqual(read_current_model(root),{})
+            self.assertFalse(HEAVY_WORK_LOCK.locked())
+
+
+
 class TrainingCacheRecoveryTests(unittest.TestCase):
     def guard(self, raw, *, allowed=True, inactive=340):
         return {'allowed':allowed,'available':True,
