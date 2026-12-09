@@ -1153,42 +1153,78 @@ class IntelligenceEngine:
                 if bar["t"] and bar["c"] > 0:
                     self.stream_bar_history[key].append(bar)
 
+    @staticmethod
+    def _raise_stock_stream_error(message):
+        code = message.get("code")
+        error = (PermissionError("stock_stream_access_denied") if type(code) is int and code in {401, 402, 409}
+                 else RuntimeError("stock_stream_provider_error"))
+        error.provider_code = code if type(code) is int and 400 <= code <= 599 else None
+        raise error
+
+    def _stock_stream_handshake(self, ws, symbols, feed):
+        """Require authentication and actual quote/bar subscriptions before reporting coverage."""
+        for _ in range(3):
+            messages = self._crypto_stream_messages(ws.recv())
+            for message in messages:
+                if message.get("T") == "error":
+                    self._raise_stock_stream_error(message)
+            if any(m.get("T") == "success" and m.get("msg") == "authenticated" for m in messages):
+                break
+        else:
+            raise PermissionError("stock_stream_auth_not_confirmed")
+        ws.send(json.dumps({"action": "subscribe", "quotes": symbols, "bars": symbols}))
+        expected = set(symbols)
+        for _ in range(3):
+            messages = self._crypto_stream_messages(ws.recv())
+            for message in messages:
+                if message.get("T") == "error":
+                    self._raise_stock_stream_error(message)
+            for message in messages:
+                if message.get("T") == "subscription":
+                    quotes = expected.intersection(message.get("quotes") or [])
+                    bars = expected.intersection(message.get("bars") or [])
+                    if not quotes and not bars:
+                        raise RuntimeError("stock_stream_empty_subscription")
+                    # Only count confirmed symbols; partial coverage is not a full connection.
+                    if quotes == expected and bars == expected:
+                        return f"CONNECTED:{len(expected)}:{feed.upper()}"
+                    return (f"DEGRADED:PARTIAL_SUBSCRIPTION:{len(quotes)}/{len(expected)}:"
+                            f"{len(bars)}/{len(expected)}:{feed.upper()}")
+        raise RuntimeError("stock_stream_subscription_not_confirmed")
+
     def _stock_stream_loop(self) -> None:
         feed = str(getattr(self.cfg, "stock_feed", "iex") or "iex").lower()
         if feed not in {"iex", "sip", "delayed_sip"}:
             feed = "iex"
         url = f"wss://stream.data.alpaca.markets/v2/{feed}"
+        symbols = list(self.stock_stream_symbols)
         while not self._stop.is_set():
             ws = None
             try:
                 headers = [f"APCA-API-KEY-ID: {self.cfg.key}", f"APCA-API-SECRET-KEY: {self.cfg.secret}"]
                 ws = websocket.create_connection(url, header=headers, timeout=20)
-                # Consume connected/authenticated messages from handshake auth.
-                for _ in range(3):
-                    try:
-                        raw = ws.recv()
-                        msgs = json.loads(raw) if raw else []
-                        if isinstance(msgs, list) and any(isinstance(x, dict) and x.get("msg") == "authenticated" for x in msgs):
-                            break
-                    except Exception:
-                        break
-                ws.send(json.dumps({"action":"subscribe","quotes":self.stock_stream_symbols,"bars":self.stock_stream_symbols}))
+                self.source_health["stock_stream"] = self._stock_stream_handshake(ws, symbols, feed)
                 ws.settimeout(30)
-                self.source_health["stock_stream"] = f"CONNECTED:{len(self.stock_stream_symbols)}:{feed.upper()}"
                 while not self._stop.is_set():
                     try:
                         raw = ws.recv()
-                    except Exception:
-                        break
-                    if not raw:
+                    except websocket.WebSocketTimeoutException:
+                        # A quiet market is not a disconnect. Freshness is checked on the quotes.
+                        ws.ping()
                         continue
-                    msgs = json.loads(raw)
-                    if isinstance(msgs, dict): msgs = [msgs]
-                    for m in msgs if isinstance(msgs, list) else []:
-                        if isinstance(m, dict): self._consume_stream_message(m, "STOCK", feed=feed)
+                    if not raw:
+                        raise ConnectionError("stock_stream_closed")
+                    messages = self._crypto_stream_messages(raw)
+                    for message in messages:
+                        if message.get("T") == "error":
+                            self._raise_stock_stream_error(message)
+                        if message.get("T") in {"q", "b", "u"}:
+                            self._consume_stream_message(message, "STOCK", feed=feed)
                 self.source_health["stock_stream"] = "RECONNECTING"
             except Exception as exc:
-                self.source_health["stock_stream"] = f"ERR:{type(exc).__name__}"
+                code = getattr(exc, "provider_code", None)
+                suffix = f":{code}" if type(code) is int and 400 <= code <= 599 else ""
+                self.source_health["stock_stream"] = f"ERR:{type(exc).__name__}{suffix}"
             finally:
                 try:
                     if ws: ws.close()
