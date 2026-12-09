@@ -23,7 +23,13 @@ const exercise=() => {
   check(select.tagName==='SELECT','Symbol control must be a native dropdown');
   check(select.value==='','Generic opening must not preselect a ticker');
   check(select.options && Array.from(select.options).some(o=>o.value==='ETH/USD'),'Crypto is selectable from the dropdown');
+  select.value='__all__';select.dispatchEvent(new Event('change'));
+  const allPanel=by('mtAllResults');
+  check(!allPanel.hidden && by('mtSingleChart').hidden,'All displays the result table, not empty charts');
+  check(by('mtAllRows').children.length===76,'All contains every listed stock and crypto symbol');
+  check(allPanel.scrollWidth<=allPanel.clientWidth+1,'All table must fit the results panel');
   api.open('ETH/USD');
+  check(allPanel.hidden && !by('mtSingleChart').hidden,'Single symbol restores original chart');
   check(select.value==='ETH/USD','The visible dropdown must identify the displayed chart');
   api.updateStatus(status);
   check(select.value==='ETH/USD','Polling cannot clear the selected symbol');

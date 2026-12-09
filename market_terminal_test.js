@@ -147,7 +147,7 @@ function harness(options={}) {
   }
   const ids=['mtOverlay','mtChartWorkspace','mtClose','mtFullscreen','mtRefresh','mtSymbol','mtSymbolOptions','mtInterval',
     'mtSma','mtBands','mtRsi','mtMacd','mtPriceChart','mtRsiChart','mtMacdChart','mtChartEmpty','mtOhlc',
-    'mtStatus','mtSource','mtWarnings','mtWatchlist','mtSearch','mtFilter','mtSort','mtPosition','mtFills','mtCount','mtTradingView',
+    'mtSingleChart','mtAllResults','mtAllRows','mtAllSummary','mtStatus','mtSource','mtWarnings','mtWatchlist','mtSearch','mtFilter','mtSort','mtPosition','mtFills','mtCount','mtTradingView',
     'mtUniverseCounts','mtUniverseNote','mtListCount','mtAlternative','mtAlternativeNote','mtOneMinute'];
   for(const id of ids){
     const tag=['mtClose','mtFullscreen','mtRefresh','mtOneMinute'].includes(id)?'button':['mtInterval','mtFilter','mtSort'].includes(id)?'select':
@@ -464,8 +464,56 @@ async function testExplicitSymbolChoice() {
   h.api.close();
 }
 
+
+async function testAllResultsChoice() {
+  const status=sampleStatus(),now=new Date().toISOString();
+  status.symbols['ETH/USD']={market:'CRYPTO',pnl:{realized_state:'INCOMPLETE',
+    realized_asof:now,open_state:'FLAT',open_asof:now}};
+  const h=harness({status,abortReject:false});
+  h.api.open();await tick();
+  assert.equal(h.elements.mtSymbol.value,'','Keep the existing empty default');
+  assert.ok(h.elements.mtSymbol.children.some(node=>node.tagName==='OPTION' && node.value==='__all__' && node.textContent==='Alle'),'All must be an explicit dropdown option');
+  h.elements.mtFilter.value='stocks';await h.fire('mtFilter','change');
+  h.elements.mtSymbol.value='__all__';await h.fire('mtSymbol','change');
+  assert.equal(h.elements.mtAllResults.hidden,false);
+  assert.equal(h.elements.mtSingleChart.hidden,true);
+  assert.equal(h.chartRequests().length,0,'All is a local result view, not a market symbol');
+  assert.equal(h.elements.mtRefresh.disabled,true);
+  assert.equal(h.elements.mtInterval.disabled,true);
+  const rows=h.elements.mtAllRows.children;
+  assert.equal(rows.length,3,'All includes crypto even when the side list is filtered');
+  const row=name=>rows.find(r=>r.children[0].textContent===name);
+  assert.match(row('AAPL').textContent,/−4,00 USD/);
+  assert.match(row('AAPL').textContent,/\+2,00 USD/);
+  assert.match(row('ETH/USD').textContent,/Ufullstendig/);
+  assert.match(row('MSFT').textContent,/Ingen avsluttede/);
+  h.api.updateStatus({...status,symbols:{...status.symbols,ZZZ:{market:'STOCK',pnl:{}}}});
+  assert.equal(h.elements.mtSymbol.value,'__all__');
+  assert.equal(h.elements.mtAllRows.children.length,4);
+  await h.advanceTime(661000);
+  assert.match(h.elements.mtAllRows.textContent,/Utdatert/);
+  h.api.open('AAPL');await tick();
+  assert.equal(h.elements.mtAllResults.hidden,true);
+  assert.equal(h.elements.mtSingleChart.hidden,false);
+  assert.equal(h.elements.mtInterval.disabled,false);
+  assert.equal(h.chartRequests().length,1);
+  const pending=h.chartRequests()[0];
+  h.elements.mtSymbol.value='__all__';await h.fire('mtSymbol','change');
+  assert.equal(pending.init.signal.aborted,true);
+  await h.reply(pending,payload('AAPL'));
+  assert.equal(h.elements.mtAllResults.hidden,false);
+  assert.equal(h.elements.mtSymbol.value,'__all__');
+  await h.advanceRefresh();
+  assert.equal(h.chartRequests().length,1,'No chart polling in All mode');
+  h.api.close();h.api.open();await tick();
+  assert.equal(h.elements.mtSymbol.value,'');
+  assert.equal(h.elements.mtAllResults.hidden,true);
+  assert.equal(h.elements.mtSingleChart.hidden,false);
+  h.api.close();
+}
+
 const watchdog=setTimeout(()=>{console.error('market_terminal_test: asynchronous test did not finish');process.exitCode=1;},5000);
 (async()=>{
-  testMath();testUniverse();testOfficialVendorApi();await testExplicitSymbolChoice();await testLifecycle();await testRacesAndVisibility();await testHonestFailuresAndKeyboard();await testClosedMarketAndFreshPosition();await testBoundedRetry();
+  testMath();testUniverse();testOfficialVendorApi();await testExplicitSymbolChoice();await testAllResultsChoice();await testLifecycle();await testRacesAndVisibility();await testHonestFailuresAndKeyboard();await testClosedMarketAndFreshPosition();await testBoundedRetry();
   console.log('market_terminal_test: passed (official LWC API, bounded data, indicators, freshness, safe rendering, visibility, cancellation, focus)');
 })().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>clearTimeout(watchdog));
