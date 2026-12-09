@@ -106,5 +106,56 @@ class FullCatalogTests(unittest.TestCase):
                 self.assertIsNone(rows["ETH/BTC"]["return_15m_bps"])
                 self.assertFalse(full["order_authority"])
 
+
+    def test_restart_recovers_last_full_catalog_without_new_market_calls(self):
+        with tempfile.TemporaryDirectory() as root:
+            worker,clock,calls=self.make_worker(root)
+            worker.run(["BTC/USD"])
+            expected=worker.report()["full_catalog"]
+            pending=worker.pending
+            clock[0]+=60
+            previous_calls=list(calls)
+            restored=CryptoUniverseResearch(root,worker.source_factory,admit=lambda:True,clock=lambda:clock[0])
+            restored.run(["BTC/USD"])
+            self.assertEqual(restored.report().get("full_catalog"),{**expected,"restored_from_archive":True})
+            self.assertEqual(restored.pending,pending)
+            self.assertEqual(restored.next_attempt,pending["due_at"])
+            self.assertEqual(calls,previous_calls)
+            clock[0]=pending["due_at"]
+            restored.run(["BTC/USD"])
+            fresh=restored.report()["full_catalog"]
+            self.assertNotIn("restored_from_archive",fresh)
+            self.assertGreater(fresh["asof"],expected["asof"])
+
+    def test_restart_preserves_partial_catalog_failure_and_timestamp(self):
+        with tempfile.TemporaryDirectory() as root:
+            worker,clock,calls=self.make_worker(root,failure="quotes")
+            worker.run(["BTC/USD"])
+            expected=worker.report()["full_catalog"]
+            clock[0]+=60
+            before=list(calls)
+            restored=CryptoUniverseResearch(root,worker.source_factory,admit=lambda:True,clock=lambda:clock[0])
+            restored.run(["BTC/USD"])
+            self.assertEqual(restored.report().get("full_catalog"),{**expected,"restored_from_archive":True})
+            self.assertEqual(restored.report()["full_catalog"]["state"],"HTTP_403")
+            self.assertEqual(calls,before)
+
+    def test_bad_catalog_archive_never_blocks_pending_usd_recovery(self):
+        for payload in (b"{}",b"x"*300000):
+            with self.subTest(size=len(payload)),tempfile.TemporaryDirectory() as root:
+                worker,clock,calls=self.make_worker(root)
+                worker.run(["BTC/USD"])
+                with connection(root) as db,db:
+                    db.execute("UPDATE records SET payload=? WHERE kind='crypto_catalog_observed'",(payload,))
+                clock[0]+=60
+                before=list(calls)
+                restored=CryptoUniverseResearch(root,worker.source_factory,admit=lambda:True,clock=lambda:clock[0])
+                restored.run(["BTC/USD"])
+                self.assertNotIn("full_catalog",restored.report())
+                self.assertEqual(restored.report()["state"],"RESTORED")
+                self.assertEqual(restored.pending,worker.pending)
+                self.assertEqual(calls,before)
+
+
 if __name__=="__main__":
     unittest.main()

@@ -19,6 +19,17 @@ class MarketHudLayoutTests(unittest.TestCase):
         self.assertIn("health.gdelt", page)
         self.assertIn("health.sec", page)
 
+    def test_catalog_scope_and_trade_health_are_distinct(self):
+        page = control_server.HTML
+        self.assertIn("fullKnown?full.catalog_count+' (siste katalog)':'Ukjent'", page)
+        self.assertIn("RESTORED · ", page)
+        self.assertIn("Krypto: siste katalogobservasjon", page)
+        self.assertIn("Krypto: handelsmotor", page)
+        self.assertIn("Krypto: positive signaler", page)
+        self.assertIn("Krypto: inngangsblokkeringer", page)
+        self.assertIn("kursalder ukjent", page)
+        self.assertIn("beholdes for berørte symboler", page)
+
 
 if __name__ == '__main__':
     unittest.main()

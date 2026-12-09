@@ -278,6 +278,60 @@ def load_history(root):
     return list(reversed(history)),pending
 
 
+def load_catalog_context(root, now):
+    """Recover one bounded historical display snapshot; never restore trading inputs."""
+    from research_archive import connection, NAME, MAX_JSON
+    if not (Path(root)/NAME).exists():
+        return None
+    prefix=CATALOG_CONTEXT_VERSION+":"
+    lower=prefix+"0"*16
+    upper=prefix+f"{int(now//PERIOD)*PERIOD:016d}"
+    with connection(root,timeout=.08,read_only=True) as db:
+        record=db.execute(
+            "SELECT record_key,digest,observed_at,substr(payload,1,?) FROM records "
+            "WHERE kind=? AND record_key>=? AND record_key<=? ORDER BY record_key DESC LIMIT 1",
+            (MAX_JSON+1,"crypto_catalog_observed",lower,upper)).fetchone()
+    if record is None:
+        return None
+    key,digest,archived_at,raw=record
+    if (not raw or len(raw)>MAX_JSON or hashlib.sha256(raw).hexdigest()!=digest
+            or not re.fullmatch(re.escape(prefix)+r"[0-9]{16}",key)):
+        raise ValueError("catalog_archive_integrity")
+    report=json.loads(raw)
+    if (not isinstance(report,dict) or report.get("version")!=CATALOG_CONTEXT_VERSION
+            or report.get("order_authority") is not False or report.get("auto_promotion") is not False
+            or not isinstance(report.get("state"),str) or len(report["state"])>128
+            or not isinstance(report.get("asof"),str)):
+        raise ValueError("catalog_archive_shape")
+    at=timestamp(report["asof"])
+    if (not math.isfinite(at) or not math.isfinite(archived_at) or at>now
+            or abs(at-archived_at)>.01 or at<int(key[-16:])):
+        raise ValueError("catalog_archive_time")
+    rows=report.get("rows")
+    if not isinstance(rows,list) or not 0<len(rows)<=MAX_CATALOG:
+        raise ValueError("catalog_archive_rows")
+    symbols=set()
+    for row in rows:
+        symbol=row.get("symbol") if isinstance(row,dict) else None
+        if (not isinstance(symbol,str) or not SPOT_SYMBOL.fullmatch(symbol) or symbol in symbols
+                or row.get("order_authority") is not False
+                or row.get("quote_currency")!=symbol.split("/",1)[1]):
+            raise ValueError("catalog_archive_symbol")
+        symbols.add(symbol)
+    expected={"catalog_count":len(rows),
+              "usd_count":sum(s.endswith("/USD") for s in symbols),
+              "cross_count":sum(not s.endswith("/USD") for s in symbols),
+              "fresh_quotes":sum(r.get("quote") is not None for r in rows),
+              "complete_bars":sum(r.get("bar_boundary") is not None for r in rows)}
+    if any(type(report.get(k)) is not int or report[k]!=v for k,v in expected.items()):
+        raise ValueError("catalog_archive_counts")
+    for attempted,complete in (("quote_attempted_count","fresh_quotes"),
+                               ("bar_attempted_count","complete_bars")):
+        if type(report.get(attempted)) is not int or not report[complete]<=report[attempted]<=len(rows):
+            raise ValueError("catalog_archive_counts")
+    return {**report,"restored_from_archive":True}
+
+
 def resource_allowed(root):
     from resource_policy import disk_budget
     from memory_runtime import export_memory_status
@@ -521,6 +575,12 @@ class CryptoUniverseResearch:
                 hist,self.pending=load_history(self.root)
                 self.history.extend(hist)
                 self.restored=True
+                # A full-catalog record is historical context only. It must not
+                # delay a pending USD settlement or seed current quote inputs.
+                try:
+                    self.full_catalog=load_catalog_context(self.root,now)
+                except Exception as exc:
+                    print("CRYPTO_FULL_CATALOG_RESTORE_DEFERRED "+type(exc).__name__,flush=True)
                 # Restore an already frozen trial on restart; never reopen it.
                 try:
                     from adaptive_v7 import load_shadow_trial
