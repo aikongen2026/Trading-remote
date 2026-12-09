@@ -480,6 +480,9 @@ def stock_samples(root,now,time_budget=45,memory_ok=lambda:True,stock_selection=
                 rows,counts=candle_examples(regular,12.)
                 out.extend(rows)
                 meta['symbols'][symbol]={'bars':len(regular),**counts}
+                if v7_sink is not None and 'multistrategy_stock' in v7_sink:
+                    v7_sink['multistrategy_stock'].add(regular,
+                        lambda:time.monotonic()<deadline and memory_ok())
                 del clean,regular,rows
             meta['state']='SAMPLED'
     except (sqlite3.Error,OSError,ValueError) as exc:
@@ -602,19 +605,30 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
     models['exit_crypto'].update(cohort='PREDECLARED_HELD_CRYPTO_TECHNICAL_ONLY',order_authority=False)
     del journal
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
+    from v7_multistrategy import Collector, SCHEMA as MULTISTRATEGY_SCHEMA
+    from stock_learning_universe import universe
+    stock_selection=stock_selection if stock_selection is not None else universe(root,now,STOCKS)
+    v7['multistrategy_stock']=Collector('STOCK',now,len(stock_selection[0]))
     stock,sources['stock']=stock_samples(root,now,memory_ok=memory_ok,stock_selection=stock_selection,v7_sink=v7)
+    stock_multistrategy=v7.pop('multistrategy_stock').report()
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
     models['price_stock']=fit(stock,CFEATURES)
     models['target_stock']=fit(stock,CFEATURES,'target_first')
     del stock
     crypto=[];meta={'source':'existing Alpaca crypto candles','symbols':{},'cost_assumption_bps':64}
+    crypto_multistrategy=Collector('CRYPTO',now,len(SYMBOLS))
     for s in SYMBOLS:
         if not memory_ok(): raise RuntimeError('ai_memory_deferred')
         bars=clean_bars(history.get(s,[]),now=now,limit=RESEARCH_BARS)
+        crypto_multistrategy.add(bars,memory_ok)
         rows,counts=candle_examples(bars,64.)
         crypto.extend(rows)
         meta['symbols'][s]={'bars':len(bars),'last_bar_utc':iso(bars[-1]['t']+60) if bars else None,**counts}
     sources['crypto']=meta
+    sources['v7_multistrategy']={'schema':MULTISTRATEGY_SCHEMA,
+        'markets':{'STOCK':stock_multistrategy,'CRYPTO':crypto_multistrategy.report()},
+        'activation_ready':False,'order_authority':False,'auto_promotion':False}
+    del crypto_multistrategy,stock_multistrategy
     models['price_crypto']=fit(crypto,CFEATURES)
     models['target_crypto']=fit(crypto,CFEATURES,'target_first')
     del crypto

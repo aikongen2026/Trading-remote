@@ -126,6 +126,8 @@ class ExactV7HistoryTests(unittest.TestCase):
             (root/MODEL_FILE).write_text(json.dumps(old))
             with patch('ai_training_worker.disk_budget',return_value={'small_research_allowed':False}):
                 self.assertEqual(tick(root,NOW)['state'],'STORAGE_DEFERRED')
+                from v7_multistrategy import SCHEMA as MULTISTRATEGY_SCHEMA
+                old['sources']['v7_multistrategy']={'schema':MULTISTRATEGY_SCHEMA}
                 old['sources']['v7_plan_learning']['path_reader']=PATH_READER
                 (root/MODEL_FILE).write_text(json.dumps(old))
                 self.assertEqual(tick(root,NOW)['state'],'CURRENT')

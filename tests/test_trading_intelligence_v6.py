@@ -169,6 +169,11 @@ class V6Tests(unittest.TestCase):
             result=train(folder,{}, {}, {},now=BASE)
             self.assertEqual(result['trained_models'],0)
             self.assertEqual(len(result['models']),17)
+            multi=result['sources']['v7_multistrategy']
+            self.assertEqual(set(multi['markets']),{'STOCK','CRYPTO'})
+            self.assertFalse(multi['order_authority'])
+            self.assertFalse(multi['activation_ready'])
+            self.assertFalse(multi['auto_promotion'])
             for market in ('stock','crypto'):
                 for kind in ('entry','exit'):
                     replay=result['models']['v7_replay_'+kind+'_'+market]

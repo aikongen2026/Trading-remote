@@ -86,9 +86,11 @@ class TrainingWorkerTests(unittest.TestCase):
                  'models':{'pilot_stock':{'state':'TRAINED_SHADOW'}},
                  'sources':{'v7_plan_learning':{'schema':SCHEMA,'path_reader':PATH_READER},
                             'v7_replay':{'schema':REPLAY_SCHEMA,'coverage_plan':REPLAY_COVERAGE_PLAN,'signal_research':{'schema':SIGNAL_SCHEMA}}}}
+            from v7_multistrategy import SCHEMA as MULTISTRATEGY_SCHEMA
             new={**old,'model_id':'1123456789abcdef','asof':iso(NOW),
                  'sources':{'v7_plan_learning':{**old['sources']['v7_plan_learning'],
                                                'sampling_plan':SAMPLING_PLAN},'v7_replay':{'schema':REPLAY_SCHEMA,'coverage_plan':REPLAY_COVERAGE_PLAN,'signal_research':{'schema':SIGNAL_SCHEMA}}}}
+            new['sources']['v7_multistrategy']={'schema':MULTISTRATEGY_SCHEMA}
             (root/MODEL_FILE).write_text(json.dumps(old))
             budget={'telemetry_allowed':True,'small_research_allowed':True}
             with patch('ai_training_worker.disk_budget',return_value=budget), \
@@ -107,6 +109,40 @@ class TrainingWorkerTests(unittest.TestCase):
             self.assertEqual(json.loads((root/MODEL_FILE).read_text()),new)
             self.assertFalse(HEAVY_WORK_LOCK.locked())
 
+
+
+    def test_multistrategy_schema_refits_once_and_preserves_admission(self):
+        from v7_plan_learning import SCHEMA,PATH_READER,SAMPLING_PLAN
+        from v7_historical_replay import REPLAY_SCHEMA,REPLAY_COVERAGE_PLAN
+        from v7_signal_intelligence import SIGNAL_SCHEMA
+        from v7_multistrategy import SCHEMA as MULTISTRATEGY_SCHEMA
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            iso=lambda t: datetime.fromtimestamp(t,timezone.utc).isoformat()
+            (root/'status.json').write_text(json.dumps({'paper':True,'auth_ok':True,'last_update':iso(NOW)}))
+            old={'version':VERSION,'asof':iso(NOW-1),'mode':'PAPER_SHADOW_ONLY',
+                 'order_authority':False,'auto_promotion':False,'model_id':'0123456789abcdef',
+                 'trained_models':1,'models':{'pilot_stock':{'state':'TRAINED_SHADOW'}},
+                 'sources':{'v7_plan_learning':{'schema':SCHEMA,'path_reader':PATH_READER,'sampling_plan':SAMPLING_PLAN},
+                     'v7_replay':{'schema':REPLAY_SCHEMA,'coverage_plan':REPLAY_COVERAGE_PLAN,
+                                  'signal_research':{'schema':SIGNAL_SCHEMA}}}}
+            new={**old,'asof':iso(NOW),'sources':{**old['sources'],
+                'v7_multistrategy':{'schema':MULTISTRATEGY_SCHEMA,'order_authority':False}}}
+            (root/MODEL_FILE).write_text(json.dumps(old))
+            budget={'telemetry_allowed':True,'small_research_allowed':True}
+            with patch('ai_training_worker.disk_budget',return_value=budget), \
+                 patch('ai_training_worker.admission',return_value=False), \
+                 patch('ai_training_worker.train',return_value=new) as fit:
+                r=tick(root,NOW)
+                self.assertEqual(r['state'],'MEMORY_DEFERRED')
+                self.assertTrue(r['v7_multistrategy_changed'])
+                fit.assert_not_called()
+            with patch('ai_training_worker.disk_budget',return_value=budget), \
+                 patch('ai_training_worker.admission',return_value=True), \
+                 patch('ai_training_worker.train',return_value=new) as fit:
+                self.assertEqual(tick(root,NOW)['state'],'COMPLETED')
+                self.assertEqual(tick(root,NOW+1)['state'],'CURRENT')
+                fit.assert_called_once()
 
     def test_runtime_never_uses_blocked_budget_or_other_state_root(self):
         from ai_training_worker import runtime_training_allowed

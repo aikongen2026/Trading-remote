@@ -163,7 +163,38 @@ def atr_adx(bars, period=14):
     return tr / period, adx
 
 
-def setup(bars, hourly, strategy):
+def hour_context_ready(hourly, market='CRYPTO'):
+    """Require 51 complete earlier hours; never bridge an unexplained gap.
+
+    IEX regular-session research uses full 10:00–16:00 New York buckets.
+    Weekends are expected gaps; holidays, early closes and missing data
+    remain unsupported until a verified historical calendar is supplied.
+    """
+    if market not in ('STOCK', 'CRYPTO') or len(hourly) < 51:
+        return False
+    rows = hourly[-51:]
+    if market == 'CRYPTO':
+        return all(b['t'] - a['t'] == 3600 for a, b in zip(rows, rows[1:]))
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    zone = ZoneInfo('America/New_York')
+    for b in rows:
+        dt = datetime.fromtimestamp(b['t'], zone)
+        if (dt.weekday() >= 5 or not 10 <= dt.hour <= 15 or
+                dt.minute or dt.second or b['end'] != b['t'] + 3600):
+            return False
+    for a, b in zip(rows, rows[1:]):
+        expected = datetime.fromtimestamp(a['t'], zone) + timedelta(hours=1)
+        if expected.hour == 16:
+            expected = (expected + timedelta(days=1)).replace(hour=10)
+            while expected.weekday() >= 5:
+                expected += timedelta(days=1)
+        if b['t'] != expected.timestamp():
+            return False
+    return True
+
+
+def setup(bars, hourly, strategy, *, market='CRYPTO'):
     if len(bars) < 32 or any(b['t'] - a['t'] != bars[-1]['end'] - bars[-1]['t'] for a, b in zip(bars[-32:], bars[-31:])):
         return None
     rows = bars[-90:]
@@ -183,9 +214,9 @@ def setup(bars, hourly, strategy):
             return None
         stop, target = last['c'] - 2 * atr, last['c'] + 4 * atr
     elif strategy in {'trend_pullback', 'donchian_breakout'}:
-        if len(hourly) < 51 or any(b['t'] - a['t'] != 3600 for a, b in zip(hourly[-51:], hourly[-50:])):
+        if not hour_context_ready(hourly, market):
             return None
-        hc = [b['c'] for b in hourly[-90:]]
+        hc = [b['c'] for b in (hourly[-51:] if market == 'STOCK' else hourly[-90:])]
         if not (hc[-1] > ema(hc, 50) > ema(hc[:-1], 50) and last['c'] > ema(hc, 50) and adx >= 20 and volume_ok):
             return None
         if strategy == 'trend_pullback':
