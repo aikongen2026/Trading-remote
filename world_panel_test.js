@@ -97,3 +97,59 @@ panel.render(data,doc,now);
 assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/Gjenopprettet arkivobservasjon/);
 assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/ikke ny skanning/);
 assert.match(nodes.get('worldCryptoDiscovery').innerHTML,/73 kryptopar totalt/);
+
+{
+  // Execute the actual inline HUD functions and existing status-refresh hook.
+  // No browser network, timer, credentials or order path is involved.
+  const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
+  const source=fs.readFileSync(path.join(__dirname,'control_server.py'),'utf8');
+  const begin=source.indexOf('let hudLatestStatus=null');
+  const end=source.indexOf("document.addEventListener('keydown',event=>{if(event.key==='Escape')hudClose()});",begin);
+  const hook=source.match(/if\(document\.hidden\)return;([^;]+;)const live=Boolean\(s\.auth_ok\)/);
+  assert.ok(begin>=0&&end>begin&&hook,'HUD source and refresh hook');
+  const selectedNode={};
+  const selection={isCollapsed:true,anchorNode:selectedNode,focusNode:selectedNode};
+  const hudNodes={
+    hudQuickPanel:{hidden:true,scrollTop:0,contains:n=>n===selectedNode},
+    hudQuickTitle:{textContent:''},hudQuickBody:{innerHTML:''}
+  };
+  const context=vm.createContext({
+    document:{getElementById:id=>hudNodes[id]},
+    window:{getSelection:()=>selection},safeHtml:String
+  });
+  vm.runInContext(source.slice(begin,end),context);
+  const update=s=>{context.s=s;vm.runInContext(hook[1],context);};
+  const stale={paper:true,auth_ok:true,crypto_24_7:true,engine_state:'RUNNING',armed:true,
+    paused:false,kill:false,test_mode:false,
+    symbols:{'AVAX/USD':{market:'CRYPTO',signal:-1,action:'QUOTE_STALE',debug:{quote_fresh:false,bar_fresh:true,quote_age_sec:null}}},
+    intelligence:{source_health:{crypto_stream:'CONNECTED:7/7'},world:{crypto_discovery:{
+      catalog_count:36,scanned_count:36,complete_bars:35,state:'RESTORED',asof:stamp}}}};
+  update(stale);
+  assert.equal(hudNodes.hudQuickPanel.hidden,true);
+  vm.runInContext("hudNavigate('market')",context);
+  assert.match(hudNodes.hudQuickBody.innerHTML,/kursalder ukjent/);
+  assert.match(hudNodes.hudQuickBody.innerHTML,/36 \(kun USD\)/);
+  assert.match(hudNodes.hudQuickBody.innerHTML,/PAPER aktiv/);
+  hudNodes.hudQuickPanel.scrollTop=123;
+  const fresh={...stale,symbols:{'AVAX/USD':{market:'CRYPTO',signal:0,action:'HOLD',debug:{quote_fresh:true,bar_fresh:true}}},
+    intelligence:{...stale.intelligence,world:{crypto_discovery:{...stale.intelligence.world.crypto_discovery,
+      full_catalog:{catalog_count:73,usd_count:36,cross_count:37,quote_attempted_count:73,
+        complete_bars:51,asof:stamp,state:'OBSERVING',restored_from_archive:true}}}}};
+  update(fresh);
+  assert.match(hudNodes.hudQuickBody.innerHTML,/73 \(siste katalog\)/);
+  assert.match(hudNodes.hudQuickBody.innerHTML,/RESTORED · OBSERVING/);
+  assert.doesNotMatch(hudNodes.hudQuickBody.innerHTML,/kursalder ukjent/);
+  assert.equal(hudNodes.hudQuickPanel.scrollTop,123);
+  const before=hudNodes.hudQuickBody.innerHTML;
+  selection.isCollapsed=false;
+  update(stale);
+  assert.equal(hudNodes.hudQuickBody.innerHTML,before);
+  selection.isCollapsed=true;
+  update(stale);
+  assert.match(hudNodes.hudQuickBody.innerHTML,/kursalder ukjent/);
+  vm.runInContext("hudClose()",context);
+  update(fresh);
+  assert.equal(hudNodes.hudQuickPanel.hidden,true);
+  assert.match(hudNodes.hudQuickBody.innerHTML,/kursalder ukjent/);
+  console.log('Market HUD: actual status hook refreshes open panel, preserves selection/scroll, leaves closed panel closed.');
+}
