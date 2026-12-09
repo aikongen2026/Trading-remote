@@ -2777,14 +2777,19 @@ async function testSellAll(){await postControl('/api/test_sell_all',{dry_run:tru
 let hudLatestStatus=null,hudPanelTarget=null;
 function hudUpdateStatus(status){
   hudLatestStatus=status;
-  const panel=document.getElementById('hudQuickPanel');
-  if(!hudPanelTarget||!panel||panel.hidden)return;
-  // Use the existing status response; preserve text selection and scroll.
-  const selection=window.getSelection?.();
-  if(selection&&!selection.isCollapsed&&(panel.contains(selection.anchorNode)||panel.contains(selection.focusNode)))return;
-  const top=panel.scrollTop;
-  hudNavigate(hudPanelTarget);
-  panel.scrollTop=top;
+  try{
+    const panel=document.getElementById('hudQuickPanel');
+    if(!hudPanelTarget||!panel||panel.hidden)return;
+    // Use the existing status response; preserve text selection and scroll.
+    const selection=window.getSelection?.();
+    if(selection&&!selection.isCollapsed&&(panel.contains(selection.anchorNode)||panel.contains(selection.focusNode)))return;
+    const top=panel.scrollTop;
+    hudNavigate(hudPanelTarget);
+    panel.scrollTop=top;
+  }catch(error){
+    // A display-only failure must not interrupt polling/resource policy.
+    console.warn('HUD refresh failed:',error?.name||'Error');
+  }
 }
 function hudKey(event,target){if(event.key==='Enter'||event.key===' '){event.preventDefault();hudNavigate(target)}}
 function hudClose(){hudPanelTarget=null;document.getElementById('hudQuickPanel').hidden=true}

@@ -7,6 +7,10 @@ const postSource=source.match(/^async function postControl\(.*$/m)[0];
 const pollingSource=source.slice(source.indexOf('let dashboardRefreshMs=10000;'),
   source.indexOf('// End dashboard GET polling.')+'// End dashboard GET polling.'.length);
 const researchSource=fs.readFileSync('./static/paper-research.js','utf8');
+const hudBegin=source.indexOf('let hudLatestStatus=null');
+const hudEnd=source.indexOf("document.addEventListener('keydown',event=>{if(event.key==='Escape')hudClose()});",hudBegin);
+assert.ok(hudBegin>=0&&hudEnd>hudBegin,'actual HUD functions are present');
+const hudSource=source.slice(hudBegin,hudEnd);
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
 function harness(kind,options={}) {
@@ -16,7 +20,7 @@ function harness(kind,options={}) {
   const document={hidden:options.hidden===true,getElementById:node,
     createElement:tag=>({tagName:tag,textContent:'',children:[],appendChild(child){this.children.push(child);}}),
     addEventListener:(name,fn)=>(listeners[name]??=[]).push(fn)};
-  const context={document,window:{},console,AbortController,location:{href:'/'},hudLatestStatus:{},strategySaving:false,strategyChoiceDirty:false,
+  const context={document,window:{},console,AbortController,location:{href:'/'},safeHtml:String,strategySaving:false,strategyChoiceDirty:false,
     pendingControl:null,controlSeq:0,
     setTimeout:(fn,delay)=>{const id=++timerId;timers.set(id,{fn,delay});return id;},clearTimeout:id=>timers.delete(id),
     pill:String,money:String,fmt:String,renderProfit(){},renderSymbols:values=>rendered.push(values),renderOrders(){},selectedControl(){},controlMessage(){},
@@ -25,9 +29,10 @@ function harness(kind,options={}) {
       const request={url,init,resolve,reject};requests.push(request);
       if(options.ignoreAbort!==true)init.signal?.addEventListener('abort',()=>{const error=new Error('Aborted');error.name='AbortError';reject(error);});
     })};
-  vm.createContext(context);vm.runInContext(apiSource+'\n'+(kind==='dashboard'?postSource+'\n'+pollingSource:researchSource),context);
+  vm.createContext(context);vm.runInContext(apiSource+'\n'+(kind==='dashboard'?hudSource+'\n'+postSource+'\n'+pollingSource:researchSource),context);
   return {context,document,nodes,requests,timers,rendered,
     call:(name,...args)=>context[name](...args),
+    hudStatus:()=>vm.runInContext('hudLatestStatus',context),
     flush:async()=>{await tick();await tick();},
     visibility:async hidden=>{document.hidden=hidden;for(const fn of listeners.visibilitychange||[])fn();await tick();await tick();},
     fireTimer:async delay=>{const due=Array.from(timers).filter(([,timer])=>timer.delay===delay);for(const [id,timer] of due){timers.delete(id);timer.fn();}await tick();await tick();},
@@ -57,7 +62,7 @@ async function testDashboardRacesAndAuthentication() {
   const h=harness('dashboard',{ignoreAbort:true});const old=h.requests[0];
   await h.visibility(true);assert.equal(old.init.signal.aborted,true);await h.visibility(false);assert.equal(h.requests.length,2);
   await h.reply(h.requests[1],status({version:'NEW'}));await h.reply(old,status({version:'OLD'}));
-  assert.equal(h.context.hudLatestStatus.version,'NEW','A late aborted response cannot roll dashboard state backwards');
+  assert.equal(h.hudStatus().version,'NEW','A late aborted response cannot roll dashboard state backwards');
   assert.equal(h.timers.size,1);await h.visibility(true);
 
   const auth=harness('dashboard');await auth.reply(auth.requests[0],{},401);
@@ -76,7 +81,7 @@ async function testControlPostsStayIndependent() {
   assert.equal(h.statusRequests().length,1,'Control acknowledgement waits for the existing GET before starting its fresh follow-up');
   await h.reply(preControl,status({version:'BEFORE_POST'}));assert.equal(h.statusRequests().length,2);
   await h.reply(h.statusRequests()[1],status({version:'AFTER_POST',control_revision:'saved'}));assert.equal(await save,true);
-  assert.equal(h.context.hudLatestStatus.version,'AFTER_POST');await h.visibility(true);
+  assert.equal(h.hudStatus().version,'AFTER_POST');await h.visibility(true);
 
   const hidden=harness('dashboard');await hidden.reply(hidden.requests[0],status());
   const saving=hidden.call('postControl','/api/control',{armed:false,paused:true});await hidden.flush();const pendingPost=hidden.requests.at(-1);
