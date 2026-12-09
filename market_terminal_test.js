@@ -444,8 +444,28 @@ function testOfficialVendorApi() {
   plugin.detach();assert.equal(detached,attached);
 }
 
+
+async function testExplicitSymbolChoice() {
+  const h=harness({prefs:{symbol:'MSFT',interval:'1m'}});
+  h.api.open();await tick();
+  assert.equal(h.chartRequests().length,0,'Opening the generic chart must wait for an explicit symbol choice');
+  assert.equal(h.elements.mtSymbol.value,'');
+  assert.equal(h.elements.mtRefresh.disabled,true);
+  h.api.open('ETH/USD');await tick();
+  assert.equal(h.chartRequests().length,1);
+  assert.equal(h.elements.mtSymbol.value,'ETH/USD');
+  h.api.updateStatus(sampleStatus());
+  assert.equal(h.elements.mtSymbol.value,'ETH/USD','A status poll cannot erase a chart selected outside the watchlist');
+  await h.reply(h.chartRequests()[0],payload('ETH/USD'));
+  h.api.close();
+  h.api.open();await tick();
+  assert.equal(h.chartRequests().length,1,'Reopening the generic chart does not start another chart fetch');
+  assert.equal(h.elements.mtSymbol.value,'');
+  h.api.close();
+}
+
 const watchdog=setTimeout(()=>{console.error('market_terminal_test: asynchronous test did not finish');process.exitCode=1;},5000);
 (async()=>{
-  testMath();testUniverse();testOfficialVendorApi();await testLifecycle();await testRacesAndVisibility();await testHonestFailuresAndKeyboard();await testClosedMarketAndFreshPosition();await testBoundedRetry();
+  testMath();testUniverse();testOfficialVendorApi();await testExplicitSymbolChoice();await testLifecycle();await testRacesAndVisibility();await testHonestFailuresAndKeyboard();await testClosedMarketAndFreshPosition();await testBoundedRetry();
   console.log('market_terminal_test: passed (official LWC API, bounded data, indicators, freshness, safe rendering, visibility, cancellation, focus)');
 })().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>clearTimeout(watchdog));

@@ -228,7 +228,7 @@
 
   const state = {
     opened:false,bound:false,status:null,symbol:'',interval:'5m',data:null,bars:[],markers:[],
-    selection:0,request:0,chartAbort:null,statusAbort:null,timer:null,libraryPromise:null,
+    selection:0,request:0,chartAbort:null,statusAbort:null,timer:null,libraryPromise:null,symbolOptionsKey:null,
     charts:[],series:null,markerPlugin:null,priceLines:[],observer:null,previousFocus:null,
     previousOverflow:'',fit:true,rangeBusy:false,prefs:null,paneObserver:null,levelTimer:null,levelKey:'',cooldowns:new Map(),statusTimer:null
   };
@@ -346,6 +346,29 @@
     if(summary.asof)notes.push('Status '+timeText(summary.asof)+' (Oslo).');
     text('mtUniverseNote',notes.join(' '));
   }
+  function updateSymbolOptions(all) {
+    const control=$('mtSymbol');if(!control)return;
+    const names=new Map(all.map(item=>[item.symbol,item.market]));
+    // A symbol opened from market discovery may be outside the bot's current list.
+    if(state.symbol && !names.has(state.symbol))names.set(state.symbol,state.symbol.includes('/')?'CRYPTO':'STOCK');
+    const entries=Array.from(names).sort((a,b)=>a[0].localeCompare(b[0],'en'));
+    const key=JSON.stringify(entries);
+    if(key!==state.symbolOptionsKey){
+      const placeholder=make('option','','Velg symbol …');placeholder.value='';placeholder.disabled=true;
+      const options=[placeholder];
+      for(const [market,label] of [['STOCK','Aksjer / ETF'],['CRYPTO','Krypto']]){
+        const group=make('optgroup');group.label=label;
+        for(const [symbol,kind] of entries)if(kind===market){
+          const option=make('option','',symbol);option.value=symbol;group.append(option);
+        }
+        if(group.children.length)options.push(group);
+      }
+      replace(control,options);state.symbolOptionsKey=key;
+    }
+    // Rebuilding a native select clears any option not present in its list.
+    // Synchronize from the actual chart selection, not the current filter.
+    if(control.value!==state.symbol)control.value=state.symbol;
+  }
   function renderWatchlist() {
     if(!state.opened)return;
     const all=rowValues(state.status), rows=sortRows(filterRows(all,$('mtFilter')?.value,$('mtSearch')?.value),$('mtSort')?.value);
@@ -366,11 +389,10 @@
       const meta=make('span','mtWatchMeta',(item.market==='CRYPTO'?'Krypto':'Aksje / ETF')+' · score '+pretty(score,1)+' · spread '+pretty(spread,1)+' bp');
       button.append(heading,badge,realized,opened,meta);button.addEventListener('click',()=>select(item.symbol));elements.push(button);
     }
-    if(!elements.length)elements.push(make('p','mtMuted',all.length?'Ingen symboler passer filteret.':'Symbollisten er ikke tilgjengelig ennå. Du kan skrive et symbol over grafen.'));
+    if(!elements.length)elements.push(make('p','mtMuted',all.length?'Ingen symboler passer filteret.':'Symbollisten er ikke tilgjengelig ennå.'));
     replace(list,elements);
     if(focused)elements.find(element=>element.dataset?.symbol===focused)?.focus({preventScroll:true});
-    const options=all.map(item=>{const option=make('option');option.value=item.symbol;return option;});
-    replace($('mtSymbolOptions'),options);
+    updateSymbolOptions(all);
   }
   function freshSnapshot(position) {
     if(!position || !['OK','FLAT'].includes(position.state))return false;
@@ -390,6 +412,9 @@
   }
   function renderPosition() {
     const node=$('mtPosition');if(!node)return;
+    if(!state.symbol){replace(node,[make('p','mtMuted','Velg et symbol for å se posisjon og resultat.')]);return;}
+    const previousDetails=Array.from(node.children).find(child=>child.tagName==='DETAILS');
+    const restoreFocus=previousDetails?.contains(document.activeElement);
     const children=[make('h3','',state.symbol+' · PAPER')], row=currentRow(),p=row?.pnl;
     const position=displayedPosition(row),fresh=freshSnapshot(position);
     const model=pnlModel({pnl:{...p,open_state:fresh?position.state:(position?.asof?'STALE':'UNAVAILABLE'),
@@ -403,13 +428,20 @@
     if(fresh && qty!==null && qty!==0)children.push(make('p','mtMuted','Antall '+pretty(qty,8)+' · snitt '+price(avg)+' USD'));
     else if(position && !fresh)children.push(make('p','mtMuted','Posisjonssnapshot er utdatert eller utilgjengelig.'));
     if(position?.asof)children.push(make('small','mtMuted','Meglersnapshot '+timeText(position.asof)+' · norsk tid'));
-    const coverage=state.data?.coverage;
-    if(fresh && position.state==='FLAT')children.push(make('p','mtMuted','Ingen åpen beholdning å beskytte i siste meglersnapshot.'));
-    else if(coverage)children.push(make('p','mtMuted',currentLevels().length>1 && fresh?
+    const coverage=state.data?.coverage,notes=[];
+    if(fresh && position.state==='FLAT')notes.push(make('p','mtMuted','Ingen åpen beholdning å beskytte i siste meglersnapshot.'));
+    else if(coverage)notes.push(make('p','mtMuted',currentLevels().length>1 && fresh?
       'Prislinjer viser verifiserte nivåer i siste meglersnapshot. Listen over åpne ordrer kan være ufullstendig.':
       'Stop- og limitordrer kan ikke bekreftes i dette utsnittet. Ingen linje betyr ikke at posisjonen mangler beskyttelse.'));
-    if(model.realized.text==='Ufullstendig')children.push(make('p','mtMuted',model.realized.detail));
+    if(model.realized.text==='Ufullstendig')notes.push(make('p','mtMuted',model.realized.detail));
+    let summary=null;
+    if(notes.length){
+      const details=make('details','mtPositionDetails');details.open=previousDetails?.open===true;
+      summary=make('summary','','Datagrunnlag og forklaringer');
+      details.append(summary,...notes);children.push(details);
+    }
     replace(node,children);
+    if(restoreFocus && summary)summary.focus({preventScroll:true});
   }
   function renderFills() {
     const rows=[];
@@ -630,7 +662,7 @@
   }
   const errors={
     ...warningText,
-    invalid_symbol:'Skriv et gyldig aksjesymbol eller et kryptopar, for eksempel AAPL eller BTC/USD.',
+    invalid_symbol:'Velg et gyldig aksjesymbol eller kryptopar fra listen.',
     invalid_interval:'Velg et gyldig tidsintervall.',
     paper_only_required:'Denne grafvisningen er bare tilgjengelig i PAPER-modus.',
     unsupported_chart_market:'Grafvisningen støtter aksjer og krypto; dette instrumentet støttes ikke.',
@@ -707,7 +739,7 @@
         if(['unauthorized','paper_only_required','invalid_symbol','invalid_interval','unsupported_chart_market'].includes(error?.message))nextDelay=null;
       }
     }finally{
-      if(request===state.request){state.chartAbort=null;if($('mtRefresh'))$('mtRefresh').disabled=false;if(nextDelay!==null)schedule(nextDelay);}
+      if(request===state.request){state.chartAbort=null;if($('mtRefresh'))$('mtRefresh').disabled=!state.symbol;if(nextDelay!==null)schedule(nextDelay);}
     }
   }
   function select(value) {
@@ -716,10 +748,10 @@
     const match=rowValues(state.status).find(item=>item.symbol.replace('/','')===String(value||'').trim().toUpperCase().replace('/',''));
     const symbol=match?.symbol || symbolName(value);
     if(!symbol){setStatus(errors.invalid_symbol,true);if($('mtSymbol'))$('mtSymbol').setAttribute('aria-invalid','true');return;}
-    if($('mtSymbol')){$('mtSymbol').value=symbol;$('mtSymbol').removeAttribute('aria-invalid');}
-    if(symbol===state.symbol && (state.data || state.chartAbort))return;
+    if($('mtSymbol'))$('mtSymbol').removeAttribute('aria-invalid');
+    if(symbol===state.symbol && (state.data || state.chartAbort)){updateSymbolOptions(rowValues(state.status));return;}
     state.selection++;abortChart();cancelTimer();state.symbol=symbol;state.fit=true;clearData();savePrefs();
-    const anchor=$('mtTradingView');if(anchor){anchor.href=publicLink(symbol);anchor.target='_blank';anchor.rel='noopener noreferrer';}
+    const anchor=$('mtTradingView');if(anchor){anchor.href=publicLink(symbol);anchor.target='_blank';anchor.rel='noopener noreferrer';anchor.hidden=false;}
     renderWatchlist();refresh(true);
   }
   function selectInterval(interval) {
@@ -766,7 +798,6 @@
     $('mtOverlay')?.addEventListener('click',event=>{if(event.target===$('mtOverlay'))close();});
     $('mtRefresh')?.addEventListener('click',()=>refresh(true));
     $('mtSymbol')?.addEventListener('change',()=>select($('mtSymbol').value));
-    $('mtSymbol')?.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();select($('mtSymbol').value);}});
     $('mtInterval')?.addEventListener('change',()=>selectInterval($('mtInterval').value));
     $('mtOneMinute')?.addEventListener('click',()=>{if(!$('mtAlternative')?.hidden)selectInterval('1m');});
     for(const id of ['mtSma','mtBands','mtRsi','mtMacd'])$(id)?.addEventListener('change',()=>{savePrefs();renderCharts();});
@@ -782,13 +813,13 @@
     document.addEventListener('keydown',keydown);
     document.addEventListener('visibilitychange',()=>{
       if(!state.opened)return;
-      if(document.hidden){cancelTimer();cancelStatusTimer();abortChart();if(state.statusAbort)state.statusAbort.abort();if($('mtRefresh'))$('mtRefresh').disabled=false;}
+      if(document.hidden){cancelTimer();cancelStatusTimer();abortChart();if(state.statusAbort)state.statusAbort.abort();if($('mtRefresh'))$('mtRefresh').disabled=!state.symbol;}
       else {ensureStatus();renderWatchlist();renderPosition();renderLevels();refresh(false);}
     });
     if(typeof window.MutationObserver==='function' && $('mtChartWorkspace')){
       state.paneObserver=new window.MutationObserver(()=>{
         if(!state.opened)return;
-        if(!active()){cancelTimer();abortChart();if($('mtRefresh'))$('mtRefresh').disabled=false;}
+        if(!active()){cancelTimer();abortChart();if($('mtRefresh'))$('mtRefresh').disabled=!state.symbol;}
         else {ensureStatus();resizeCharts();if(!state.chartAbort)refresh(false);}
       });
       state.paneObserver.observe($('mtChartWorkspace'),{attributes:true,attributeFilter:['hidden']});
@@ -805,9 +836,15 @@
     state.interval=preferred.interval;if($('mtInterval'))$('mtInterval').value=state.interval;
     for(const [id,key] of [['mtSma','sma'],['mtBands','bands'],['mtRsi','rsi'],['mtMacd','macd']])if($(id))$(id).checked=preferred[key];
     if($('mtRsiChart'))$('mtRsiChart').hidden=!preferred.rsi;if($('mtMacdChart'))$('mtMacdChart').hidden=!preferred.macd;
-    const rows=sortRows(rowValues(state.status),'results');
-    const initial=value || preferred.symbol || rows[0]?.symbol || 'AAPL';
-    state.symbol='';renderWatchlist();ensureStatus();select(initial);$('mtSymbol')?.focus();
+    state.symbol='';clearData();
+    setStatus('Velg et symbol for å hente kursgrafen.');
+    setEmpty('Velg et symbol i nedtrekksmenyen for å se grafen.');
+    if($('mtRefresh'))$('mtRefresh').disabled=true;
+    if($('mtTradingView'))$('mtTradingView').hidden=true;
+    if($('mtSymbol'))$('mtSymbol').removeAttribute('aria-invalid');
+    renderWatchlist();ensureStatus();
+    if(value)select(value);
+    $('mtSymbol')?.focus();
   }
   function close() {
     if(!state.opened)return;
@@ -816,7 +853,7 @@
     if(document.fullscreenElement===$('mtOverlay') && document.exitFullscreen)document.exitFullscreen().catch(()=>{});
     disposeCharts();state.data=null;state.bars=[];state.markers=[];
     $('mtOverlay').hidden=true;document.body.style.overflow=state.previousOverflow;
-    if($('mtRefresh'))$('mtRefresh').disabled=false;
+    if($('mtRefresh'))$('mtRefresh').disabled=!state.symbol;
     const restore=state.previousFocus;state.previousFocus=null;
     if(restore && document.contains(restore) && typeof restore.focus==='function')restore.focus();
   }
