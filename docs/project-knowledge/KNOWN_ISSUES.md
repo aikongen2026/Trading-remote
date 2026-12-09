@@ -110,3 +110,7 @@ Historical staged-package fitting is now implemented, deployed and observed thro
 
 ### 2026-12-09 — PR 134 — full crypto catalog research release
 PR 134 is merged and deployed on 64a91f9, 780 unit tests, safety test, 10 exact-head workflow successes, three postmerge successes. Direct provider quote access and existing trading-engine health verified; the first expanded worker scan and new crypto fills remain unverified. A pending frozen research window intentionally survives a restart until settlement; distinguish the provider catalog from scanned and eligible counts. Intermittent Loki HTTP 503 recovered during the verification without service restart. No risk changes, model promotion, or order injection. Keep legitimate edge gates and existing seven-symbol order authorization.
+
+### 2026-12-09 — follow-up acceptance
+- PR 134 first expanded worker pass and subsequent scheduled passes are now observed, including persistent archive advancement. Remaining acceptance: complete compatible data coverage, quote freshness, prospective validation and broker/fee reconciliation. Retain the existing seven-symbol order authorization; broader catalog context is research only. Do not repeat the completed first-pass verification as an unresolved startup issue.
+- Local supplied ZIP CRC validation succeeded. Direct authenticated OneDrive readback, complete report coverage, longer report completion and restore remain separate. V7 independent entry/exit validation remains insufficient; preserve the locked protocol and original risk controls.
