@@ -97,3 +97,5 @@ Ved senere endringer: append dato, PR/commit, rotårsak, faktiske tester og veri
 | 2026-12-09 | [139](https://github.com/aikongen2026/Trading-remote/pull/139) | Native empty-on-open symbol dropdown, stable selected symbol and responsive non-overlapping result panel. Real Chromium red-green layout test and chart lifecycle regression, 797 Python tests, safety and seven exact-head workflows passed. Main 5eceaed merged; runtime acceptance pending. UI-only, no order/risk changes. |
 
 - 2026-12-09: PR 139 main 5eceaed live 12:45:28 UTC; PAPER startup, active heartbeat and three postmerge workflows verified. Ten successful workflows total; production PWA visual acceptance remains open.
+
+| 2026-12-09 | [140](https://github.com/aikongen2026/Trading-remote/pull/140) | Fix inconsistent model output/read/RAM budget using existing archive cap, with size diagnostics and oversized-result preservation. Three red-green regressions, 800 tests, safety and 10 workflows passed. Main be48a94 merged; Render rollout and first successful model publication pending verification. No order/risk/authority change. |
