@@ -8,7 +8,7 @@ from pathlib import Path
 
 from memory_runtime import HEAVY_WORK_LOCK, export_memory_status, MIB
 from resource_policy import disk_budget, small_research_allowed
-from trading_intelligence_v6 import MODEL_FILE, VERSION, read_json, read_current_model, publish_runtime_model, train, summary, epoch
+from trading_intelligence_v6 import MODEL_FILE, MODEL_LIMIT, VERSION, read_json, read_current_model, publish_runtime_model, train, summary, epoch
 
 WORKING_RESERVE_MIB = 192
 RAW_RESERVE_BYTES = 128*MIB
@@ -100,7 +100,7 @@ class TrainingAdmission:
         return allowed
 
 def runtime_training_allowed(budget):
-    # Permit read-only training with an in-process 64 KiB result, NOT extra
+    # Permit read-only training with a bounded in-process model result, NOT extra
     # persistent state writes or journal growth. Preserve the 16 MiB entry
     # guard, physical reserve, and all ordinary persistent research gates.
     remaining=budget.get('remaining_bytes')
@@ -214,8 +214,8 @@ def tick(state_dir, now=None, *, history_fetch=None):
                      stock_selection=(symbols,universe_meta) if symbols else None,
                      **({'history_fetch':history_fetch} if history_fetch is not None else {}))
         raw=json.dumps(result,sort_keys=True,allow_nan=False,separators=(',',':')).encode()
-        if len(raw)>64*1024:
-            return {'state':'SIZE_DEFERRED'}
+        if len(raw)>MODEL_LIMIT:
+            return {'state':'SIZE_DEFERRED','model_bytes':len(raw),'limit_bytes':MODEL_LIMIT}
         # No persistent writes under disk pressure. The model is shared with
         # the engine in RAM and is retrained after restart if not persisted.
         budget=disk_budget(root,refresh=True)
