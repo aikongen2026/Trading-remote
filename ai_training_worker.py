@@ -14,6 +14,9 @@ WORKING_RESERVE_MIB = 192
 RAW_RESERVE_BYTES = 128*MIB
 CACHE_KEEP_BYTES = 16*MIB
 CACHE_ADVICE_ATTEMPTS = 2
+CACHE_ADVICE_MAX_ATTEMPTS = 8
+CACHE_ADVICE_EXTENSION_INTERVAL_SEC = 5.0
+CACHE_ADVICE_EXTENSION_MIN_GAIN_BYTES = 32*MIB
 # Explicitly scoped history files, never a glob, WAL, SHM or broker state.
 HISTORY_CACHE_FILES = ('learning_v3.sqlite','runtime_audit.sqlite','research_archive.sqlite')
 
@@ -65,13 +68,27 @@ def release_history_cache(root):
 class TrainingAdmission:
     """One training attempt under HEAVY_WORK_LOCK; retain both memory gates.
 
-    Only ask for file-cache advice if working-set admission already passes,
-    raw headroom fails and enough inactive file cache is reported. Recheck
-    actual counters, never assume that advice freed memory. Bound attempts.
+    Only request named-file advice under measurable cache pressure. The
+    original two opportunities remain; extensions require a substantial
+    measured successful previous recovery, a cooldown and a hard total cap.
+    No advice or extension can substitute for fresh passing memory counters.
     """
     def __init__(self,root):
         self.root=Path(root)
         self.attempts=0
+        self.last_recovery_ok=False
+        self.last_recovery_end=None
+        self.defer_reported=False
+
+    def _defer(self,reason,guard):
+        if not self.defer_reported:
+            self.defer_reported=True
+            fields=('cgroup_raw_headroom_bytes','cgroup_working_set_headroom_bytes',
+                    'cgroup_inactive_file_bytes','oom_events','oom_kills')
+            print('AI_TRAINING_MEMORY_DEFER '+json.dumps({
+                'reason':reason,'advice_attempts':self.attempts,
+                'memory':{k:guard.get(k) for k in fields}},sort_keys=True),flush=True)
+        return False
 
     def __call__(self):
         before=export_memory_status(reserve_mb=WORKING_RESERVE_MIB)
@@ -82,22 +99,37 @@ class TrainingAdmission:
         if (not before.get('allowed') or not before.get('available')
                 or type(raw) is not int or type(inactive) is not int
                 or not 0<=raw<RAW_RESERVE_BYTES
-                or inactive<RAW_RESERVE_BYTES-raw
-                or self.attempts>=CACHE_ADVICE_ATTEMPTS):
-            return False
+                or inactive<RAW_RESERVE_BYTES-raw):
+            return self._defer('INSUFFICIENT_MEASURED_HEADROOM_OR_CACHE',before)
+        if self.attempts>=CACHE_ADVICE_MAX_ATTEMPTS:
+            return self._defer('CACHE_ADVICE_TOTAL_LIMIT',before)
+        if self.attempts>=CACHE_ADVICE_ATTEMPTS:
+            if not self.last_recovery_ok or self.last_recovery_end is None:
+                return self._defer('CACHE_ADVICE_INSUFFICIENT_PREVIOUS_GAIN',before)
+            if time.monotonic()-self.last_recovery_end<CACHE_ADVICE_EXTENSION_INTERVAL_SEC:
+                return self._defer('CACHE_ADVICE_EXTENSION_COOLDOWN',before)
         self.attempts+=1
         started=time.monotonic()
         advised=release_history_cache(self.root)
         after=export_memory_status(reserve_mb=WORKING_RESERVE_MIB)
+        self.last_recovery_end=time.monotonic()
         allowed=admission(after)
+        new_raw=after.get('cgroup_raw_headroom_bytes')
+        gain=new_raw-raw if type(new_raw) is int else None
+        self.last_recovery_ok=bool(advised>0 and allowed and after.get('available')
+            and gain is not None and gain>=CACHE_ADVICE_EXTENSION_MIN_GAIN_BYTES
+            and all(before.get(k)==after.get(k) for k in ('oom_events','oom_kills')))
         fields=('cgroup_raw_headroom_bytes','cgroup_working_set_bytes',
                 'cgroup_inactive_file_bytes','oom_events','oom_kills')
         print('AI_TRAINING_CACHE_ADVICE '+json.dumps({
             'attempt':self.attempts,'advised_files':advised,'allowed':allowed,
-            'duration_ms':round((time.monotonic()-started)*1000,2),
+            'duration_ms':round((self.last_recovery_end-started)*1000,2),
+            'measured_raw_headroom_gain_bytes':gain,
+            'extension_eligible':self.last_recovery_ok,
             'before':{k:before.get(k) for k in fields},
             'after':{k:after.get(k) for k in fields}},sort_keys=True),flush=True)
-        return allowed
+        return allowed or self._defer('CACHE_ADVICE_DID_NOT_RESTORE_RESERVES',after)
+
 
 def runtime_training_allowed(budget):
     # Permit read-only training with a bounded in-process model result, NOT extra
