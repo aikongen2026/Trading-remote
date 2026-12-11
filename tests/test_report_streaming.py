@@ -132,6 +132,47 @@ class StreamingReportTests(unittest.TestCase):
                 store.db.set_progress_handler(None, 0)
 
 
+
+    def test_complete_hold_path_excludes_partial_entry_and_exit_bars(self):
+        trade = {"entry_time": "2026-11-04T10:00:20Z", "exit_time": "2026-11-04T10:03:10Z",
+                 "entry_price": 100, "exit_price": 101}
+        bars = [
+            {"t": "2026-11-04T10:00:00Z", "o": 100, "h": 110, "l": 90, "c": 100, "v": 10, "audit_feed": "iex"},
+            {"t": "2026-11-04T10:01:00Z", "o": 100, "h": 104, "l": 99, "c": 102, "v": 10, "audit_feed": "iex"},
+            {"t": "2026-11-04T10:02:00Z", "o": 102, "h": 103, "l": 98, "c": 101, "v": 10, "audit_feed": "iex"},
+            {"t": "2026-11-04T10:03:00Z", "o": 101, "h": 120, "l": 80, "c": 100, "v": 10, "audit_feed": "iex"},
+        ]
+        with ReportStore() as store:
+            path = trade_export._trade_path_stats(trade, store.add("bars", bars))
+        strict = path["complete_hold_path"]
+        self.assertEqual(strict["state"], "COMPLETE_INTERIOR")
+        self.assertEqual(strict["feed"], "iex")
+        self.assertEqual(strict["expected_minutes"], 2)
+        self.assertEqual(strict["measured_minutes"], 2)
+        self.assertEqual(strict["mfe_pct"], 4.0)
+        self.assertEqual(strict["mae_pct"], -2.0)
+        self.assertEqual(strict["positive_profit_giveback_pct"], 3.0)
+
+    def test_complete_hold_path_missing_or_mixed_bars_are_not_zero_returns(self):
+        trade = {"entry_time": "2026-11-04T10:00:00Z", "exit_time": "2026-11-04T10:02:00Z",
+                 "entry_price": 100, "exit_price": 100}
+        one = {"t": "2026-11-04T10:00:00Z", "o": 100, "h": 102, "l": 99, "c": 101, "v": 10, "audit_feed": "iex"}
+        two = {**one, "t": "2026-11-04T10:01:00Z"}
+        cases = [
+            ([one], "INCOMPLETE"),
+            ([one, {**two, "audit_feed": "sip"}], "MIXED_FEED"),
+            ([one, {**two, "v": 0}], "INVALID_BAR"),
+            ([one, two, {**two, "h": 110}], "CONFLICTING_BAR"),
+            ([one, {**two, "audit_feed": None}], "UNKNOWN_FEED"),
+        ]
+        for bars, expected in cases:
+            with self.subTest(expected=expected):
+                path = trade_export._trade_path_stats(trade, bars)["complete_hold_path"]
+                self.assertEqual(path["state"], expected)
+                self.assertIsNone(path["mfe_pct"])
+                self.assertIsNone(path["mae_pct"])
+                self.assertIsNone(path["positive_profit_giveback_pct"])
+
     def _risk_exit_export(self, event, *, symbol="ABC", stamp="2026-11-04T10:04:59Z"):
         with tempfile.TemporaryDirectory() as state:
             with sqlite3.connect(Path(state) / "runtime_audit.sqlite") as db:
