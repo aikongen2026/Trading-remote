@@ -873,6 +873,73 @@ def _exact_decision(decisions, kind, order):
                  ((cid and d.get("client_order_id") == cid) or (oid and d.get("order_id") == oid))), None)
 
 
+def _attach_exit_intent(row, event):
+    """Report original intent separately from later risk supervision.
+
+    Exact identity does not by itself establish causal timing or a known
+    original intent. Preserve older and adopted events as contextual evidence.
+    Never replace a separately classified broker protection exit.
+    """
+    row["exit_risk_event_exact"] = None
+    evidence = {"state": "NO_EVENT", "initial_reason": None,
+                "supervision_reason": None, "observed_before_or_at_fill": False}
+    row["exit_intent_evidence"] = evidence
+    if not isinstance(event, dict):
+        return
+    data = event.get("data")
+    if not isinstance(data, dict):
+        evidence["state"] = "INVALID_EVENT"
+        return
+    # An ID match must not conceal a contradictory second ID or symbol.
+    symbol = str(row.get("symbol") or "").upper()
+    oid, cid = row.get("exit_order_id"), row.get("exit_client_order_id")
+    eo, ec = data.get("order_id"), data.get("client_order_id")
+    if (not symbol or str(event.get("symbol") or "").upper() != symbol
+            or event.get("kind") != "RISK_EXIT"
+            or (oid and eo and str(oid) != str(eo))
+            or (cid and ec and str(cid) != str(ec))
+            or not ((oid and eo and str(oid) == str(eo))
+                    or (cid and ec and str(cid) == str(ec)))):
+        evidence["state"] = "IDENTITY_CONFLICT"
+        return
+    row["exit_risk_event_exact"] = event
+    stamp = _parse_dt_any(event.get("ts"))
+    entry = _parse_dt_any(row.get("entry_time"))
+    fill = _parse_dt_any(row.get("exit_time"))
+    timely = bool(stamp is not None and entry is not None and fill is not None
+                  and entry <= stamp <= fill)
+    evidence.update(supervision_reason=data.get("reason"),
+                    observed_before_or_at_fill=timely,
+                    first_local_reason=data.get("first_local_exit_intent_reason"),
+                    latest_reason=data.get("latest_exit_intent_reason"))
+    origin = data.get("exit_intent_origin")
+    if origin == "ADOPTED_UNKNOWN" or data.get("exit_intent_adopted") is True:
+        evidence["state"] = "ADOPTED_UNKNOWN"
+        return
+    if origin is None:
+        evidence["state"] = "LEGACY_UNKNOWN"
+        return
+    reason = data.get("initial_exit_intent_reason")
+    if (origin != "LOCAL_INTENT" or data.get("exit_intent_adopted") is not False
+            or not isinstance(reason, str) or not reason
+            or reason != data.get("first_local_exit_intent_reason")):
+        evidence["state"] = "UNKNOWN"
+        return
+    evidence["initial_reason"] = reason
+    if not timely:
+        evidence["state"] = "OUTSIDE_TRADE_WINDOW"
+        return
+    evidence["state"] = "LOCAL_INTENT"
+    # Do not contradict an exact journal match or confirmed protective leg.
+    inferred = row.get("exit_reason_inferred")
+    if row.get("exit_decision_exact_match"):
+        if inferred != reason:
+            evidence["state"] = "CONFLICTING_JOURNAL_INTENT"
+        return
+    if inferred in ("MARKET_EXIT_UNVERIFIED", "BROKER_LIMIT_EXIT"):
+        row["exit_reason_inferred"] = reason
+
+
 def _metric_block(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     if isinstance(rows, DiskRows):
         sql, params = rows._select("pnl,hold")
@@ -1254,9 +1321,7 @@ def _build_ai_analysis_export(days, state_dir, bot_version, api=None, *, output=
         row["market_path"] = _trade_path_stats(row, trade_bars.get(str(row.get("symbol") or "").upper(), []))
         risk_event = evidence["events"].first_order_event(
             "RISK_EXIT", row.get("exit_order_id"), row.get("exit_client_order_id"), latest_sequence=True)
-        row["exit_risk_event_exact"] = risk_event
-        if risk_event and risk_event["data"].get("reason"):
-            row["exit_reason_inferred"] = risk_event["data"]["reason"]
+        _attach_exit_intent(row, risk_event)
         completed.append(row)
     enriched = completed
     diagnostics = _trade_diagnostics(enriched, positions if isinstance(positions,list) else [], portfolio_rows, decisions, status, manifest)
