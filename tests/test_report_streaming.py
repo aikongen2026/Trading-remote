@@ -65,6 +65,20 @@ class StreamingReportTests(unittest.TestCase):
                     self.assertEqual(data["format"],"TradingBot-AI-Audit-v3")
                     self.assertEqual(data["meta"]["days"],7)
 
+    def test_sparse_csv_compatible_rows_preserve_all_fields_and_redaction(self):
+        fixtures = [
+            {"a": 1, "nested": {"price": 2, "api_secret": "synthetic-private"}, "missing": None},
+            {"a": False, "other": "tekst", "nested": [{"token": "keep", "password": "synthetic-private"}]},
+            {"other": 0, "nested": None},
+        ]
+        keys = {str(key) for row in fixtures for key in row}
+        expected = [{key: str(trade_export._cell(row.get(key))) for key in keys} for row in fixtures]
+        with ReportStore() as store:
+            rows = store.add("sparse", fixtures)
+            self.assertEqual(list(trade_export._csv_compatible_rows(rows)), expected)
+        self.assertEqual(trade_export._csv_compatible_rows(fixtures), expected)
+        self.assertNotIn("synthetic-private", str(expected))
+
     def test_narrow_sort_retains_order_and_all_payloads(self):
         with ReportStore() as store:
             rows=store.add("wide", [{"ts": 1700000000+i, "symbol":"ABC", "gross_pnl_usd":p, "debug":"x"*10000} for i,p in enumerate([4,1,9,2])])
