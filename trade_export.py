@@ -1074,6 +1074,16 @@ def _trade_path_stats(trade: Dict[str, Any], bars: List[Dict[str, Any]]) -> Dict
         bars = bars.select("stamp>=? AND stamp<=?", (et.timestamp(), max(et, xt).timestamp()+60*60+240))
     count = 0
     highest = lowest = None
+    # Only whole minutes inside the actual holding interval. Keep the legacy
+    # approximate marks separately and never use a partial exit-minute high
+    # as evidence of profit available while the position was open.
+    first_full = math.ceil(et.timestamp()/60)*60
+    end_full = math.floor(xt.timestamp()/60)*60
+    expected = max(0, (end_full-first_full)//60)
+    bounded = 0 < expected <= 1440
+    interior = {}
+    feeds = set()
+    problem = None
     targets = {f"entry_outcome_{mins}m_pct": (et+timedelta(minutes=mins), ep) for mins in (5,15,60)}
     if xp > 0:
         targets.update({f"post_exit_{mins}m_pct": (xt+timedelta(minutes=mins), xp) for mins in (5,15,60)})
@@ -1089,6 +1099,24 @@ def _trade_path_stats(trade: Dict[str, Any], bars: List[Dict[str, Any]]) -> Dict
                 highest = high if highest is None else max(highest, high)
             if low > 0:
                 lowest = low if lowest is None else min(lowest, low)
+        if bounded and first_full <= dt.timestamp() < end_full:
+            stamp = dt.timestamp()
+            feed = bar.get("audit_feed")
+            values = tuple(_num(bar.get(k), float("nan")) for k in ("o", "h", "l", "c", "v"))
+            o, h, l, close, volume = values
+            if (stamp % 60 or not all(math.isfinite(v) for v in values)
+                    or not 0 < l <= min(o, close) <= max(o, close) <= h
+                    or volume <= 0):
+                problem = problem or "INVALID_BAR"
+            elif not isinstance(feed, str) or feed not in ("iex", "sip", "delayed_sip", "crypto"):
+                problem = problem or "UNKNOWN_FEED"
+            else:
+                record = (feed, *values)
+                feeds.add(feed)
+                if stamp in interior and interior[stamp] != record:
+                    problem = problem or "CONFLICTING_BAR"
+                else:
+                    interior[stamp] = record
         for key, (target, basis) in targets.items():
             delta = (dt-target).total_seconds()
             if 0 <= delta <= 240 and (key not in outcomes or delta < outcomes[key][0]):
@@ -1101,6 +1129,23 @@ def _trade_path_stats(trade: Dict[str, Any], bars: List[Dict[str, Any]]) -> Dict
     for key in targets:
         match = outcomes.get(key)
         out[key] = round((match[1]/match[2]-1.0)*100, 4) if match and match[1] > 0 else None
+    state = ("NO_FULL_MINUTES" if not expected else
+             "HORIZON_UNSUPPORTED" if not bounded else
+             problem or ("MIXED_FEED" if len(feeds) > 1 else
+                         "COMPLETE_INTERIOR" if len(interior) == expected else "INCOMPLETE"))
+    strict = {"state": state, "feed": next(iter(feeds)) if len(feeds) == 1 else None,
+              "expected_minutes": expected, "measured_minutes": len(interior),
+              "mfe_pct": None, "mae_pct": None, "positive_profit_giveback_pct": None}
+    if state == "COMPLETE_INTERIOR":
+        high = max(row[2] for row in interior.values())
+        low = min(row[3] for row in interior.values())
+        peak_profit = max(0., (high/ep-1.)*100.)
+        strict["mfe_pct"] = round(peak_profit, 4)
+        strict["mae_pct"] = round(min(0., (low/ep-1.)*100.), 4)
+        if xp > 0:
+            strict["positive_profit_giveback_pct"] = round(
+                max(0., peak_profit-max(0., (xp/ep-1.)*100.)), 4)
+    out["complete_hold_path"] = strict
     return out
 
 def _fetch_trade_bars(api: Any, trades: List[Dict[str, Any]], manifest: Dict[str, Any], days: int, *, _store=None) -> Tuple[Dict[str, List[Dict[str, Any]]], List[str]]:
@@ -1144,7 +1189,9 @@ def _fetch_trade_bars(api: Any, trades: List[Dict[str, Any]], manifest: Dict[str
                         if not isinstance(page, list):
                             raise RuntimeError("unexpected market-bar rows")
                         for bar in page:
-                            rows.append({**bar, "symbol": symbol}, identity=symbol + "|" + str(bar.get("t") or bar.get("timestamp")), replace=True)
+                            rows.append({**bar, "symbol": symbol,
+                                         "audit_feed": "crypto" if "/" in symbol else feed},
+                                        identity=symbol + "|" + str(bar.get("t") or bar.get("timestamp")), replace=True)
                         following = result.get("next_page_token")
                         if not following:
                             break
@@ -1396,7 +1443,7 @@ def _build_ai_analysis_export(days, state_dir, bot_version, api=None, *, output=
         "audit_read_errors": evidence["errors"],
         "broker_archive": archive,
         "model_limitations": "P(up) is a directional model, not a validated probability of TP before SL. EV is hypothetical; time/signal exits may differ.",
-        "market_path_note": "MFE/MAE use 1-minute bars, not tick paths; missing data remains null. Local fallback may have gaps.",
+        "market_path_note": "MFE/MAE use 1-minute bars, not tick paths; missing data remains null. Local fallback may have gaps. Complete hold paths require all interior minutes, positive volume, valid OHLC and one known feed. Partial endpoint minutes are excluded. Retrieved/revised reference highs are not executable prices. The positive-profit giveback is a descriptive comparison with the actual exit price.",
     }
     ai_manifest = dict(manifest)
     ai_manifest["export_schema"] = "tradingbot-ai-audit-v3"
