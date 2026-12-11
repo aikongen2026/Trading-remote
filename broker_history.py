@@ -171,7 +171,8 @@ class BrokerHistory:
                                                history_since=cutoff-timedelta(days=35),
                                                orders=orders+archived,include_sales=True)
                 from exit_trade_audit import audit_recent_exits
-                audit=audit_recent_exits(Path(self.path).parent,effective,report.get('sales',{}),cutoff)
+                audit=audit_recent_exits(Path(self.path).parent,effective,report.get('sales',{}),cutoff,
+                                         orders=orders+archived)
                 with self.lock:
                     # Close the final handoff race after computing the report.
                     if self._fill_revision != revision_before:

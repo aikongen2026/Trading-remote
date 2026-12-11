@@ -1,5 +1,5 @@
 """Read-only match of original exit requests to confirmed sell executions."""
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
@@ -12,7 +12,76 @@ REASONS={'MAX_HOLD','STOP_LOSS','TAKE_PROFIT','TRAILING_STOP','CLOSE_FLATTEN',
          'INTELLIGENCE_EXIT','SIGNAL_FLIP','AI_EXIT','PENDING_EXIT'}
 
 
-def audit_recent_exits(root,activities,sales,cutoff):
+BROKER_TYPES={'market','limit','stop','stop_limit','trailing_stop'}
+MAX_BROKER_ORDER_ROWS=50000
+
+
+def _broker_order_evidence(orders,recent,sales):
+    """Bounded exact-ID metadata from the existing broker history refresh.
+
+    Order type is execution evidence, not the strategy reason or ownership.
+    Unknown/conflicting metadata must not be used as a training label.
+    """
+    wanted={oid for _,(_,_,oid) in recent}
+    matches={}
+    limited=False
+    if isinstance(orders,list) and wanted:
+        if len(orders)>=MAX_BROKER_ORDER_ROWS:
+            limited=True
+        else:
+            pending=deque(orders)
+            scanned=0
+            while pending:
+                row=pending.popleft()
+                scanned+=1
+                if scanned>=MAX_BROKER_ORDER_ROWS:
+                    limited=True
+                    break
+                if not isinstance(row,dict):
+                    continue
+                oid=str(row.get('id') or '')
+                if oid in wanted:
+                    kind=str(row.get('type') or '').strip().lower()
+                    alt=str(row.get('order_type') or '').strip().lower()
+                    symbol=canonical_symbol(row.get('symbol'))
+                    side=str(row.get('side') or '').strip().lower()
+                    kind=(kind or alt) if not (kind and alt and kind!=alt) else ''
+                    evidence=(symbol,kind) if symbol and side=='sell' and kind in BROKER_TYPES else None
+                    if oid in matches and matches[oid]!=evidence:
+                        matches[oid]=None
+                    else:
+                        matches[oid]=evidence
+                legs=row.get('legs')
+                if isinstance(legs,list):
+                    if scanned+len(pending)+len(legs)>=MAX_BROKER_ORDER_ROWS:
+                        limited=True
+                        break
+                    pending.extend(legs)
+    if limited:
+        matches.clear()
+    by_symbol={}
+    matched=0
+    for identity,(_,symbol,oid) in recent:
+        evidence=matches.get(oid)
+        kind=evidence[1].upper() if evidence and evidence[0]==symbol else 'UNKNOWN'
+        matched+=int(kind!='UNKNOWN')
+        counts=by_symbol.setdefault(symbol,{})
+        group=counts.setdefault(kind,{'fills':0,'gross_known':0,'gross_usd':None,
+                                      'wins':0,'losses':0,'flat':0})
+        group['fills']+=1
+        sale=sales.get(identity)
+        gross=sale.get('gross_usd') if isinstance(sale,dict) else None
+        if isinstance(gross,(int,float)) and not isinstance(gross,bool) and math.isfinite(gross):
+            group['gross_known']+=1
+            group['gross_usd']=round((group['gross_usd'] or 0)+gross,6)
+            group['wins' if gross>0 else 'losses' if gross<0 else 'flat']+=1
+    state=('LIMIT_EXCEEDED' if limited else 'MATCHED_SAMPLE' if recent and matched==len(recent)
+           else 'PARTIAL' if matched else 'UNAVAILABLE')
+    return {'broker_order_type_state':state,'broker_order_type_matched_fills':matched,
+            'by_broker_order_type':by_symbol}
+
+
+def audit_recent_exits(root,activities,sales,cutoff,*,orders=None):
     path=Path(root)/'learning_v3.sqlite'
     lo=cutoff-timedelta(days=7)
     eligible={}
@@ -30,6 +99,7 @@ def audit_recent_exits(root,activities,sales,cutoff):
     recent=sorted(eligible.items(),key=lambda item:(item[1][0],item[0]),reverse=True)[:500]
     out={'state':'UNAVAILABLE','sampled_sell_fills':len(recent),'total_sell_fills':len(eligible),
          'matched_exit_requests':0,'by_symbol':{},'order_authority':False}
+    out.update(_broker_order_evidence(orders,recent,sales))
     if not recent or not path.is_file():
         return out
     grouped=defaultdict(list)
