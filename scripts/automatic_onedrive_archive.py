@@ -225,14 +225,26 @@ def main():
         probe_state=recovery_probe(link)
         write_summary("PROBE_CONFIRMED" if probe_state in CONFIRMED_STATES else "PROBE_UNCERTAIN")
         return 0 if probe_state in CONFIRMED_STATES else 1
-    r=call('POST','start',json={})
+    raw_days=os.getenv("REPORT_DAYS","0").strip() or "0"
+    if not raw_days.isascii() or not raw_days.isdecimal() or len(raw_days)>2:
+        raise ValueError("report_days_invalid")
+    days=int(raw_days)
+    if not 0<=days<=30 or (days and os.getenv("GITHUB_EVENT_NAME")!="workflow_dispatch"):
+        raise ValueError("report_days_invalid")
+    if days and state.get("analysis_report_supported") is not True:
+        raise ValueError("report_relay_not_deployed")
+    prefix="report/" if days else ""
+    r=call('POST',prefix+'start',json={"days":days} if days else {})
     if r.status_code==429:
         return handle_deferral(r)
     safe_http_error('start',r);status=r.json();job=status['id']
+    if days and (not isinstance(job,str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,128}',job) or status.get('days')!=days):
+        raise ValueError('report_job_mismatch')
+    query='?job='+job if days else ''
     deadline=time.monotonic()+900
     while status['phase']=='building' and time.monotonic()<deadline:
         time.sleep(12)
-        r=call('GET','status');safe_http_error('poll',r);status=r.json()
+        r=call('GET',prefix+'status'+query);safe_http_error('poll',r);status=r.json()
         if status.get('id')!=job: raise ValueError('job_changed')
     if status['phase']!='ready':
         print('ARCHIVE_RELAY_NOT_READY',flush=True)
@@ -240,7 +252,7 @@ def main():
         return 1
     with tempfile.TemporaryDirectory() as tmp:
         path=Path(tmp)/'pending.trbk';digest=hashlib.sha256();size=0
-        with call('GET','download',stream=True) as r:
+        with call('GET',prefix+'download'+query,stream=True) as r:
             safe_http_error('download',r)
             with path.open('wb') as out:
                 for chunk in r.iter_content(1024*1024):
@@ -253,12 +265,15 @@ def main():
         # RSA3072 envelope header 438 bytes, plus 16-byte GCM tag.
         if size!=int(status['size_bytes'])+454:raise ValueError('incomplete_envelope')
         stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-        name='Tradingbot_Evidence_'+stamp+'_'+digest.hexdigest()[:12]+'.trbk'
+        name=('Tradingbot_AI_ANALYSE_'+str(days)+'d_' if days else 'Tradingbot_Evidence_')+stamp+'_'+digest.hexdigest()[:12]+'.trbk'
         final=path.with_name(name);path.rename(final)
         state=upload(final,link)
-        r=call('POST','receipt',json={'name':name,'sha256':digest.hexdigest(),'bytes':size,'job_id':job,'state':state})
+        r=call('POST',prefix+'receipt',json={'name':name,'sha256':digest.hexdigest(),'bytes':size,'job_id':job,'state':state})
         safe_http_error('receipt',r)
-        print('ARCHIVE_RELAY '+state+' '+name+' bytes='+str(size),flush=True)
+        if days:
+            print('ANALYSIS_RELAY '+state,flush=True)
+        else:
+            print('ARCHIVE_RELAY '+state+' '+name+' bytes='+str(size),flush=True)
         write_summary(state if state in CONFIRMED_STATES else "UPLOAD_UNCERTAIN")
         return 0 if state in CONFIRMED_STATES else 1
 

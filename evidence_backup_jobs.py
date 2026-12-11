@@ -103,7 +103,7 @@ class BackupJobManager:
     def _paper():
         return os.getenv("ALPACA_PAPER", "true").strip().lower() in ("true", "1", "yes", "on")
 
-    def _size_and_budget(self, state_dir, profile='legacy'):
+    def _size_and_budget(self, state_dir, profile='legacy', *, exact_report_bytes=None):
         if not self._paper():
             return 0, "paper_only_required"
         root = Path(state_dir)
@@ -112,22 +112,27 @@ class BackupJobManager:
             self.sent_reserved_bytes = 0
             self.reservation_month = current_month
         try:
-            raw_size = 0
-            optional=OPTIONAL_EVIDENCE_FILES + (EXTENDED_EVIDENCE_FILES if profile=='encrypted' else ())
-            names=EVIDENCE_FILES + tuple(name for name in optional if (root/name).is_file())
-            for name in names:
-                item = root / name
-                if not item.is_file():
-                    return 0, "evidence_database_missing"
-                raw_size += item.stat().st_size
-                wal=root/(name+'-wal')
-                try:
-                    raw_size+=wal.stat().st_size
-                except FileNotFoundError:
-                    pass
-            if profile=='encrypted':
-                from extended_evidence import supplemental_candidates
-                raw_size+=sum(p.stat().st_size for p in supplemental_candidates(root))
+            if exact_report_bytes is not None:
+                if type(exact_report_bytes) is not int or not 0 < exact_report_bytes <= 2*1024**3:
+                    return 0, "report_size_invalid"
+                raw_size = exact_report_bytes
+            else:
+                raw_size = 0
+                optional=OPTIONAL_EVIDENCE_FILES + (EXTENDED_EVIDENCE_FILES if profile=='encrypted' else ())
+                names=EVIDENCE_FILES + tuple(name for name in optional if (root/name).is_file())
+                for name in names:
+                    item = root / name
+                    if not item.is_file():
+                        return 0, "evidence_database_missing"
+                    raw_size += item.stat().st_size
+                    wal=root/(name+'-wal')
+                    try:
+                        raw_size+=wal.stat().st_size
+                    except FileNotFoundError:
+                        pass
+                if profile=='encrypted':
+                    from extended_evidence import supplemental_candidates
+                    raw_size+=sum(p.stat().st_size for p in supplemental_candidates(root))
             metering = json.loads((root / "render_usage.json").read_text(encoding="utf-8"))
             if not isinstance(metering, dict) or metering.get("source") != "render_api":
                 return raw_size, "render_metering_not_verified"
@@ -147,6 +152,14 @@ class BackupJobManager:
             return raw_size, ""
         except (OSError, ValueError, KeyError, TypeError, OverflowError):
             return 0, "render_metering_unavailable"
+
+    def reserve_report_bytes(self, state_dir, size):
+        """Share the existing metered egress reserve with evidence exports."""
+        with self.lock:
+            reserved,error=self._size_and_budget(state_dir,profile="encrypted",exact_report_bytes=size)
+            if not error:
+                self.sent_reserved_bytes += reserved
+            return error
 
     def _snapshot(self):
         job = self.job

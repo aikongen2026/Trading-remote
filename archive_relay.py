@@ -17,7 +17,8 @@ IMMUTABLE_SUB='repo:aikongen2026@'+OWNER_ID+'/Trading-remote@'+REPO_ID+':ref:ref
 LEGACY_SUB='repo:'+REPO+':ref:refs/heads/main'
 PROBE_BYTES=b'Tradingbot recovery probe v1. No trading or personal data.\n'
 WORKFLOW=REPO+'/.github/workflows/automatic-onedrive-archive.yml@refs/heads/main'
-PATHS=frozenset('/api/archive-relay/'+p for p in ('start','status','download','receipt'))
+PATHS=frozenset('/api/archive-relay/'+p for p in ('start','status','download','receipt',
+    'report/start','report/status','report/download','report/receipt'))
 RECEIPT='archive_relay_receipt.json'
 ATTEMPT='archive_relay_attempt.json'
 PROFILE='encrypted'
@@ -157,7 +158,8 @@ def register(app,state_dir):
         status=BACKUP_JOBS.status(profile=PROFILE)
         return reply({**status,'protocol':2,'recovery_key_ready':public_key is not None,
                       'equity_session_blocked':_backup_conflicts_with_us_stock_session(),
-                      'afterhours_override_supported':True,'owner_afterhours_window':owner_afterhours_window()})
+                      'afterhours_override_supported':True,'owner_afterhours_window':owner_afterhours_window(),
+                      'analysis_report_supported':True})
 
     @app.get('/api/archive-relay/download')
     def relay_download():
@@ -214,3 +216,6 @@ def register(app,state_dir):
                     'state':body['state'],'job_id':job,'remote_readback_verified':False,
                     'retention_deletion_authorized':False})
         return reply({'ok':True,'remote_readback_verified':False})
+
+    from analysis_relay import register_analysis_relay
+    register_analysis_relay(app,root)
