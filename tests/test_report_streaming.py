@@ -173,6 +173,43 @@ class StreamingReportTests(unittest.TestCase):
                 self.assertIsNone(path["mae_pct"])
                 self.assertIsNone(path["positive_profit_giveback_pct"])
 
+
+    def test_export_hold_path_does_not_hide_conflicting_source_bars(self):
+        # Exercise the actual export spool and its two-source merge. Each
+        # minute is available from the API; an archived conflicting high
+        # must not silently disappear before the strict-path validation.
+        class BarAPI(ReadOnlyAPI):
+            def bars(self, symbols, timeframe, limit, start, end, feed):
+                self.asserted_feed = feed
+                return {"ABC": [
+                    {"t": "2026-11-04T10:%02d:00Z" % m, "o": 100,
+                     "h": 102, "l": 98, "c": 100, "v": 10}
+                    for m in range(5)
+                ]}
+        for conflicting_feed, high, expected in (
+            ("iex", 110, "CONFLICTING_BAR"),
+            ("sip", 102, "MIXED_FEED"),
+            ("iex", 102, "COMPLETE_INTERIOR"),
+        ):
+            with self.subTest(feed=conflicting_feed, high=high):
+                with tempfile.TemporaryDirectory() as state:
+                    with sqlite3.connect(Path(state) / "runtime_audit.sqlite") as db:
+                        db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,kind TEXT,symbol TEXT,payload TEXT)")
+                        db.execute("CREATE TABLE bars(symbol TEXT,ts TEXT,feed TEXT,payload TEXT)")
+                        bar = {"t": "2026-11-04T10:01:00Z", "o": 100,
+                               "h": high, "l": 98, "c": 100, "v": 10}
+                        db.execute("INSERT INTO bars VALUES(?,?,?,?)",
+                                   ("ABC", bar["t"], conflicting_feed, json.dumps(bar)))
+                    with patch.object(trade_export, "_now", return_value=NOW):
+                        output, _ = trade_export.build_ai_analysis_export_file(3, state, "test", BarAPI())
+                    with output, zipfile.ZipFile(output) as archive:
+                        row = json.loads(archive.read("AI_ANALYSE.json"))["completed_trades"][0]
+                    strict = row["market_path"]["complete_hold_path"]
+                    self.assertEqual(strict["state"], expected)
+                    self.assertEqual(strict["expected_minutes"], 5)
+                    self.assertEqual(strict["mfe_pct"], 2.0 if expected == "COMPLETE_INTERIOR" else None)
+                    self.assertEqual(row["gross_pnl_usd"], -2)
+
     def _risk_exit_export(self, event, *, symbol="ABC", stamp="2026-11-04T10:04:59Z"):
         with tempfile.TemporaryDirectory() as state:
             with sqlite3.connect(Path(state) / "runtime_audit.sqlite") as db:
