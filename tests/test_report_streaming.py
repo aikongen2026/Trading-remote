@@ -131,6 +131,57 @@ class StreamingReportTests(unittest.TestCase):
             finally:
                 store.db.set_progress_handler(None, 0)
 
+
+    def _risk_exit_export(self, event, *, symbol="ABC", stamp="2026-11-04T10:04:59Z"):
+        with tempfile.TemporaryDirectory() as state:
+            with sqlite3.connect(Path(state) / "runtime_audit.sqlite") as db:
+                db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,kind TEXT,symbol TEXT,payload TEXT)")
+                db.execute("CREATE TABLE bars(symbol TEXT,ts TEXT,feed TEXT,payload TEXT)")
+                db.execute("INSERT INTO events(ts,kind,symbol,payload) VALUES(?,?,?,?)",
+                           (stamp, "RISK_EXIT", symbol, json.dumps(event)))
+            with patch.object(trade_export, "_now", return_value=NOW):
+                output, _ = trade_export.build_ai_analysis_export_file(3, state, "test", ReadOnlyAPI())
+            with output, zipfile.ZipFile(output) as archive:
+                report = json.loads(archive.read("AI_ANALYSE.json"))
+            return report["completed_trades"][0]
+
+    def test_export_distinguishes_local_exit_intent_from_supervision(self):
+        row = self._risk_exit_export({"order_id": "sell", "reason": "MISSING_PROTECTION",
+            "exit_intent_origin": "LOCAL_INTENT", "exit_intent_adopted": False,
+            "initial_exit_intent_reason": "TRAILING_STOP",
+            "first_local_exit_intent_reason": "TRAILING_STOP"})
+        self.assertEqual(row["exit_reason_inferred"], "TRAILING_STOP")
+        self.assertEqual(row["exit_intent_evidence"]["state"], "LOCAL_INTENT")
+        self.assertEqual(row["exit_intent_evidence"]["supervision_reason"], "MISSING_PROTECTION")
+        self.assertEqual(row["exit_intent_evidence"]["initial_reason"], "TRAILING_STOP")
+        self.assertEqual(row["gross_pnl_usd"], -2)
+
+    def test_export_does_not_invent_intent_for_adopted_or_legacy_order(self):
+        for extra, expected in (
+            ({"exit_intent_origin": "ADOPTED_UNKNOWN", "exit_intent_adopted": True,
+              "first_local_exit_intent_reason": "MISSING_PROTECTION"}, "ADOPTED_UNKNOWN"),
+            ({}, "LEGACY_UNKNOWN"),
+        ):
+            with self.subTest(expected=expected):
+                row = self._risk_exit_export({"order_id": "sell", "reason": "MISSING_PROTECTION", **extra})
+                self.assertEqual(row["exit_reason_inferred"], "MARKET_EXIT_UNVERIFIED")
+                self.assertEqual(row["exit_intent_evidence"]["state"], expected)
+                self.assertIsNone(row["exit_intent_evidence"]["initial_reason"])
+                self.assertEqual(row["exit_intent_evidence"]["supervision_reason"], "MISSING_PROTECTION")
+
+    def test_export_does_not_infer_intent_from_late_or_conflicting_evidence(self):
+        event = {"order_id": "sell", "reason": "MISSING_PROTECTION",
+                 "exit_intent_origin": "LOCAL_INTENT", "exit_intent_adopted": False,
+                 "initial_exit_intent_reason": "TRAILING_STOP",
+                 "first_local_exit_intent_reason": "TRAILING_STOP"}
+        late = self._risk_exit_export(event, stamp="2026-11-04T10:05:01Z")
+        self.assertEqual(late["exit_reason_inferred"], "MARKET_EXIT_UNVERIFIED")
+        self.assertFalse(late["exit_intent_evidence"]["observed_before_or_at_fill"])
+        wrong = self._risk_exit_export(event, symbol="OTHER")
+        self.assertEqual(wrong["exit_reason_inferred"], "MARKET_EXIT_UNVERIFIED")
+        self.assertEqual(wrong["exit_intent_evidence"]["state"], "IDENTITY_CONFLICT")
+        self.assertIsNone(wrong["exit_risk_event_exact"])
+
     def test_runtime_and_broker_streams_apply_time_window_without_database_writes(self):
         with tempfile.TemporaryDirectory() as state, ReportStore() as store:
             root = Path(state)
