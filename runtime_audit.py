@@ -297,7 +297,19 @@ def supervise_stocks(api, positions, orders, plans, guard, control, clock, audit
                 result['actions'][symbol].update({'order_id': state.get('order_id'),
                                                   'client_order_id': state.get('client_order_id')})
             if action != 'EXIT_PENDING':
-                audit.event('RISK_EXIT', symbol, {**result['actions'][symbol], 'entry_filled_at': plan.get('entry_filled_at')})
+                # Preserve the immutable first intent independently of the
+                # current supervision reason. A pending voluntary exit can
+                # legitimately have no remaining stop after cancellation.
+                # These fields are audit evidence only; no execution change.
+                evidence = state if isinstance(state, dict) else {}
+                audit.event('RISK_EXIT', symbol, {
+                    **result['actions'][symbol],
+                    'entry_filled_at': plan.get('entry_filled_at'),
+                    'initial_exit_intent_reason': evidence.get('reason'),
+                    'latest_exit_intent_reason': evidence.get('latest_reason'),
+                    'exit_intent_preexisting': existing is not None,
+                    'exit_intent_adopted': bool(evidence.get('adopted_existing')) if evidence else None,
+                })
     return result
 
 
