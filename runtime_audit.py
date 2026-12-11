@@ -302,13 +302,21 @@ def supervise_stocks(api, positions, orders, plans, guard, control, clock, audit
                 # legitimately have no remaining stop after cancellation.
                 # These fields are audit evidence only; no execution change.
                 evidence = state if isinstance(state, dict) else {}
+                adopted = bool(evidence.get('adopted_existing')) if evidence else None
+                first_local = evidence.get('reason')
+                # Adoption cannot recover the original cause of an already
+                # existing broker order. A later retry retains that uncertainty.
+                origin = ('ADOPTED_UNKNOWN' if adopted else
+                          'LOCAL_INTENT' if first_local else 'UNKNOWN')
                 audit.event('RISK_EXIT', symbol, {
                     **result['actions'][symbol],
                     'entry_filled_at': plan.get('entry_filled_at'),
-                    'initial_exit_intent_reason': evidence.get('reason'),
+                    'initial_exit_intent_reason': first_local if origin == 'LOCAL_INTENT' else None,
+                    'first_local_exit_intent_reason': first_local,
+                    'exit_intent_origin': origin,
                     'latest_exit_intent_reason': evidence.get('latest_reason'),
                     'exit_intent_preexisting': existing is not None,
-                    'exit_intent_adopted': bool(evidence.get('adopted_existing')) if evidence else None,
+                    'exit_intent_adopted': adopted,
                 })
     return result
 
