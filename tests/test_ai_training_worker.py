@@ -263,6 +263,64 @@ class TrainingCacheRecoveryTests(unittest.TestCase):
                 self.assertFalse(check())
             self.assertEqual(release.call_count,2)
 
+
+    def test_refilled_cache_allows_bounded_additional_measured_recoveries(self):
+        from ai_training_worker import TrainingAdmission
+        low = self.guard(32, inactive=280)
+        recovered = self.guard(224, inactive=88)
+        clock = [100.]
+        snapshots = iter([low, recovered] * 8 + [low])
+        with tempfile.TemporaryDirectory() as root, \
+             patch('ai_training_worker.export_memory_status', side_effect=lambda **kw: next(snapshots)), \
+             patch('ai_training_worker.release_history_cache', return_value=3) as release, \
+             patch('ai_training_worker.time.monotonic', side_effect=lambda: clock[0]):
+            check = TrainingAdmission(root)
+            for _ in range(8):
+                self.assertTrue(check())
+                clock[0] += 10.
+            self.assertFalse(check())
+            self.assertEqual(release.call_count, 8)
+
+    def test_weak_recovery_does_not_extend_original_advice_budget(self):
+        from ai_training_worker import TrainingAdmission
+        low = self.guard(120, inactive=192)
+        weak = self.guard(129, inactive=183)
+        clock = [100.]
+        with tempfile.TemporaryDirectory() as root, \
+             patch('ai_training_worker.export_memory_status', side_effect=[low, weak, low, weak, low]), \
+             patch('ai_training_worker.release_history_cache', return_value=3) as release, \
+             patch('ai_training_worker.time.monotonic', side_effect=lambda: clock[0]):
+            check = TrainingAdmission(root)
+            self.assertTrue(check())
+            clock[0] += 10.
+            self.assertTrue(check())
+            clock[0] += 10.
+            self.assertFalse(check())
+            self.assertEqual(release.call_count, 2)
+
+    def test_additional_recovery_is_rate_limited_and_rechecks_actual_reserves(self):
+        from ai_training_worker import TrainingAdmission
+        low = self.guard(32, inactive=280)
+        recovered = self.guard(224, inactive=88)
+        unsafe = self.guard(32, allowed=False, inactive=20)
+        clock = [100.]
+        with tempfile.TemporaryDirectory() as root, \
+             patch('ai_training_worker.export_memory_status', side_effect=[
+                 low, recovered, low, recovered, low, low, unsafe, low]), \
+             patch('ai_training_worker.release_history_cache', return_value=3) as release, \
+             patch('ai_training_worker.time.monotonic', side_effect=lambda: clock[0]):
+            check = TrainingAdmission(root)
+            self.assertTrue(check())
+            clock[0] += 10.
+            self.assertTrue(check())
+            clock[0] += 1.
+            self.assertFalse(check())  # no new advice in the extension cooldown
+            clock[0] += 10.
+            self.assertFalse(check())  # actual remeasurement after advice is unsafe
+            clock[0] += 10.
+            self.assertFalse(check())  # failed recovery cannot extend the budget
+            self.assertEqual(release.call_count, 3)
+
     def test_true_working_set_pressure_and_unknown_state_do_not_reclaim(self):
         from ai_training_worker import TrainingAdmission
         with tempfile.TemporaryDirectory() as root, \

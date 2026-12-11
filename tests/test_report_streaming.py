@@ -131,6 +131,135 @@ class StreamingReportTests(unittest.TestCase):
             finally:
                 store.db.set_progress_handler(None, 0)
 
+
+
+    def test_complete_hold_path_excludes_partial_entry_and_exit_bars(self):
+        trade = {"entry_time": "2026-11-04T10:00:20Z", "exit_time": "2026-11-04T10:03:10Z",
+                 "entry_price": 100, "exit_price": 101}
+        bars = [
+            {"t": "2026-11-04T10:00:00Z", "o": 100, "h": 110, "l": 90, "c": 100, "v": 10, "audit_feed": "iex"},
+            {"t": "2026-11-04T10:01:00Z", "o": 100, "h": 104, "l": 99, "c": 102, "v": 10, "audit_feed": "iex"},
+            {"t": "2026-11-04T10:02:00Z", "o": 102, "h": 103, "l": 98, "c": 101, "v": 10, "audit_feed": "iex"},
+            {"t": "2026-11-04T10:03:00Z", "o": 101, "h": 120, "l": 80, "c": 100, "v": 10, "audit_feed": "iex"},
+        ]
+        with ReportStore() as store:
+            path = trade_export._trade_path_stats(trade, store.add("bars", bars))
+        strict = path["complete_hold_path"]
+        self.assertEqual(strict["state"], "COMPLETE_INTERIOR")
+        self.assertEqual(strict["feed"], "iex")
+        self.assertEqual(strict["expected_minutes"], 2)
+        self.assertEqual(strict["measured_minutes"], 2)
+        self.assertEqual(strict["mfe_pct"], 4.0)
+        self.assertEqual(strict["mae_pct"], -2.0)
+        self.assertEqual(strict["positive_profit_giveback_pct"], 3.0)
+
+    def test_complete_hold_path_missing_or_mixed_bars_are_not_zero_returns(self):
+        trade = {"entry_time": "2026-11-04T10:00:00Z", "exit_time": "2026-11-04T10:02:00Z",
+                 "entry_price": 100, "exit_price": 100}
+        one = {"t": "2026-11-04T10:00:00Z", "o": 100, "h": 102, "l": 99, "c": 101, "v": 10, "audit_feed": "iex"}
+        two = {**one, "t": "2026-11-04T10:01:00Z"}
+        cases = [
+            ([one], "INCOMPLETE"),
+            ([one, {**two, "audit_feed": "sip"}], "MIXED_FEED"),
+            ([one, {**two, "v": 0}], "INVALID_BAR"),
+            ([one, two, {**two, "h": 110}], "CONFLICTING_BAR"),
+            ([one, {**two, "audit_feed": None}], "UNKNOWN_FEED"),
+        ]
+        for bars, expected in cases:
+            with self.subTest(expected=expected):
+                path = trade_export._trade_path_stats(trade, bars)["complete_hold_path"]
+                self.assertEqual(path["state"], expected)
+                self.assertIsNone(path["mfe_pct"])
+                self.assertIsNone(path["mae_pct"])
+                self.assertIsNone(path["positive_profit_giveback_pct"])
+
+
+    def test_export_hold_path_does_not_hide_conflicting_source_bars(self):
+        # Exercise the actual export spool and its two-source merge. Each
+        # minute is available from the API; an archived conflicting high
+        # must not silently disappear before the strict-path validation.
+        class BarAPI(ReadOnlyAPI):
+            def bars(self, symbols, timeframe, limit, start, end, feed):
+                self.asserted_feed = feed
+                return {"ABC": [
+                    {"t": "2026-11-04T10:%02d:00Z" % m, "o": 100,
+                     "h": 102, "l": 98, "c": 100, "v": 10}
+                    for m in range(5)
+                ]}
+        for conflicting_feed, high, expected in (
+            ("iex", 110, "CONFLICTING_BAR"),
+            ("sip", 102, "MIXED_FEED"),
+            ("iex", 102, "COMPLETE_INTERIOR"),
+        ):
+            with self.subTest(feed=conflicting_feed, high=high):
+                with tempfile.TemporaryDirectory() as state:
+                    with sqlite3.connect(Path(state) / "runtime_audit.sqlite") as db:
+                        db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,kind TEXT,symbol TEXT,payload TEXT)")
+                        db.execute("CREATE TABLE bars(symbol TEXT,ts TEXT,feed TEXT,payload TEXT)")
+                        bar = {"t": "2026-11-04T10:01:00Z", "o": 100,
+                               "h": high, "l": 98, "c": 100, "v": 10}
+                        db.execute("INSERT INTO bars VALUES(?,?,?,?)",
+                                   ("ABC", bar["t"], conflicting_feed, json.dumps(bar)))
+                    with patch.object(trade_export, "_now", return_value=NOW):
+                        output, _ = trade_export.build_ai_analysis_export_file(3, state, "test", BarAPI())
+                    with output, zipfile.ZipFile(output) as archive:
+                        row = json.loads(archive.read("AI_ANALYSE.json"))["completed_trades"][0]
+                    strict = row["market_path"]["complete_hold_path"]
+                    self.assertEqual(strict["state"], expected)
+                    self.assertEqual(strict["expected_minutes"], 5)
+                    self.assertEqual(strict["mfe_pct"], 2.0 if expected == "COMPLETE_INTERIOR" else None)
+                    self.assertEqual(row["gross_pnl_usd"], -2)
+
+    def _risk_exit_export(self, event, *, symbol="ABC", stamp="2026-11-04T10:04:59Z"):
+        with tempfile.TemporaryDirectory() as state:
+            with sqlite3.connect(Path(state) / "runtime_audit.sqlite") as db:
+                db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY,ts TEXT,kind TEXT,symbol TEXT,payload TEXT)")
+                db.execute("CREATE TABLE bars(symbol TEXT,ts TEXT,feed TEXT,payload TEXT)")
+                db.execute("INSERT INTO events(ts,kind,symbol,payload) VALUES(?,?,?,?)",
+                           (stamp, "RISK_EXIT", symbol, json.dumps(event)))
+            with patch.object(trade_export, "_now", return_value=NOW):
+                output, _ = trade_export.build_ai_analysis_export_file(3, state, "test", ReadOnlyAPI())
+            with output, zipfile.ZipFile(output) as archive:
+                report = json.loads(archive.read("AI_ANALYSE.json"))
+            return report["completed_trades"][0]
+
+    def test_export_distinguishes_local_exit_intent_from_supervision(self):
+        row = self._risk_exit_export({"order_id": "sell", "reason": "MISSING_PROTECTION",
+            "exit_intent_origin": "LOCAL_INTENT", "exit_intent_adopted": False,
+            "initial_exit_intent_reason": "TRAILING_STOP",
+            "first_local_exit_intent_reason": "TRAILING_STOP"})
+        self.assertEqual(row["exit_reason_inferred"], "TRAILING_STOP")
+        self.assertEqual(row["exit_intent_evidence"]["state"], "LOCAL_INTENT")
+        self.assertEqual(row["exit_intent_evidence"]["supervision_reason"], "MISSING_PROTECTION")
+        self.assertEqual(row["exit_intent_evidence"]["initial_reason"], "TRAILING_STOP")
+        self.assertEqual(row["gross_pnl_usd"], -2)
+
+    def test_export_does_not_invent_intent_for_adopted_or_legacy_order(self):
+        for extra, expected in (
+            ({"exit_intent_origin": "ADOPTED_UNKNOWN", "exit_intent_adopted": True,
+              "first_local_exit_intent_reason": "MISSING_PROTECTION"}, "ADOPTED_UNKNOWN"),
+            ({}, "LEGACY_UNKNOWN"),
+        ):
+            with self.subTest(expected=expected):
+                row = self._risk_exit_export({"order_id": "sell", "reason": "MISSING_PROTECTION", **extra})
+                self.assertEqual(row["exit_reason_inferred"], "MARKET_EXIT_UNVERIFIED")
+                self.assertEqual(row["exit_intent_evidence"]["state"], expected)
+                self.assertIsNone(row["exit_intent_evidence"]["initial_reason"])
+                self.assertEqual(row["exit_intent_evidence"]["supervision_reason"], "MISSING_PROTECTION")
+
+    def test_export_does_not_infer_intent_from_late_or_conflicting_evidence(self):
+        event = {"order_id": "sell", "reason": "MISSING_PROTECTION",
+                 "exit_intent_origin": "LOCAL_INTENT", "exit_intent_adopted": False,
+                 "initial_exit_intent_reason": "TRAILING_STOP",
+                 "first_local_exit_intent_reason": "TRAILING_STOP"}
+        late = self._risk_exit_export(event, stamp="2026-11-04T10:05:01Z")
+        self.assertEqual(late["exit_reason_inferred"], "MARKET_EXIT_UNVERIFIED")
+        self.assertFalse(late["exit_intent_evidence"]["observed_before_or_at_fill"])
+        wrong = self._risk_exit_export(event, symbol="OTHER")
+        self.assertEqual(wrong["exit_reason_inferred"], "MARKET_EXIT_UNVERIFIED")
+        self.assertEqual(wrong["exit_intent_evidence"]["state"], "IDENTITY_CONFLICT")
+        self.assertIsNone(wrong["exit_risk_event_exact"])
+
     def test_runtime_and_broker_streams_apply_time_window_without_database_writes(self):
         with tempfile.TemporaryDirectory() as state, ReportStore() as store:
             root = Path(state)

@@ -873,6 +873,73 @@ def _exact_decision(decisions, kind, order):
                  ((cid and d.get("client_order_id") == cid) or (oid and d.get("order_id") == oid))), None)
 
 
+def _attach_exit_intent(row, event):
+    """Report original intent separately from later risk supervision.
+
+    Exact identity does not by itself establish causal timing or a known
+    original intent. Preserve older and adopted events as contextual evidence.
+    Never replace a separately classified broker protection exit.
+    """
+    row["exit_risk_event_exact"] = None
+    evidence = {"state": "NO_EVENT", "initial_reason": None,
+                "supervision_reason": None, "observed_before_or_at_fill": False}
+    row["exit_intent_evidence"] = evidence
+    if not isinstance(event, dict):
+        return
+    data = event.get("data")
+    if not isinstance(data, dict):
+        evidence["state"] = "INVALID_EVENT"
+        return
+    # An ID match must not conceal a contradictory second ID or symbol.
+    symbol = str(row.get("symbol") or "").upper()
+    oid, cid = row.get("exit_order_id"), row.get("exit_client_order_id")
+    eo, ec = data.get("order_id"), data.get("client_order_id")
+    if (not symbol or str(event.get("symbol") or "").upper() != symbol
+            or event.get("kind") != "RISK_EXIT"
+            or (oid and eo and str(oid) != str(eo))
+            or (cid and ec and str(cid) != str(ec))
+            or not ((oid and eo and str(oid) == str(eo))
+                    or (cid and ec and str(cid) == str(ec)))):
+        evidence["state"] = "IDENTITY_CONFLICT"
+        return
+    row["exit_risk_event_exact"] = event
+    stamp = _parse_dt_any(event.get("ts"))
+    entry = _parse_dt_any(row.get("entry_time"))
+    fill = _parse_dt_any(row.get("exit_time"))
+    timely = bool(stamp is not None and entry is not None and fill is not None
+                  and entry <= stamp <= fill)
+    evidence.update(supervision_reason=data.get("reason"),
+                    observed_before_or_at_fill=timely,
+                    first_local_reason=data.get("first_local_exit_intent_reason"),
+                    latest_reason=data.get("latest_exit_intent_reason"))
+    origin = data.get("exit_intent_origin")
+    if origin == "ADOPTED_UNKNOWN" or data.get("exit_intent_adopted") is True:
+        evidence["state"] = "ADOPTED_UNKNOWN"
+        return
+    if origin is None:
+        evidence["state"] = "LEGACY_UNKNOWN"
+        return
+    reason = data.get("initial_exit_intent_reason")
+    if (origin != "LOCAL_INTENT" or data.get("exit_intent_adopted") is not False
+            or not isinstance(reason, str) or not reason
+            or reason != data.get("first_local_exit_intent_reason")):
+        evidence["state"] = "UNKNOWN"
+        return
+    evidence["initial_reason"] = reason
+    if not timely:
+        evidence["state"] = "OUTSIDE_TRADE_WINDOW"
+        return
+    evidence["state"] = "LOCAL_INTENT"
+    # Do not contradict an exact journal match or confirmed protective leg.
+    inferred = row.get("exit_reason_inferred")
+    if row.get("exit_decision_exact_match"):
+        if inferred != reason:
+            evidence["state"] = "CONFLICTING_JOURNAL_INTENT"
+        return
+    if inferred in ("MARKET_EXIT_UNVERIFIED", "BROKER_LIMIT_EXIT"):
+        row["exit_reason_inferred"] = reason
+
+
 def _metric_block(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     if isinstance(rows, DiskRows):
         sql, params = rows._select("pnl,hold")
@@ -998,7 +1065,71 @@ def _bar_close_at_or_after(bars: List[Dict[str, Any]], target: Optional[datetime
             best_delta = delta; best = _num(b.get("c"), 0.0)
     return best if best and best > 0 else None
 
-def _trade_path_stats(trade: Dict[str, Any], bars: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _complete_hold_path(et, xt, ep, xp, sources):
+    """Validate selected full holding minutes before lossy chart merging.
+
+    The already-spooled local and historical sources remain independent
+    during validation. A second bounded indexed read uses no new API calls
+    and does not materialize the whole report or replace original evidence.
+    """
+    # Only whole minutes inside the actual holding interval. Keep the legacy
+    # approximate marks separately and never use a partial exit-minute high
+    # as evidence of profit available while the position was open.
+    first_full = math.ceil(et.timestamp()/60)*60
+    end_full = math.floor(xt.timestamp()/60)*60
+    expected = max(0, (end_full-first_full)//60)
+    bounded = 0 < expected <= 1440
+    interior = {}
+    feeds = set()
+    problem = None
+    if bounded:
+        for source in sources:
+            if isinstance(source, DiskRows):
+                source = source.select("stamp>=? AND stamp<?", (first_full, end_full))
+            for bar in source:
+                dt = _bar_dt(bar)
+                if dt is None:
+                    continue
+                if bounded and first_full <= dt.timestamp() < end_full:
+                    stamp = dt.timestamp()
+                    feed = bar.get("audit_feed")
+                    values = tuple(_num(bar.get(k), float("nan")) for k in ("o", "h", "l", "c", "v"))
+                    o, h, l, close, volume = values
+                    if (stamp % 60 or not all(math.isfinite(v) for v in values)
+                            or not 0 < l <= min(o, close) <= max(o, close) <= h
+                            or volume <= 0):
+                        problem = problem or "INVALID_BAR"
+                    elif not isinstance(feed, str) or feed not in ("iex", "sip", "delayed_sip", "crypto"):
+                        problem = problem or "UNKNOWN_FEED"
+                    else:
+                        record = (feed, *values)
+                        feeds.add(feed)
+                        if stamp in interior:
+                            previous = interior[stamp]
+                            if previous[0] == feed and previous != record:
+                                problem = problem or "CONFLICTING_BAR"
+                        else:
+                            interior[stamp] = record
+    state = ("NO_FULL_MINUTES" if not expected else
+             "HORIZON_UNSUPPORTED" if not bounded else
+             problem or ("MIXED_FEED" if len(feeds) > 1 else
+                         "COMPLETE_INTERIOR" if len(interior) == expected else "INCOMPLETE"))
+    strict = {"state": state, "feed": next(iter(feeds)) if len(feeds) == 1 else None,
+              "expected_minutes": expected, "measured_minutes": len(interior),
+              "mfe_pct": None, "mae_pct": None, "positive_profit_giveback_pct": None}
+    if state == "COMPLETE_INTERIOR":
+        high = max(row[2] for row in interior.values())
+        low = min(row[3] for row in interior.values())
+        peak_profit = max(0., (high/ep-1.)*100.)
+        strict["mfe_pct"] = round(peak_profit, 4)
+        strict["mae_pct"] = round(min(0., (low/ep-1.)*100.), 4)
+        if xp > 0:
+            strict["positive_profit_giveback_pct"] = round(
+                max(0., peak_profit-max(0., (xp/ep-1.)*100.)), 4)
+    return strict
+
+
+def _trade_path_stats(trade: Dict[str, Any], bars: List[Dict[str, Any]], *, strict_sources=None) -> Dict[str, Any]:
     et = _parse_dt_any(trade.get("entry_time")); xt = _parse_dt_any(trade.get("exit_time"))
     ep = _num(trade.get("entry_price"), 0.0); xp = _num(trade.get("exit_price"), 0.0)
     if not et or not xt or ep <= 0:
@@ -1034,6 +1165,8 @@ def _trade_path_stats(trade: Dict[str, Any], bars: List[Dict[str, Any]]) -> Dict
     for key in targets:
         match = outcomes.get(key)
         out[key] = round((match[1]/match[2]-1.0)*100, 4) if match and match[1] > 0 else None
+    out["complete_hold_path"] = _complete_hold_path(
+        et, xt, ep, xp, strict_sources if strict_sources is not None else (bars,))
     return out
 
 def _fetch_trade_bars(api: Any, trades: List[Dict[str, Any]], manifest: Dict[str, Any], days: int, *, _store=None) -> Tuple[Dict[str, List[Dict[str, Any]]], List[str]]:
@@ -1077,7 +1210,9 @@ def _fetch_trade_bars(api: Any, trades: List[Dict[str, Any]], manifest: Dict[str
                         if not isinstance(page, list):
                             raise RuntimeError("unexpected market-bar rows")
                         for bar in page:
-                            rows.append({**bar, "symbol": symbol}, identity=symbol + "|" + str(bar.get("t") or bar.get("timestamp")), replace=True)
+                            rows.append({**bar, "symbol": symbol,
+                                         "audit_feed": "crypto" if "/" in symbol else feed},
+                                        identity=symbol + "|" + str(bar.get("t") or bar.get("timestamp")), replace=True)
                         following = result.get("next_page_token")
                         if not following:
                             break
@@ -1092,7 +1227,9 @@ def _fetch_trade_bars(api: Any, trades: List[Dict[str, Any]], manifest: Dict[str
                     result = (api.crypto_bars([symbol], "1Min", limit, start, end) if "/" in symbol else
                               api.bars([symbol], "1Min", limit, start, end, feed))
                     for bar in (result or {}).get(symbol, []):
-                        rows.append({**bar, "symbol": symbol}, identity=symbol + "|" + str(bar.get("t") or bar.get("timestamp")), replace=True)
+                        rows.append({**bar, "symbol": symbol,
+                                     "audit_feed": "crypto" if "/" in symbol else feed},
+                                    identity=symbol + "|" + str(bar.get("t") or bar.get("timestamp")), replace=True)
                 out[symbol] = rows.select("symbol=?", (symbol,), order="stamp,seq")
             except Exception as exc:
                 if isinstance(exc, MemoryError) or str(exc).startswith(("REPORT_", "MEMORY_STATUS_UNAVAILABLE")):
@@ -1238,9 +1375,11 @@ def _build_ai_analysis_export(days, state_dir, bot_version, api=None, *, output=
     evidence = runtime_evidence(store, state_dir, manifest.get("range_start_utc"), manifest.get("range_end_utc"))
     store.stage("TRADE_DIAGNOSTICS")
     path_sources = {}
+    strict_path_sources = {}
     for symbol in {str(t.get("symbol") or "").upper() for t in enriched}:
         historical = trade_bars.get(symbol) or []
         local = evidence["bars"].get(symbol) or []
+        strict_path_sources[symbol] = (local, historical)
         combined = store.rows("combined_bars").select("symbol=?", (symbol,), order="stamp,seq")
         for source in (local, historical):
             for bar in source:
@@ -1251,12 +1390,12 @@ def _build_ai_analysis_export(days, state_dir, bot_version, api=None, *, output=
                                 "combined_bars": len(combined)}
     completed = store.rows("completed_trades")
     for row in enriched:
-        row["market_path"] = _trade_path_stats(row, trade_bars.get(str(row.get("symbol") or "").upper(), []))
+        symbol = str(row.get("symbol") or "").upper()
+        row["market_path"] = _trade_path_stats(
+            row, trade_bars.get(symbol, []), strict_sources=strict_path_sources.get(symbol, ()))
         risk_event = evidence["events"].first_order_event(
             "RISK_EXIT", row.get("exit_order_id"), row.get("exit_client_order_id"), latest_sequence=True)
-        row["exit_risk_event_exact"] = risk_event
-        if risk_event and risk_event["data"].get("reason"):
-            row["exit_reason_inferred"] = risk_event["data"]["reason"]
+        _attach_exit_intent(row, risk_event)
         completed.append(row)
     enriched = completed
     diagnostics = _trade_diagnostics(enriched, positions if isinstance(positions,list) else [], portfolio_rows, decisions, status, manifest)
@@ -1331,7 +1470,7 @@ def _build_ai_analysis_export(days, state_dir, bot_version, api=None, *, output=
         "audit_read_errors": evidence["errors"],
         "broker_archive": archive,
         "model_limitations": "P(up) is a directional model, not a validated probability of TP before SL. EV is hypothetical; time/signal exits may differ.",
-        "market_path_note": "MFE/MAE use 1-minute bars, not tick paths; missing data remains null. Local fallback may have gaps.",
+        "market_path_note": "MFE/MAE use 1-minute bars, not tick paths; missing data remains null. Local fallback may have gaps. Complete hold paths require all interior minutes, positive volume, valid OHLC and one known feed. Local and retrieved reference series are checked before their legacy display merge; contradictory selected bars are not silently replaced. Partial endpoint minutes are excluded. Retrieved/revised reference highs are not executable prices. The positive-profit giveback is a descriptive comparison with the actual exit price.",
     }
     ai_manifest = dict(manifest)
     ai_manifest["export_schema"] = "tradingbot-ai-audit-v3"
