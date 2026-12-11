@@ -90,3 +90,32 @@ class ExitIntentEvidenceTests(unittest.TestCase):
         self.assertEqual(event.get('initial_exit_intent_reason'), 'INTELLIGENCE_EXIT')
         self.assertEqual(event.get('latest_exit_intent_reason'), 'INTELLIGENCE_EXIT')
         self.assertIs(event.get('exit_intent_preexisting'), True)
+
+    def test_adopted_order_does_not_acquire_invented_original_intent(self):
+        self.entry['legs'][0]['status'] = 'canceled'
+        adopted = {'id': 'adopted-order', 'client_order_id': 'tbx-test',
+                   'symbol': 'TEST', 'side': 'sell', 'type': 'market',
+                   'status': 'accepted', 'filled_qty': '0'}
+        orders = [self.entry, adopted]
+        result = supervise_stocks(self.api, self.positions, orders, {},
+                                  self.guard, self.control, self.clock,
+                                  self.audit, now=self.now.timestamp())
+        self.assertEqual(result['actions']['TEST']['action'], 'EXIT_PENDING')
+        self.api.submit_order.assert_not_called()
+        adopted['status'] = 'rejected'
+        result = supervise_stocks(self.api, self.positions, orders, {},
+                                  self.guard, self.control, self.clock,
+                                  self.audit, now=self.now.timestamp())
+        self.assertEqual(result['actions']['TEST']['action'], 'EXIT_RETRY_READY')
+        self.api.submit_order.assert_not_called()
+        with sqlite3.connect(self.audit.path) as db:
+            rows = db.execute("SELECT payload FROM events WHERE kind='RISK_EXIT'").fetchall()
+        self.assertEqual(len(rows), 1)
+        event = json.loads(rows[0][0])
+        self.assertEqual(event['order_id'], 'adopted-order')
+        self.assertIs(event['exit_intent_adopted'], True)
+        self.assertIs(event['exit_intent_preexisting'], True)
+        self.assertIsNone(event['initial_exit_intent_reason'])
+        self.assertEqual(event['first_local_exit_intent_reason'], 'MISSING_PROTECTION')
+        self.assertEqual(event['exit_intent_origin'], 'ADOPTED_UNKNOWN')
+        self.assertEqual(event['latest_exit_intent_reason'], 'MISSING_PROTECTION')
