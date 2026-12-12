@@ -203,6 +203,14 @@ class SymbolPnlViewTests(unittest.TestCase):
         self.assertEqual(unknown["realized_state"],"INCOMPLETE")
         unclassified={k:v for k,v in short.items() if k!="asset_class"}
         self.assertIsNone(report([unclassified,cover],-1)["symbols"]["TEST"]["realized_gross_usd"])
+        uncertain_cover={k:v for k,v in cover.items() if k!="asset_class"}
+        self.assertIsNone(report([short,uncertain_cover],-1)["symbols"]["TEST"]["realized_gross_usd"])
+        self.assertIsNone(report([short,{**cover,"asset_class":"crypto"}],-1)["symbols"]["TEST"]["realized_gross_usd"])
+        # An exact archived order with the same symbol can supply missing class.
+        exact={**uncertain_cover,"order_id":"cover_order"}
+        known=report([short,exact],-1,orders=[{"id":"cover_order","symbol":"TEST","asset_class":"us_equity"}])
+        self.assertEqual(known["symbols"]["TEST"]["realized_gross_usd"],10)
+
 
 
 if __name__ == "__main__":
