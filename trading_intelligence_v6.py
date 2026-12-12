@@ -569,6 +569,23 @@ def fit(rows,features,target='net_mark'):
     return out
 
 
+def fit_crypto_reference(rows,*,complete=True):
+    """Fit fixed-horizon price references separately from recorded-plan exits."""
+    from v7_plan_learning import CRYPTO_FEATURES,PLAN_FEATURES
+    fitted=fit(rows if complete else [],CRYPTO_FEATURES+PLAN_FEATURES,'net_mark')
+    if not complete:
+        fitted.update(state='PARTIAL_EVIDENCE',samples=len(rows))
+    keys=('state','target','samples','features','model','development','holdout',
+          'development_days','holdout_days','split_utc','last_sample_utc','embargoed',
+          'brier','baseline_brier','beats_baseline','high_score_count',
+          'high_score_mean_net_mark_bps','high_score_cost_stress_bps')
+    out={k:fitted[k] for k in keys if k in fitted}
+    out.update(cohort='v7_crypto_indicative_open_close_v1',
+               basis='fixed_horizon_price_reference_not_plan_exit_or_fill',
+               activation_ready=False,order_authority=False,auto_promotion=False)
+    return out
+
+
 def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_selection=None,history_fetch=None):
     from paper_research import SYMBOLS,clean_bars,RESEARCH_BARS
     now=time.time() if now is None else now
@@ -633,8 +650,10 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
     models['target_crypto']=fit(crypto,CFEATURES,'target_first')
     del crypto
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
+    reference_rows=[]
     crypto_meta=crypto_paths(root,v7['candidates'],now,history,v7['groups']['CRYPTO'],
-                            v7['coverage']['CRYPTO'],memory_ok=memory_ok,recovery=recovery)
+                            v7['coverage']['CRYPTO'],memory_ok=memory_ok,recovery=recovery,
+                            reference_rows=reference_rows)
     v7meta=v7['metadata']
     v7meta['path_recovery']=recovery.apply(v7['groups'],v7['coverage'])
     v7meta['path_reader']=PATH_READER
@@ -657,6 +676,10 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
             fitted.update(order_authority=False,auto_promotion=False,cohort=SCHEMA,
                           activation_ready=False)
             models['v7_'+kind.lower()+'_'+market.lower()]=fitted
+    if not memory_ok(): raise RuntimeError('ai_memory_deferred')
+    reference_fit=fit_crypto_reference(reference_rows,complete=not v7meta['partial'])
+    crypto_meta['indicative_reference']['entry_fit']={k:v for k,v in reference_fit.items() if k!='model'}
+    del reference_rows
     sources['v7_plan_learning']=v7meta
     del v7
     from v7_historical_replay import train_replay
@@ -705,6 +728,7 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
     result={'version':VERSION,'mode':'PAPER_SHADOW_ONLY','asof':iso(now),
             'independent_market_history':independent,
             'models':models,'sources':sources,'knowledge':knowledge(reports,prior),
+            'research_only_models':{'crypto_recorded_horizon_reference':reference_fit},
             'auto_promotion':False,'order_authority':False,
             'trained_models':sum(m['model'] is not None for m in models.values())}
     result['model_id']=hashlib.sha256(json.dumps(models,sort_keys=True,allow_nan=False).encode()).hexdigest()[:16]

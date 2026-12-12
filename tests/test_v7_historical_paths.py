@@ -176,3 +176,40 @@ class ExactV7HistoryTests(unittest.TestCase):
                     NOW,groups,coverage,deadline=deadline))
             self.assertEqual(groups['ENTRY'],[])
             self.assertEqual(coverage['ENTRY_missing'],1)
+
+    def test_crypto_reference_mark_preserves_strict_missing_with_zero_volume_or_gap(self):
+        from v7_plan_learning import crypto_paths
+        for problem in ('zero_volume','interior_gap','missing_endpoint','conflict'):
+            with self.subTest(problem=problem), tempfile.TemporaryDirectory() as root:
+                path=init(root)
+                rows=[row(AT),row(AT+60),row(AT+120,101.)]
+                if problem=='zero_volume':
+                    rows[1]['v']=0.
+                elif problem=='interior_gap':
+                    rows.pop(1)
+                elif problem=='missing_endpoint':
+                    rows.pop()
+                store(path,'BTC/USD','crypto',rows)
+                if problem=='conflict':
+                    store(path,'BTCUSD','crypto',[row(AT+60,102.)])
+                before=path.read_bytes()
+                groups={'ENTRY':[],'EXIT':[]};coverage=Counter()
+                meta=crypto_paths(root,{('CRYPTO','BTCUSD'):[candidate()]},
+                                  NOW,{},groups,coverage)
+                self.assertFalse(meta['partial'])
+                self.assertEqual(coverage['ENTRY_selected'],1)
+                self.assertEqual(coverage['ENTRY_missing'],1)
+                self.assertEqual(groups['ENTRY'],[])
+                reference=meta['indicative_reference']
+                self.assertFalse(reference['order_authority'])
+                self.assertFalse(reference['auto_promotion'])
+                entry=reference['ENTRY']
+                self.assertEqual(entry['selected'],1)
+                self.assertEqual(entry['strict_missing_reasons'][problem],1)
+                if problem in ('zero_volume','interior_gap'):
+                    self.assertEqual(entry['measured'],1)
+                    self.assertAlmostEqual(entry['mean_net_bps'],88.)
+                else:
+                    self.assertEqual(entry['measured'],0)
+                    self.assertIsNone(entry['mean_net_bps'])
+                self.assertEqual(path.read_bytes(),before)
