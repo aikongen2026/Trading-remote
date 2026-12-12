@@ -172,6 +172,78 @@ class ResearchTests(unittest.TestCase):
             self.assertEqual(len(load_history(root)[0]),1)
             self.assertIsNotNone(load_history(root)[1])
 
+
+    def test_scan_archives_existing_rest_paths_for_all_core_pairs(self):
+        from market_learning import UNIVERSE
+        from research_archive import connection
+        from v7_history_recovery import Recovery
+        import time
+
+        at=AT-180
+        geometry={'minutes':3,'tp':.01,'sl':.005,
+                  'trail_activate':0.,'trail_stop':0.}
+        candidate=(at-1,at,'ENTRY',[1.],geometry,60.,None)
+        for conflict in (False,True):
+            with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as root:
+                calls=[]
+                class Source:
+                    def __enter__(self): return self
+                    def __exit__(self,*args): pass
+                    def catalog(self):
+                        calls.append('catalog')
+                        return sorted([*UNIVERSE,'AAVE/USD'])
+                    def bars(self,symbols,boundary):
+                        calls.append('bars')
+                        result={s:bars() for s in symbols}
+                        if conflict:
+                            result['DOGE/USD'].append(dict(result['DOGE/USD'][-1],v=9,n=9))
+                        # Do not archive a forming bar or an extra candidate
+                        # outside the existing recorded-plan research universe.
+                        result['LINK/USD'].append(dict(result['LINK/USD'][-1],t=iso(AT)))
+                        return result
+                    def quotes(self,symbols):
+                        calls.append('quotes')
+                        return {s:quote() for s in symbols}
+                worker=CryptoUniverseResearch(root,Source,admit=lambda:True,clock=lambda:NOW)
+                worker.run(list(UNIVERSE))
+                self.assertEqual(calls,['catalog','bars','quotes'])
+                self.assertEqual(worker.report()['state'],'OBSERVING')
+                with connection(root,read_only=True) as db:
+                    counts=dict(db.execute("SELECT symbol,count(*) FROM crypto_bars "
+                        "WHERE source='crypto_rest_backfill' GROUP BY symbol"))
+                    self.assertEqual(counts,{s:62 if conflict and s=='DOGE/USD' else 61
+                                             for s in UNIVERSE})
+                    self.assertEqual(db.execute("SELECT max(t) FROM crypto_bars").fetchone()[0],AT-60)
+                recovery=Recovery(root,NOW)
+                for pair in UNIVERSE:
+                    result=recovery.offer('crypto',pair,candidate,{},time.monotonic()+5)
+                    if conflict and pair=='DOGE/USD':
+                        self.assertIsNone(result)
+                    else:
+                        self.assertEqual([b['t'] for b in result],[at,at+60,at+120])
+                self.assertEqual(recovery.counts['queued'],0)
+
+    def test_optional_archive_failure_cannot_erase_frozen_scan(self):
+        from unittest.mock import patch
+        class Source:
+            def __enter__(self): return self
+            def __exit__(self,*args): pass
+            def catalog(self): return ['BTC/USD']
+            def bars(self,symbols,boundary): return {'BTC/USD':bars()}
+            def quotes(self,symbols): return {'BTC/USD':quote()}
+        with tempfile.TemporaryDirectory() as root:
+            worker=CryptoUniverseResearch(root,Source,admit=lambda:True,clock=lambda:NOW)
+            # An unavailable optional archive must not invalidate the
+            # already persisted prospective observation or its due mark.
+            with patch('research_archive.archive_crypto_scan',create=True,
+                       side_effect=OSError('fixture')):
+                worker.run(['BTC/USD'])
+            self.assertEqual(worker.report()['state'],'OBSERVING')
+            history,pending=load_history(root)
+            self.assertEqual(history,[])
+            self.assertEqual(pending,worker.pending)
+            self.assertEqual(worker.next_attempt,pending['due_at'])
+
     def test_due_mark_survives_failed_following_bar_scan(self):
         with tempfile.TemporaryDirectory() as root:
             clock=[NOW]

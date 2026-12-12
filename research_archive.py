@@ -128,6 +128,56 @@ def archive_bars(root, data, source, *, now=None, limit=20160):
     return count
 
 
+def archive_crypto_scan(root, data, boundary, now):
+    """Reuse completed Alpaca US REST minutes already fetched by the scanner.
+
+    The existing crypto_rest_backfill source denotes the same historical
+    REST feed, independent of which scheduled caller retrieved a minute.
+    Validate each raw observation separately so distinct revisions cannot
+    disappear through timestamp deduplication. No new requests, no archive
+    of extra trading symbols, no forming bars, no synthetic gap fills.
+    Caller holds the shared heavy-work lock and has rechecked admission.
+    """
+    from market_learning import UNIVERSE
+    from paper_research import clean_bars, timestamp
+    if (type(boundary) is not int or boundary % 60
+            or not math.isfinite(now) or now < boundary
+            or not isinstance(data, dict)):
+        raise ValueError("crypto_scan_archive_scope")
+    lower=boundary-61*60
+    rows=[]
+    for symbol in UNIVERSE:
+        raw=data.get(symbol, [])
+        if not isinstance(raw, list) or len(raw)>122:
+            continue
+        valid=[]
+        for bar in raw:
+            try:
+                t=timestamp(bar.get("t", bar.get("timestamp")))
+                if not math.isfinite(t):
+                    raise ValueError("crypto_scan_time")
+                if not lower<=t<boundary:
+                    continue
+                clean=clean_bars([bar],now=boundary,limit=1)
+                if len(clean)!=1 or clean[0]["t"]!=t:
+                    raise ValueError("crypto_scan_bar")
+                v=clean[0]
+                valid.append(("crypto_rest_backfill",symbol,int(t),
+                              v["o"],v["h"],v["l"],v["c"],v["v"],now))
+            except (ValueError,TypeError,AttributeError,KeyError,OverflowError,OSError):
+                # Do not turn a malformed selected observation into a
+                # misleadingly complete series for this symbol.
+                valid=[]
+                break
+        rows.extend(valid)
+    if not rows:
+        return 0
+    with connection(root,timeout=.08) as db, db:
+        cur=db.executemany("""INSERT OR IGNORE INTO crypto_bars
+            (source,symbol,t,o,h,l,c,v,first_seen) VALUES(?,?,?,?,?,?,?,?,?)""",rows)
+        return cur.rowcount
+
+
 def window_key(version, slot):
     if type(slot) is not int or slot<0 or slot%1800:
         raise ValueError("research_window_slot")
