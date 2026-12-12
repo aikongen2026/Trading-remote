@@ -739,7 +739,13 @@ def supervise(root,now=None):
     if (mem.get('cgroup_working_set_headroom_bytes') or 0)<128*1048576: alerts.append('LOW_OR_UNKNOWN_MEMORY')
     if not ai.get('trained_models'): alerts.append('NO_TRAINED_MODEL')
     if not any(m.get('beats_baseline') for m in ai.get('models',{}).values()): alerts.append('NO_MODEL_BEATS_BASELINE')
-    if (status.get('symbol_pnl') or {}).get('status')!='OK': alerts.append('PNL_NOT_VERIFIED')
+    from symbol_pnl_view import reconciliation_health
+    pnl_meta=status.get('symbol_pnl')
+    pnl_meta=pnl_meta if isinstance(pnl_meta,dict) else {}
+    pnl_state=reconciliation_health(pnl_meta,now)
+    if (pnl_state!='OK' or pnl_meta.get('positions_status')!='OK'
+            or pnl_meta.get('open_unverified_rows')!=0):
+        alerts.append('PNL_NOT_VERIFIED')
     fitted_at=epoch(ai.get('asof'))
     age_hours=(now-fitted_at)/3600 if fitted_at is not None and fitted_at<=now else None
     if ai.get('trained_models') and ai.get('version')!=VERSION: alerts.append('MODEL_VERSION_BEHIND')
@@ -784,6 +790,9 @@ def supervise(root,now=None):
             'fitted_model_version':ai.get('version'),'model_storage':ai.get('storage_mode'),'model_age_hours':round(age_hours,2) if age_hours is not None else None,
             'summary_storage_allowed':small_research_allowed(disk),
             'signals':signals,'predictions':predictions,'alerts':alerts,
+            'pnl_reconciliation':{'state':pnl_state,
+                **{k:pnl_meta.get(k) for k in ('asof','reason','incomplete_rows','report_incomplete_rows',
+                    'history_rows_omitted','positions_status','open_unverified_rows')}},
             'knowledge':knowledge_metadata(),'recommendations':recommendations(alerts),
             'disk_remaining_mb':disk.get('remaining_mb'),'order_authority':False,
             'working_set_headroom_mb':round(mem['cgroup_working_set_headroom_bytes']/1048576,1)
