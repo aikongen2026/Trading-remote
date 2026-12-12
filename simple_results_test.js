@@ -18,7 +18,7 @@ const stamp='2026-12-12T12:00:00Z';
 function fixture(value){return {market:'STOCK',pos_qty:0,pnl:{window_days:7,
   realized_state:'OK',realized_gross_usd:value,realized_asof:stamp,closed_count:1,
   open_state:'FLAT',open_asof:stamp}};}
-const baseMeta={status:'OK',asof:stamp,realized_value_rows:2,incomplete_rows:0,history_rows_omitted:0};
+const baseMeta={status:'OK',asof:stamp,realized_value_rows:2,incomplete_rows:0,report_incomplete_rows:0,history_rows_omitted:0,positions_status:'OK',open_positions_count:0,open_unverified_rows:0};
 const nodes={simpleTotals:{innerHTML:''},simpleBars:{innerHTML:'',querySelectorAll:()=>[]},
   simpleResultsFoot:{textContent:''},simpleResultsStatus:{textContent:'',dataset:{}}};
 global.document={getElementById:id=>nodes[id]||null};
@@ -47,3 +47,14 @@ assert.equal(nodes.simpleResultsStatus.dataset.state,'OK');
 const source=require('node:fs').readFileSync('./control_server.py','utf8');
 const panel=source.slice(source.indexOf('aria-label="Enkel resultatoversikt"'),source.indexOf('<details class="ordersDetails">',source.indexOf('aria-label="Enkel resultatoversikt"')));
 assert.match(panel,/<details[^>]*id="simpleResultsPanel"[^>]*>\s*<summary[^>]*>[\s\S]*id="simpleResultsStatus"[\s\S]*?<\/summary>[\s\S]*id="simpleTotals"[\s\S]*id="simpleAdvanced"[\s\S]*?<\/details>\s*<\/details>/);
+
+// The inner technical status must not contradict the outer summary.
+assert.match(pnl.status(partial,now),/ufullstendig/i);
+assert.doesNotMatch(pnl.status(partial,now),/^Handelshistorikk avstemt/);
+view.update(complete,{...baseMeta,positions_status:'STALE',open_positions_count:null,open_unverified_rows:null},now);
+assert.match(nodes.simpleResultsStatus.textContent,/Åpent resultat.*uavklart/i);
+assert.equal(nodes.simpleResultsStatus.dataset.state,'INCOMPLETE');
+assert.match(nodes.simpleTotals.innerHTML,/Realisert bruttoresultat/);
+const {report_incomplete_rows,...legacy}=baseMeta;
+view.update(complete,legacy,now);
+assert.equal(nodes.simpleResultsStatus.dataset.state,'INCOMPLETE');
