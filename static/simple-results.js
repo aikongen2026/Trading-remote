@@ -42,11 +42,13 @@ function collect(symbols,meta,now=Date.now()){
  const reportIncomplete=count(meta?.report_incomplete_rows);
  const omitted=count(meta?.history_rows_omitted);
  const missing=Math.max(incomplete,reportedIncomplete??0,reportIncomplete??0);
- const full=metaOk&&reportedKnown===knownCount&&reportedIncomplete!==null&&omitted===0
-   &&missing===0&&!meta?.reason&&meta?.reconciliation_state!=='INCOMPLETE';
+ const full=metaOk&&Boolean(helper())&&reportedKnown===knownCount&&reportedIncomplete!==null
+   &&reportIncomplete!==null&&omitted===0&&missing===0&&!meta?.reason&&meta?.reconciliation_state!=='INCOMPLETE';
  const coverageState=!metaOk?'UNAVAILABLE':full?'OK':'INCOMPLETE';
+ const openComplete=meta?.positions_status==='OK'&&count(meta?.open_positions_count)===open
+   &&count(meta?.open_unverified_rows)===0&&openMissing===0;
  return {entries,closed,incomplete,knownRealized,open,knownOpen,openMissing,status,metaOk,
-   knownCount,missing,omitted,coverageState};
+   knownCount,missing,omitted,coverageState,openComplete};
 }
 function update(symbols,meta,now=Date.now()){
  const totals=root.document?.getElementById('simpleTotals');
@@ -58,19 +60,22 @@ function update(symbols,meta,now=Date.now()){
  const full=a.coverageState==='OK';
  const haveSubtotal=a.metaOk&&a.knownCount>0;
  const realized=haveSubtotal?a.knownRealized:null;
- const coverageText=!a.metaOk?'Avstemming utilgjengelig eller utdatert':
+ let coverageText=!a.metaOk?'Avstemming utilgjengelig eller utdatert':
    full?'Resultatgrunnlag avstemt':
    'Regnskap ufullstendig · '+a.missing+' ufullstendige symboler'+
    (a.omitted===null?' · ukjent raddekning':a.omitted>0?' · '+a.omitted+' utelatte rader':'')+
    ' · avstemt delsum, ikke samlet resultat';
- if(statusNode){statusNode.textContent=coverageText;statusNode.dataset.state=a.coverageState;}
- const openSum=a.open>0&&a.openMissing===0?a.knownOpen:null;
+ if(!a.openComplete)coverageText+=' · Åpent resultat uavklart';
+ if(statusNode){statusNode.textContent=coverageText;
+   statusNode.dataset.state=full&&!a.openComplete?'INCOMPLETE':a.coverageState;}
+ const openSum=a.open>0&&a.openComplete?a.knownOpen:null;
  const tile=(title,value,sub,cls='')=>'<div class="simpleTile"><div class="simpleTileLabel">'+escapeHtml(title)+'</div><strong class="'+cls+'">'+escapeHtml(value)+'</strong><small>'+escapeHtml(sub)+'</small></div>';
  totals.innerHTML=tile(full?'Realisert · 7 dager':'Avstemt delsum · 7 dager',
    haveSubtotal?cash(realized):full?'Ingen avsluttede':'Ikke komplett',
    full?'Realisert bruttoresultat, før gebyrer':haveSubtotal?'Kun kjente bruttoresultater, ikke kontototal':'Avventer verifisert grunnlag',
    haveSubtotal?(realized>0?'simpleGood':realized<0?'simpleBad':''):'')
-   +tile('Åpne posisjoner',a.open+' posisjon'+(a.open===1?'':'er'),openSum===null?'Verdi ikke oppdatert':cash(openSum)+' i løpende gevinst/tap')
+   +tile('Åpne posisjoner',a.openComplete?a.open+' posisjon'+(a.open===1?'':'er'):'Ikke avstemt',
+     openSum===null?(a.openComplete?'Ingen åpne posisjoner':'Verdi ikke oppdatert'):cash(openSum)+' i løpende gevinst/tap')
    +tile('Resultater med datagrunnlag',(a.metaOk?a.knownCount:0)+' symboler',a.missing?'Ufullstendige: '+a.missing:full?'Kun verifiserte beløp':'Dekning ikke komplett');
  const known=a.metaOk?a.entries.filter(x=>x.realized!==null).sort((x,y)=>Math.abs(y.realized)-Math.abs(x.realized)):[];
  const display=known.slice(0,12),max=Math.max(0.01,...display.map(x=>Math.abs(x.realized)));
