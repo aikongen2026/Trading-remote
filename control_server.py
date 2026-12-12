@@ -2431,6 +2431,11 @@ HTML = r"""\n<!doctype html>
     .symbolPnlZero{color:#c7dce9}
     .symbolPnlNote{font-size:11px;line-height:1.45;color:#9ab8cc;margin:7px 12px 10px;max-width:1100px}
     .symbolPnlStatus{font-size:10px;color:#9ab8cc;margin:0 12px 10px}
+    .simpleResultsSummary{cursor:pointer;color:#e4f3fa;padding:16px 18px;font-size:16px;font-weight:700;line-height:1.5;overflow-wrap:anywhere}
+    .simpleResultsSummary:focus-visible{outline:2px solid #91e7d4;outline-offset:-2px;border-radius:8px}
+    .simpleResultsStatus{display:block;color:#f2cc80;font-weight:500;font-size:11px;margin:3px 0 0 16px}
+    .simpleResultsStatus[data-state="OK"]{color:#91e7d4}
+    .simpleResultsPanel[open]>.simpleResultsSummary{border-bottom:1px solid #24465a}
     .ordersDetails,.ordersDetails[open]{
       position:static !important;inset:auto !important;height:auto !important;
       min-height:0 !important;max-height:none !important;margin:0 !important;overflow:visible !important;
@@ -2659,10 +2664,12 @@ HTML = r"""\n<!doctype html>
     </section>
 
     <section class="card tableCard sectionSpace" aria-label="Enkel resultatoversikt">
+    <details class="simpleResultsPanel" id="simpleResultsPanel">
+      <summary class="simpleResultsSummary"><span>💰 Slik går det med aksjene og krypto</span><span id="simpleResultsStatus" class="simpleResultsStatus" role="status" data-state="UNAVAILABLE">Avventer avstemming</span></summary>
     <div class="simpleResults">
-      <div class="simpleResultsHeading"><div><h2>💰 Slik går det med aksjene</h2><p>Faktiske kjøp og salg på Alpaca PAPER-kontoen · siste 7 dager · USD</p></div><span class="simplePaperTag">PAPER – ikke ekte penger</span></div>
+      <div class="simpleResultsHeading"><div><h2>Resultatoversikt</h2><p>Faktiske kjøp og salg på Alpaca PAPER-kontoen · siste 7 dager · USD</p></div><span class="simplePaperTag">PAPER – ikke ekte penger</span></div>
       <div class="simpleTotals" id="simpleTotals" aria-live="polite"><div class="simpleLoading">Henter verifiserte resultater…</div></div>
-      <div class="simpleResultsTitle"><h3>Hvilke aksjer tjener eller taper penger?</h3><span>Grønt = gevinst · rødt = tap</span></div>
+      <div class="simpleResultsTitle"><h3>Hvilke symboler tjener eller taper penger?</h3><span>Grønt = gevinst · rødt = tap</span></div>
       <div id="simpleBars" class="simpleBars" aria-live="polite"><p>Venter på handelsdata …</p></div>
       <p class="simpleResultsFoot" id="simpleResultsFoot">Dette er kontoens resultater, inkludert eventuelle manuelle handler. Åpne posisjoner vises separat. Ikke en lønnsomhetsprognose.</p>
     </div>
@@ -2684,6 +2691,7 @@ HTML = r"""\n<!doctype html>
     <p id="symbolPnlStatus" class="symbolPnlStatus" role="status">Venter på handelshistorikk…</p>
     <div class="tableWrap"><table class="symbolsTable" aria-describedby="symbolPnlNote"><thead><tr><th>Marked</th><th>Symbol</th><th>Pris</th><th>Bid</th><th>Ask</th><th>Spread bps</th><th>Edge</th><th>Score</th><th>Signal</th><th>Pos</th><th>Avg</th><th>Handling</th><th class="symbolPnlHeader">Gevinst/tap · USD</th><th>Feil</th></tr></thead><tbody id="tblSymbols"></tbody></table></div>
     <p id="symbolFilterEmpty" class="symbolFilterEmpty" role="status" hidden></p>
+    </details>
     </details>
   </section>
 
