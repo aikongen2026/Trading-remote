@@ -115,5 +115,95 @@ class SymbolPnlViewTests(unittest.TestCase):
         self.assertEqual(status["symbol_pnl"], meta)
 
 
+    def test_hidden_incomplete_records_are_reported_even_without_recent_exit(self):
+        report = self.report({"HIST": {"realized_state":"INCOMPLETE",
+                                          "realized_reason":"MISSING_OPENING_COST_BASIS"},
+                              "AAPL":self.closed(-2)})
+        rows, meta = self.attach({}, report, [])
+        self.assertNotIn("HIST",rows)
+        self.assertEqual(meta["report_incomplete_rows"],1)
+        self.assertEqual(meta["reconciliation_state"],"INCOMPLETE")
+        self.assertEqual(meta["realized_value_rows"],1)
+        self.assertEqual(meta["positions_status"],"OK")
+        self.assertEqual(meta["open_unverified_rows"],0)
+
+    def test_read_only_supervisor_checks_coverage_and_freshness_not_transport_ok(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from trading_intelligence_v6 import supervise
+        from symbol_pnl_view import reconciliation_health
+        _, good=self.attach({},self.report(),[])
+        variants=[
+            (good,"OK"),
+            ({**good,"incomplete_rows":2},"INCOMPLETE"),
+            ({**good,"report_incomplete_rows":1},"INCOMPLETE"),
+            ({**good,"history_rows_omitted":1},"INCOMPLETE"),
+            ({**good,"reason":"CRYPTO_FEE_SCOPE_INCOMPLETE"},"INCOMPLETE"),
+            ({**good,"asof":(self.now-timedelta(minutes=12)).isoformat()},"STALE"),
+            ({"status":"OK","asof":self.stamp},"UNAVAILABLE"),
+        ]
+        for meta,state in variants:
+            with self.subTest(state=state,meta=meta), tempfile.TemporaryDirectory() as folder:
+                self.assertEqual(reconciliation_health(meta,self.now),state)
+                root=Path(folder)
+                (root/"status.json").write_text(json.dumps({"paper":True,"auth_ok":True,
+                    "last_update":self.stamp,"symbol_pnl":meta,"symbols":{}}))
+                with patch("resource_policy.disk_budget",return_value={"telemetry_allowed":False,
+                           "small_research_allowed":False}), patch("memory_runtime.memory_snapshot",
+                           return_value={"cgroup_working_set_headroom_bytes":256*1048576}):
+                    result=supervise(root,self.now.timestamp())
+                self.assertEqual("PNL_NOT_VERIFIED" in result["alerts"],state!="OK")
+
+    def test_cash_only_crypto_fee_does_not_invalidate_gross_inventory(self):
+        from symbol_pnl import build_realized_report
+        from pnl_activity_recovery import missing_fields
+        b={"id":"buy","activity_type":"FILL","symbol":"BTCUSD","asset_class":"crypto",
+           "transaction_time":(self.now-timedelta(days=2)).isoformat(),
+           "side":"buy","qty":"1","price":"100"}
+        s={**b,"id":"sell","side":"sell","price":"110",
+           "transaction_time":(self.now-timedelta(days=1)).isoformat()}
+        fee={"id":"cash_fee","activity_type":"CFEE","currency":"USD",
+             "net_amount":"-0.25","status":"executed","date":self.now.date().isoformat()}
+        def report(extra):
+            return build_realized_report([b,s,extra],[],asof=self.now,
+                       history_since=self.now-timedelta(days=35))
+        good=report(fee)
+        self.assertEqual(good["symbols"]["BTCUSD"]["realized_gross_usd"],10)
+        self.assertFalse(missing_fields(fee))
+        self.assertEqual(good["cash_crypto_fee_count"],1)
+        for bad in ({**fee,"qty":"-0.001"},{**fee,"currency":"ETH"},
+                    {**fee,"status":"pending"},{**fee,"net_amount":"0"}):
+            self.assertIsNone(report(bad)["symbols"]["BTCUSD"]["realized_gross_usd"])
+            self.assertTrue(missing_fields(bad))
+        coin={**fee,"symbol":"BTCUSD","qty":"-0.001","price":"100","net_amount":"0"}
+        self.assertIsNone(report(coin)["symbols"]["BTCUSD"]["realized_gross_usd"])
+
+    def test_documented_equity_short_is_read_only_inventory_not_invalid_fill(self):
+        from symbol_pnl import build_realized_report
+        from pnl_activity_recovery import fill_issues
+        short={"id":"s","activity_type":"FILL","symbol":"TEST","asset_class":"us_equity",
+               "transaction_time":(self.now-timedelta(days=2)).isoformat(),
+               "side":"sell_short","qty":"2","price":"110"}
+        cover={**short,"id":"c","side":"buy","qty":"1","price":"100",
+               "transaction_time":(self.now-timedelta(days=1)).isoformat()}
+        def report(rows,qty,**extra):
+            positions=[{"symbol":"TEST","qty":str(qty),"asset_class":"us_equity","side":"short"}] if qty else []
+            return build_realized_report(rows,positions,asof=self.now,history_since=self.now-timedelta(days=35),
+                                         include_sales=True,**extra)
+        self.assertFalse(fill_issues(short))
+        opened=report([short],-2)
+        self.assertEqual(opened["symbols"]["TEST"]["realized_state"],"NO_CLOSED_TRADES")
+        closed=report([short,cover],-1)
+        self.assertEqual(closed["symbols"]["TEST"]["realized_gross_usd"],10)
+        self.assertEqual(closed["symbols"]["TEST"]["closed_count"],1)
+        self.assertEqual(closed["sales"],{})
+        unknown=report([cover],-1)["symbols"]["TEST"]
+        self.assertEqual(unknown["realized_state"],"INCOMPLETE")
+        unclassified={k:v for k,v in short.items() if k!="asset_class"}
+        self.assertIsNone(report([unclassified,cover],-1)["symbols"]["TEST"]["realized_gross_usd"])
+
+
 if __name__ == "__main__":
     unittest.main()
