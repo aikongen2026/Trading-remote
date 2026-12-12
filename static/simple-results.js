@@ -15,7 +15,7 @@ function collect(symbols,meta,now=Date.now()){
    const hadClosed=closedCount!==null&&closedCount>0;
    const realized=m?.realized?.value??null;
    const openVal=m?.open?.value??null;
-   const quantity=num(row.pos_qty);
+   const quantity=num(row?.pos_qty);
    if(hadClosed||state==='OK'||state==='INCOMPLETE'){
      closed++;
      if(realized===null)incomplete++;
@@ -32,9 +32,21 @@ function collect(symbols,meta,now=Date.now()){
  }
  entries.sort((a,b)=>(b.realized??-Infinity)-(a.realized??-Infinity)||a.symbol.localeCompare(b.symbol));
  const status=helper()?.status(meta,now)||'Historikk ikke bekreftet';
+ const asof=typeof meta?.asof==='string'&&/^\d{4}-\d{2}-\d{2}T.+(?:Z|[+-]\d{2}:\d{2})$/.test(meta.asof)?Date.parse(meta.asof):NaN;
  const metaOk=String(meta?.status||'').toUpperCase()==='OK'
-   && Number.isFinite(Date.parse(meta?.asof||''))&&Date.parse(meta.asof)<=now&&now-Date.parse(meta.asof)<=660000;
- return {entries,closed,incomplete,knownRealized,open,knownOpen,openMissing,status,metaOk};
+   && Number.isFinite(asof)&&asof<=now&&now-asof<=660000;
+ const knownCount=entries.filter(x=>x.realized!==null).length;
+ const count=v=>Number.isInteger(v)&&v>=0?v:null;
+ const reportedKnown=count(meta?.realized_value_rows);
+ const reportedIncomplete=count(meta?.incomplete_rows);
+ const reportIncomplete=count(meta?.report_incomplete_rows);
+ const omitted=count(meta?.history_rows_omitted);
+ const missing=Math.max(incomplete,reportedIncomplete??0,reportIncomplete??0);
+ const full=metaOk&&reportedKnown===knownCount&&reportedIncomplete!==null&&omitted===0
+   &&missing===0&&!meta?.reason&&meta?.reconciliation_state!=='INCOMPLETE';
+ const coverageState=!metaOk?'UNAVAILABLE':full?'OK':'INCOMPLETE';
+ return {entries,closed,incomplete,knownRealized,open,knownOpen,openMissing,status,metaOk,
+   knownCount,missing,omitted,coverageState};
 }
 function update(symbols,meta,now=Date.now()){
  const totals=root.document?.getElementById('simpleTotals');
@@ -42,14 +54,25 @@ function update(symbols,meta,now=Date.now()){
  const foot=root.document?.getElementById('simpleResultsFoot');
  if(!totals||!bars)return;
  const a=collect(symbols,meta,now);
- const safeSum=a.metaOk&&a.closed>0&&a.incomplete===0;
- const realized=safeSum?a.knownRealized:null;
+ const statusNode=root.document?.getElementById('simpleResultsStatus');
+ const full=a.coverageState==='OK';
+ const haveSubtotal=a.metaOk&&a.knownCount>0;
+ const realized=haveSubtotal?a.knownRealized:null;
+ const coverageText=!a.metaOk?'Avstemming utilgjengelig eller utdatert':
+   full?'Resultatgrunnlag avstemt':
+   'Regnskap ufullstendig · '+a.missing+' ufullstendige symboler'+
+   (a.omitted===null?' · ukjent raddekning':a.omitted>0?' · '+a.omitted+' utelatte rader':'')+
+   ' · avstemt delsum, ikke samlet resultat';
+ if(statusNode){statusNode.textContent=coverageText;statusNode.dataset.state=a.coverageState;}
  const openSum=a.open>0&&a.openMissing===0?a.knownOpen:null;
  const tile=(title,value,sub,cls='')=>'<div class="simpleTile"><div class="simpleTileLabel">'+escapeHtml(title)+'</div><strong class="'+cls+'">'+escapeHtml(value)+'</strong><small>'+escapeHtml(sub)+'</small></div>';
- totals.innerHTML=tile('Solgte aksjer · 7 dager',safeSum?cash(realized):'Ikke komplett',safeSum?'Realisert bruttoresultat, før gebyrer':a.closed?'Ufullstendig eller utdatert historikk':'Ingen verifiserte salg',safeSum?(realized>0?'simpleGood':realized<0?'simpleBad':''):'')
-   +tile('Aksjer som er åpne',a.open+' posisjon'+(a.open===1?'':'er'),openSum===null?'Verdi ikke oppdatert':cash(openSum)+' i løpende gevinst/tap')
-   +tile('Resultater med datagrunnlag',a.entries.filter(x=>x.realized!==null).length+' aksjer',a.incomplete?'Ufullstendige: '+a.incomplete:'Kun verifiserte beløp');
- const known=a.entries.filter(x=>x.realized!==null).sort((x,y)=>Math.abs(y.realized)-Math.abs(x.realized));
+ totals.innerHTML=tile(full?'Realisert · 7 dager':'Avstemt delsum · 7 dager',
+   haveSubtotal?cash(realized):full?'Ingen avsluttede':'Ikke komplett',
+   full?'Realisert bruttoresultat, før gebyrer':haveSubtotal?'Kun kjente bruttoresultater, ikke kontototal':'Avventer verifisert grunnlag',
+   haveSubtotal?(realized>0?'simpleGood':realized<0?'simpleBad':''):'')
+   +tile('Åpne posisjoner',a.open+' posisjon'+(a.open===1?'':'er'),openSum===null?'Verdi ikke oppdatert':cash(openSum)+' i løpende gevinst/tap')
+   +tile('Resultater med datagrunnlag',(a.metaOk?a.knownCount:0)+' symboler',a.missing?'Ufullstendige: '+a.missing:full?'Kun verifiserte beløp':'Dekning ikke komplett');
+ const known=a.metaOk?a.entries.filter(x=>x.realized!==null).sort((x,y)=>Math.abs(y.realized)-Math.abs(x.realized)):[];
  const display=known.slice(0,12),max=Math.max(0.01,...display.map(x=>Math.abs(x.realized)));
  bars.innerHTML=display.length?display.map(x=>{
    const positive=x.realized>0,negative=x.realized<0;
@@ -57,9 +80,9 @@ function update(symbols,meta,now=Date.now()){
    return '<div class="simpleBarRow"><button type="button" data-simple-chart="'+escapeHtml(x.symbol)+'" title="Åpne graf for '+escapeHtml(x.symbol)+'">'+escapeHtml(x.symbol)+'</button><div class="simpleBarTrack"><div class="simpleBarFill '+(positive?'simpleGreen':negative?'simpleRed':'simpleNeutral')+'" style="width:'+width+'%"></div></div><b class="'+(positive?'simpleGood':negative?'simpleBad':'')+'">'+escapeHtml(cash(x.realized))+'</b></div>';
  }).join(''):'<p class="simpleNoResults">Ingen verifiserte salgsresultater å tegne ennå. Kjøp og signaler alene er ikke gevinst.</p>';
  bars.querySelectorAll('[data-simple-chart]').forEach(button=>button.addEventListener('click',()=>root.openMarketTerminal?.(button.dataset.simpleChart)));
- if(foot)foot.textContent=(a.metaOk?'Handelshistorikk oppdatert. ':'Handelshistorikk er ikke fersk eller komplett. ')
+ if(foot)foot.textContent=coverageText+'. '
  +'Grønn/rød graf er realisert P/L på Alpaca PAPER-kontoen (inkl. eventuelle manuelle handler), ikke bare botens egne handler. '
- +'Åpne posisjoner og ufullstendige beregninger holdes utenfor stolpene. Visningen viser de 12 største kjente utslagene.';
+ +'Åpne posisjoner og ufullstendige beregninger holdes utenfor stolpene. Visningen viser de 12 største kjente utslagene. Beløpene er før gebyrer.';
 }
 const api={collect,update,cash};
 if(typeof module!=='undefined'&&module.exports)module.exports=api;
