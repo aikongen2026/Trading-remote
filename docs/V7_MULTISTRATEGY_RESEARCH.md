@@ -27,3 +27,7 @@ or trade eligibility change. Optional comparison CPU work is bounded to
 four seconds per market with the existing memory and training deadline
 guards. Partial coverage is explicit. Results are compact metadata inside
 the existing archived model and never grant order authority.
+
+## Crypto friction challenger v2
+
+A fixed research-only SMA subset requires trailing hourly volatility scale at least assumed round-trip friction plus the existing 25bp stress, and a hypothetical target above stressed friction. No production threshold, risk setting, fee assumption, holding period or baseline rule changes. Unknown features or future price paths remain unknown. Report selected and screened-out counts, gross-independent net and stress, and equal-slot paired deltas. A reduction in losses through abstention is not evidence of profitable trading. Complete positive-volume aggregate reference buckets remain price scenarios; they do not establish executable individual-minute fills. Conflicting valid duplicate crypto minutes in supplied history are excluded rather than silently overwritten. Report actual usable minute, zero-volume, aggregate and sampling coverage. Existing bounded collector and model archive are reused; no new network, scheduler or order path. Older reference model reports and the formal locked V7 trial remain unchanged.

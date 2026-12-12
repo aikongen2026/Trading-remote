@@ -620,7 +620,7 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
     for s in SYMBOLS:
         if not memory_ok(): raise RuntimeError('ai_memory_deferred')
         bars=clean_bars(history.get(s,[]),now=now,limit=RESEARCH_BARS)
-        crypto_multistrategy.add(bars,memory_ok)
+        crypto_multistrategy.add(history.get(s,[]),memory_ok)
         rows,counts=candle_examples(bars,64.)
         crypto.extend(rows)
         meta['symbols'][s]={'bars':len(bars),'last_bar_utc':iso(bars[-1]['t']+60) if bars else None,**counts}

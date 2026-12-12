@@ -11,11 +11,14 @@ import math
 import statistics
 import time
 
-from paper_research import aggregate, atr_adx, clean_bars, hour_context_ready, setup
+from paper_research import aggregate, atr_adx, clean_bars, hour_context_ready, setup, timestamp
 from v7_historical_replay import entry_inputs, COST, GRID, HOLD
 from v7_plan_learning import path_label, stock_session_path
 
-SCHEMA = 'v7_multistrategy_shared_plan_v1'
+SCHEMA = 'v7_multistrategy_shared_plan_v2'
+FRICTION_SCHEMA = 'crypto_sma_stressed_cost_v1'
+COVERAGE_KEYS = ('minute_bars','positive_5m_buckets','positive_hour_buckets',
+                 'zero_volume_minutes','conflicting_minutes','eligible_slots','omitted_by_cap')
 POLICIES = ('sma_reference', 'trend_pullback', 'donchian_breakout',
             'range_reversion', 'adaptive_regime', 'cash')
 HOLD_MINUTES = HOLD
@@ -63,6 +66,55 @@ def decisions(past, hourly, market):
     return votes, route
 
 
+def unique_crypto_minutes(bars, now, guard):
+    """Do not silently choose one of two different valid minute revisions."""
+    seen = {}
+    conflicts = set()
+    lower = now-LOOKBACK_DAYS*86400
+    for i, raw in enumerate(bars):
+        if i % 1024 == 0 and not guard():
+            return None, len(conflicts)
+        if not isinstance(raw, dict):
+            continue
+        try:
+            at = timestamp(raw.get('t', raw.get('timestamp')))
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if not math.isfinite(at) or at < lower or at+60 > now or at%60:
+            continue
+        if at not in seen:
+            seen[at] = raw
+            continue
+        old = clean_bars([seen[at]],now,limit=1)
+        new = clean_bars([raw],now,limit=1)
+        if old and new and old[0] != new[0]:
+            conflicts.add(at)
+        elif new and not old:
+            seen[at] = raw
+    clean = clean_bars((raw for at,raw in seen.items() if at not in conflicts),
+                       now,limit=LOOKBACK_DAYS*1440)
+    return clean, len(conflicts)
+
+
+def friction_vote(reference, entry):
+    """Fixed challenger only: historical hourly variation is not expected profit."""
+    if reference is False:
+        return {'vote':False,'reason':'reference_not_selected'}
+    if reference is not True or entry is None:
+        return {'vote':None,'reason':'unknown_input'}
+    x,g,cost = entry
+    vol=x[3]
+    hurdle=cost+STRESS_BPS
+    target=g.get('tp',0.)*10000
+    if not all(math.isfinite(v) and v>=0 for v in (vol,hurdle,target)):
+        return {'vote':None,'reason':'unknown_input'}
+    if vol < hurdle:
+        return {'vote':False,'reason':'below_stressed_cost'}
+    if target <= hurdle:
+        return {'vote':False,'reason':'target_below_stressed_cost'}
+    return {'vote':True,'reason':'eligible'}
+
+
 def evaluate_series(bars, market, now, *, cap=MAX_SYMBOL_WINDOWS, guard=lambda:True):
     """Use completed input windows, fixed UTC grid and common calendar split.
 
@@ -70,7 +122,8 @@ def evaluate_series(bars, market, now, *, cap=MAX_SYMBOL_WINDOWS, guard=lambda:T
     missing. An identical plan and cost are applied to all selected policies,
     isolating selection quality rather than comparing different exits.
     """
-    meta = {'slots_planned':0,'slots_read':0,'partial':False}
+    meta = {'slots_planned':0,'slots_read':0,'partial':False,'market':market,
+            'coverage':dict.fromkeys(COVERAGE_KEYS,0)}
     if market not in COST:
         raise ValueError('multistrategy_market')
     if not guard():
@@ -79,10 +132,19 @@ def evaluate_series(bars, market, now, *, cap=MAX_SYMBOL_WINDOWS, guard=lambda:T
     cap = max(0,min(MAX_SYMBOL_WINDOWS,int(cap)))
     if not cap:
         return [], meta
-    clean = clean_bars(bars,now,limit=14*1440)
+    if market=='CRYPTO':
+        clean, conflicts = unique_crypto_minutes(bars,now,guard)
+        meta['coverage']['conflicting_minutes']=conflicts
+        if clean is None:
+            meta['partial']=True
+            return [],meta
+    else:
+        clean = clean_bars(bars,now,limit=14*1440)
     clean = [b for b in clean if b['t'] >= now-LOOKBACK_DAYS*86400]
     five = [b for b in aggregate(clean,5) if b['v']>0]
     hourly = [b for b in aggregate(clean,60) if b['v']>0]
+    meta['coverage'].update(minute_bars=len(clean),positive_5m_buckets=len(five),
+          positive_hour_buckets=len(hourly),zero_volume_minutes=sum(b['v']==0 for b in clean))
     hour_ends = [b['end'] for b in hourly]
     by_time = {b['t']:b for b in five}
     split = now-HOLDOUT_DAYS*86400
@@ -97,6 +159,8 @@ def evaluate_series(bars, market, now, *, cap=MAX_SYMBOL_WINDOWS, guard=lambda:T
         if market=='STOCK' and not stock_session_path(at-32*300,at, HOLD_MINUTES):
             continue
         slots.append((i,min(run,90)))
+    meta['coverage']['eligible_slots']=len(slots)
+    meta['coverage']['omitted_by_cap']=max(0,len(slots)-cap)
     if len(slots)>cap:
         slots=slots[:1] if cap==1 else [slots[round(i*(len(slots)-1)/(cap-1))] for i in range(cap)]
     meta['slots_planned']=len(slots)
@@ -112,20 +176,57 @@ def evaluate_series(bars, market, now, *, cap=MAX_SYMBOL_WINDOWS, guard=lambda:T
         end=bisect_right(hour_ends,at)
         votes,route=decisions(past,hourly[max(0,end-90):end],market)
         net=None
-        if any(v is True for v in votes.values()):
-            entry=entry_inputs(past[-13:],market)
-            if entry is not None:
-                _,geometry,cost=entry
-                future=[by_time.get(at+j*300) for j in range(HOLD_MINUTES//5)]
-                if all(b is not None for b in future):
-                    label=path_label(future,at,geometry,cost,bar_seconds=300)
-                    if label is not None:
-                        net=label['net_bps']
-        rows.append({'at':at,'period':'development' if at<split else 'holdout',
-                     'votes':votes,'route':route,'net_bps':net})
+        selected=any(v is True for v in votes.values())
+        entry=entry_inputs(past[-13:],market) if selected else None
+        if entry is not None:
+            _,geometry,cost=entry
+            future=[by_time.get(at+j*300) for j in range(HOLD_MINUTES//5)]
+            if all(b is not None for b in future):
+                label=path_label(future,at,geometry,cost,bar_seconds=300)
+                if label is not None:
+                    net=label['net_bps']
+        row={'at':at,'period':'development' if at<split else 'holdout',
+             'votes':votes,'route':route,'net_bps':net}
+        if market=='CRYPTO':
+            row['crypto_friction']=friction_vote(votes['sma_reference'],entry)
+        rows.append(row)
     meta['slots_read']=len(rows)
     meta['partial']=len(rows)!=len(slots)
     return rows,meta
+
+
+def friction_summary(rows):
+    def mean(values):
+        return round(statistics.mean(values),6) if values else None
+    periods={}
+    for period in ('development','holdout'):
+        group=[r for r in rows if r['period']==period and 'crypto_friction' in r]
+        selected=[r for r in group if r['crypto_friction']['vote'] is True]
+        nets=[r['net_bps'] for r in selected if r['net_bps'] is not None]
+        paired=defaultdict(list)
+        for r in group:
+            a=r['crypto_friction']['vote']
+            b=r['votes'].get('sma_reference')
+            n=r['net_bps']
+            if a is None or b is None or ((a or b) and n is None):
+                continue
+            paired[r['at']].append(((int(a)-int(b))*(n or 0.),
+                                    (int(a)-int(b))*((n or 0.)-STRESS_BPS)))
+        periods[period]={'windows':len(group),'selected':len(selected),'measured':len(nets),
+            'screened_out':sum(r['votes'].get('sma_reference') is True and
+                               r['crypto_friction']['vote'] is False for r in group),
+            'unknown_inputs':sum(r['crypto_friction']['vote'] is None for r in group),
+            'missing_outcomes':len(selected)-len(nets),
+            'mean_selected_net_bps':mean(nets),
+            'stress_selected_mean_bps':mean([v-STRESS_BPS for v in nets]),
+            'positive_count':sum(v>0 for v in nets),
+            'reasons':dict(Counter(r['crypto_friction']['reason'] for r in group)),
+            'common_slots':len(paired),'common_windows':sum(map(len,paired.values())),
+            'equal_slot_delta_bps':mean([statistics.mean(v[0] for v in p) for p in paired.values()]),
+            'stress_equal_slot_delta_bps':mean([statistics.mean(v[1] for v in p) for p in paired.values()])}
+    return {'schema':FRICTION_SCHEMA,'periods':periods,
+            'note':'Fixed SMA challenger uses past hourly variation and target above 64+25bp assumed friction. Not a return forecast or executable fills.',
+            'activation_ready':False,'order_authority':False,'auto_promotion':False}
 
 
 def summarize(rows, meta):
@@ -164,12 +265,15 @@ def summarize(rows, meta):
         periods[period]={'windows':len(group),'policies':policies,
                          'routes':dict(Counter(r['route'] for r in group)),
                          'adaptive_vs_sma':paired(group)}
-    return {**meta,'schema':SCHEMA,'state':'EVALUATED_RESEARCH_ONLY' if any(
+    report={**meta,'schema':SCHEMA,'state':'EVALUATED_RESEARCH_ONLY' if any(
                 r['net_bps'] is not None for r in rows) else 'INSUFFICIENT_EVIDENCE',
             'periods':periods,'lookback_days':LOOKBACK_DAYS,'holdout_days':HOLDOUT_DAYS,
             'hold_minutes':HOLD_MINUTES,'grid_seconds':GRID_SECONDS,
             'stress_extra_cost_bps':STRESS_BPS,'note':NOTE,
             'activation_ready':False,'order_authority':False,'auto_promotion':False}
+    if meta.get('market')=='CRYPTO' or any('crypto_friction' in r for r in rows):
+        report['crypto_friction_challenger']=friction_summary(rows)
+    return report
 
 
 class Collector:
@@ -178,6 +282,7 @@ class Collector:
         self.market=market;self.now=now;self.expected=expected
         self.remaining=MAX_SECONDS_PER_MARKET
         self.rows=[];self.counts=Counter();self.partial=False
+        self.coverage=Counter(dict.fromkeys(COVERAGE_KEYS,0))
 
     def add(self,bars,guard):
         if self.remaining<=0 or not guard():
@@ -193,10 +298,12 @@ class Collector:
         self.counts['symbols_with_windows']+=bool(rows)
         self.counts['slots_planned']+=meta['slots_planned']
         self.counts['slots_read']+=meta['slots_read']
+        self.coverage.update(meta['coverage'])
         self.partial |= meta['partial']
 
     def report(self):
-        return summarize(self.rows,{**dict(self.counts),
+        return summarize(self.rows,{**dict(self.counts),'market':self.market,
+              'coverage':dict(self.coverage),
               'source':'existing_IEX_minute_archive' if self.market=='STOCK' else 'existing_crypto_candle_cache',
               'cost_assumption_bps':COST[self.market],'symbols_expected':self.expected,
               'partial':self.partial or self.counts['symbols_read']<self.expected,
