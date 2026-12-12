@@ -119,6 +119,7 @@ class Recovery:
                 or any(b['v']<=0 for b in observed.values())):
             return None
         key=f'{feed}:{symbol}:{at}:{n}'
+        cached_gap=False
         path=self.root/NAME
         if path.is_file():
             try:
@@ -142,7 +143,15 @@ class Recovery:
                         self.counts['cached_complete' if bars else 'cached_unusable']+=1
                         if reason:
                             self.counts['cached_reject_'+reason]+=1
-                        return bars
+                        if bars is not None or feed!='crypto' or reason not in ('empty','gap'):
+                            return bars
+                        # A historical empty/partial response prevents another
+                        # network request, but must not hide a later complete
+                        # explicitly sourced REST archive. Keep every known
+                        # minute for corroboration; do not merge fragments into
+                        # a label or replace conflicting/non-traded evidence.
+                        cached_gap=True
+                        observed={**observed,**index}
                     if feed=='crypto':
                         rows=db.execute(
                             "SELECT t,o,h,l,c,v FROM crypto_bars WHERE source='crypto_rest_backfill' "
@@ -159,6 +168,8 @@ class Recovery:
                                 return None
                             if bars:
                                 self.counts['existing_rest_archive_complete']+=1
+                                if cached_gap:
+                                    self.counts['cached_gap_rest_archive_complete']+=1
                                 return bars
                             # Preserve all known evidence for the corroboration
                             # check, but never concatenate it into a label.
@@ -166,6 +177,9 @@ class Recovery:
             except (sqlite3.Error,OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError):
                 self.counts['archive_unusable']+=1
                 return None
+        if cached_gap:
+            self.counts['cached_gap_rest_archive_incomplete']+=1
+            return None
         group=(feed,kind)
         if self.fetch is not None and len(self.queued[group])<MAX_PER_COHORT:
             self.queued[group].append((key,feed,symbol,candidate,dict(observed),at,n))
