@@ -393,13 +393,14 @@ class IndicativeReference:
     minute or zero traded volume. Do not interpolate, infer TP/SL touches,
     combine feeds, or use malformed/conflicting evidence.
     """
-    def __init__(self):
+    def __init__(self,entry_rows=None):
+        self.entry_rows=entry_rows
         self.counts={k:Counter() for k in ('ENTRY','EXIT')}
         self.reasons={k:Counter() for k in self.counts}
         self.sums={k:0. for k in self.counts}
 
-    def observe(self,candidate,index,strict_result,invalid_reason=None):
-        _t,at,kind,_x,g,cost,held=candidate
+    def observe(self,candidate,index,strict_result,invalid_reason=None,alternative=None):
+        t,at,kind,x,g,cost,held=candidate
         counts=self.counts[kind]
         counts['selected']+=1
         n=held['minutes'] if held else g['minutes']
@@ -421,7 +422,14 @@ class IndicativeReference:
                     reason='invalid_plan_or_path'
         if strict_result is None:
             self.reasons[kind][reason or 'unknown']+=1
-        if reason not in (None,'zero_volume','interior_gap'):
+        recovered=False
+        if reason=='missing_endpoint' and alternative is not None:
+            first=alternative.get(at)
+            last=alternative.get(at+(n-1)*60)
+            if first is None or last is None:
+                return
+            recovered=True
+        elif reason not in (None,'zero_volume','interior_gap'):
             return
         start,end=number(first['o']),number(last['c'])
         cost=number(cost)
@@ -436,6 +444,13 @@ class IndicativeReference:
             return
         counts['measured']+=1
         counts['positive']+=int(net>0)
+        if recovered:
+            counts['recovered_endpoints']+=1
+        if kind=='ENTRY' and self.entry_rows is not None:
+            if len(self.entry_rows)<MAX_RECORDS:
+                self.entry_rows.append((t,x,net,None))
+            else:
+                counts['fit_budget_excluded']+=1
         if reason:
             counts['measured_'+reason]+=1
         self.sums[kind]+=net
@@ -455,7 +470,7 @@ class IndicativeReference:
         return out
 
 
-def label_symbol(candidates,bars,groups,coverage,*,reference=None,invalid_reason=None):
+def label_symbol(candidates,bars,groups,coverage,*,reference=None,invalid_reason=None,reference_bars=None):
     """Reuse the existing homogeneous price-cache read, one symbol at a time."""
     if not candidates:
         return
@@ -465,7 +480,7 @@ def label_symbol(candidates,bars,groups,coverage,*,reference=None,invalid_reason
         result=path_label([index.get(at+i*60) for i in range(n)],at,g,cost,held=held)
         coverage[kind+'_selected']+=1
         if reference is not None:
-            reference.observe((t,at,kind,x,g,cost,held),index,result,invalid_reason)
+            reference.observe((t,at,kind,x,g,cost,held),index,result,invalid_reason,reference_bars)
         if result is None:
             coverage[kind+'_missing']+=1
             continue
@@ -474,7 +489,7 @@ def label_symbol(candidates,bars,groups,coverage,*,reference=None,invalid_reason
 
 
 # Version only the historical path reader, not the locked evaluation protocol.
-PATH_READER = 'indexed_exact_utc_windows_v5'
+PATH_READER = 'indexed_exact_utc_windows_v6'
 
 
 def label_archived_symbol(db, symbols, feed, candidates, now, groups, coverage,
@@ -535,14 +550,18 @@ def label_archived_symbol(db, symbols, feed, candidates, now, groups, coverage,
         if time.monotonic()>=deadline or not memory_ok():
             return False
         bars=[] if invalid else list(index.values())
+        reference_bars=None
         if not invalid and recovery is not None and len(index)<n:
             recovered=recovery.offer(feed,symbols[0],candidate,index,deadline)
             if recovered is not None:
                 bars=recovered
+            elif (reference is not None and feed=='crypto'
+                  and (at not in index or at+(n-1)*60 not in index)):
+                reference_bars=recovery.reference_window(symbols[0],candidate,index,deadline)
         if time.monotonic()>=deadline or not memory_ok():
             return False
         label_symbol([candidate],bars,groups,coverage,reference=reference,
-                     invalid_reason=invalid_reason)
+                     invalid_reason=invalid_reason,reference_bars=reference_bars)
     return True
 
 
@@ -572,7 +591,7 @@ def stock_paths(root,candidates,now,groups,coverage,*,memory_ok=lambda:True,time
     return meta
 
 
-def crypto_paths(root,candidates,now,history,groups,coverage,*,memory_ok=lambda:True,time_budget=8.,recovery=None):
+def crypto_paths(root,candidates,now,history,groups,coverage,*,memory_ok=lambda:True,time_budget=8.,recovery=None,reference_rows=None):
     """Read exact selected windows, keeping the original source separation."""
     from trading_intelligence_v6 import readonly
     from paper_research import clean_bars,RESEARCH_BARS
@@ -581,7 +600,7 @@ def crypto_paths(root,candidates,now,history,groups,coverage,*,memory_ok=lambda:
     deadline=time.monotonic()+max(0.,min(8.,float(time_budget)))
     meta={'partial':False,'symbols_read':0,'symbols_with_candidates':0,
           'audit_symbols':0,'rolling_history_symbols':0,'missing_symbols':0}
-    reference=IndicativeReference()
+    reference=IndicativeReference(reference_rows)
     for pair in UNIVERSE:
         symbol=pair.replace('/','')
         rows=candidates.get(('CRYPTO',symbol),())
