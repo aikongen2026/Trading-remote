@@ -120,6 +120,45 @@ def cash_crypto_fee(row):
     return True
 
 
+def coin_crypto_fee(row):
+    """Return (symbol, quantity, end-of-day stamp) for a documented coin fee.
+
+    Alpaca charges the fee in the credited asset: a buy of BTC/USD credits
+    less BTC than the fill quantity. The CFEE row carries the symbol, a
+    negative coin ``qty``, the reference ``price`` and zero cash ``net_amount``.
+    Every field must be present and consistent, otherwise the row stays an
+    unresolved basis adjustment. Nothing is inferred from a missing row.
+    https://docs.alpaca.markets/us/docs/crypto-fees
+    """
+    if (not isinstance(row,dict)
+            or str(row.get("activity_type") or row.get("type") or "").upper()!="CFEE"
+            or not row.get("id")
+            or str(row.get("status") or "").lower()!="executed"
+            or str(row.get("activity_sub_type") or "").strip().upper() in BASIS_EVENTS-{"CFEE"}):
+        return None
+    symbol=canonical_symbol(row.get("symbol"))
+    raw=str(row.get("symbol") or "")
+    if not symbol or not ("/" in raw or str(row.get("asset_class") or "").lower()=="crypto"):
+        return None
+    if str(row.get("asset_class") or "").lower() not in ("","crypto"):
+        return None
+    qty,price,amount=_number(row.get("qty")),_number(row.get("price")),_number(row.get("net_amount"))
+    if qty is None or qty>=ZERO or price is None or price<=ZERO:
+        return None
+    if amount is not None and amount!=ZERO:
+        return None
+    stamp=_date(row.get("transaction_time") or row.get("created_at"))
+    if stamp is None:
+        try:
+            day=datetime.fromisoformat(str(row.get("date"))).date()
+        except (TypeError,ValueError):
+            return None
+        stamp=datetime(day.year,day.month,day.day,tzinfo=UTC)
+    # Fees are posted end-of-day; never sort one before the same-day buy.
+    stamp=stamp.replace(hour=23,minute=59,second=59,microsecond=999999)
+    return symbol,-qty,stamp
+
+
 def _unsupported_instrument(row, symbol):
     asset_class = str(row.get("asset_class") or "").lower()
     currency = str(row.get("currency") or row.get("price_currency") or "USD").upper()
@@ -268,6 +307,8 @@ def build_realized_report(activities, positions, *, asof, history_since,
     unscoped_counts = defaultdict(int)
     unallocated_crypto_fees = 0
     cash_crypto_fee_ids=set()
+    coin_fee_ids=set()
+    coin_fee_total=defaultdict(lambda: ZERO)
     for row in activities:
         if not isinstance(row, dict):
             unscoped_error = True
@@ -293,6 +334,15 @@ def build_realized_report(activities, positions, *, asof, history_since,
                 cash_crypto_fee_ids.add(str(row["id"]))
                 continue
             if _cash_activity(row, kind):
+                continue
+            coin_fee = coin_crypto_fee(row)
+            if coin_fee:
+                fee_symbol, fee_qty, fee_stamp = coin_fee
+                if str(row["id"]) not in coin_fee_ids:
+                    coin_fee_ids.add(str(row["id"]))
+                    symbols.add(fee_symbol)
+                    coin_fee_total[fee_symbol] += fee_qty
+                    valid[fee_symbol].append((fee_stamp, str(row["id"]), "fee", fee_qty, ZERO))
                 continue
             if symbol:
                 symbols.add(symbol)
@@ -375,10 +425,12 @@ def build_realized_report(activities, positions, *, asof, history_since,
         # IDs provide deterministic output but are not asserted to be sequence IDs.
         directions = defaultdict(set)
         for stamp, _, side, _, _ in rows:
-            directions[stamp].add(side)
+            if side != "fee":
+                directions[stamp].add(side)
         if any(len(sides) > 1 for sides in directions.values()):
             reasons[symbol].add("AMBIGUOUS_FILL_ORDER")
-        opening = quantities.get(symbol, ZERO) - net[symbol]
+        # Coin fees were deducted from received units but not from fill qty.
+        opening = quantities.get(symbol, ZERO) - net[symbol] + coin_fee_total[symbol]
         lots = deque()
         short_lots = deque()
         if opening > EPSILON:
@@ -393,6 +445,19 @@ def build_realized_report(activities, positions, *, asof, history_since,
         sales = deque(maxlen=120)
         for stamp, identity, side, qty, price in rows:
             in_window = stamp >= window_start
+            if side == "fee":
+                # Quantity-only FIFO deduction; no cash basis is invented.
+                left = qty
+                while left > EPSILON and lots:
+                    lot = lots[0]
+                    take = min(left, lot[0])
+                    lot[0] -= take
+                    left -= take
+                    if lot[0] <= EPSILON:
+                        lots.popleft()
+                if left > EPSILON:
+                    reasons[symbol].add("CRYPTO_FEE_UNMATCHED")
+                continue
             if side == "buy":
                 covered=ZERO
                 while qty>EPSILON and short_lots:
