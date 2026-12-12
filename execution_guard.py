@@ -14,6 +14,7 @@ This module does not decide *when* to trade. It only coordinates execution safel
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -364,7 +365,18 @@ class ExecutionGuard:
     ) -> str:
         market = str(market).upper()
         symbol = str(symbol).upper()
-        qty = max(0.0, float(position_qty or 0.0))
+        try:
+            qty = float(position_qty or 0.0)
+        except (TypeError, ValueError):
+            qty = float("nan")
+        if not math.isfinite(qty) or qty < 0:
+            # A short or unreadable quantity is not "closed". Keep the saved
+            # intent and its phase unchanged; never cancel protection or sell.
+            row = self.get_exit(market, symbol)
+            if row is not None:
+                row["last_error"] = "position quantity is short or invalid"
+                self._set_exit(market, symbol, row)
+            return "EXIT_RECONCILE_REQUIRED"
         if qty <= 0:
             self.clear_exit(market, symbol, "position_closed")
             return "EXIT_DONE"

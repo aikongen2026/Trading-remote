@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Tuple, Optional
 
 import trading_bot
+from symbol_pnl import canonical_symbol, position_quantities
 from report_streaming import (ReportStore, DiskRows, OrderMap, FieldCounts, journal_rows, runtime_evidence,
                               broker_evidence, timestamp as report_timestamp, check_report_deadline)
 
@@ -280,74 +281,222 @@ def _learning_rows(state_dir: Path, since: datetime, until: datetime | None = No
 
 
 
-def _trade_ledger(fills: List[Dict[str, Any]], coverage: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
-    """FIFO long-only fill ledger; retain explicit evidence of unmatched inventory."""
-    if isinstance(fills, DiskRows):
-        return _disk_trade_ledger(fills, coverage)
-    from collections import defaultdict, deque
-    lots = defaultdict(deque)
-    rows: List[Dict[str, Any]] = []
-    unmatched = defaultdict(float)
+_FIFO_EPS = 1e-12
+_OPENING_EPS = 1e-9
+_LONG_ONLY_CAVEAT = "Long-only FIFO; pre-window inventory and short sales cannot be reconstructed from this window."
+_RECONCILED_CAVEAT = ("FIFO reconciled to a position snapshot: inventory held before the window is an "
+                      "unknown-cost lot (never priced from later buys); buys that cover a short are not "
+                      "long lots; short P/L is not computed.")
+
+
+def _ledger_fill(fill):
+    """Validated (instant, display symbol, canonical symbol, side, qty, price) or None."""
+    if not isinstance(fill, dict):
+        return None
+    dt = _parse_ts(fill.get("transaction_time") or fill.get("date"))
+    display = str(fill.get("symbol") or "").strip().upper()
+    sym = canonical_symbol(display)
+    side = str(fill.get("side") or "").lower()
+    qty, price = _num(fill.get("qty")), _num(fill.get("price"))
+    if not dt or not sym or side not in {"buy", "sell"} or qty <= 0 or price <= 0:
+        return None
+    return dt, display, sym, side, qty, price
+
+
+def _opening_inventory(positions, net):
+    """Signed quantity held before the first fill, or None when not reconciled.
+
+    ``positions`` must describe the same cutoff as the complete fill history.
+    """
+    if positions is None:
+        return None
+    quantities = position_quantities(positions)
+    if quantities is None:
+        return None
+    return {sym: float(quantities.get(sym, 0)) - net.get(sym, 0.0) for sym in net}
+
+
+class _MemoryLots:
+    def __init__(self):
+        from collections import defaultdict, deque
+        self.queues = defaultdict(deque)
+
+    def push(self, sym, qty, price, ts, order_id):
+        self.queues[sym].append([qty, price, ts, order_id])
+
+    def head(self, sym):
+        queue = self.queues[sym]
+        if not queue:
+            return None
+        lot = queue[0]
+        return lot, float(lot[0]), lot[1], lot[2], lot[3]
+
+    def consume(self, sym, key, available, take):
+        key[0] = available - take
+        if key[0] <= _FIFO_EPS:
+            self.queues[sym].popleft()
+
+    def priced_remaining(self):
+        out = {}
+        for sym, queue in self.queues.items():
+            priced = [lot[0] for lot in queue if lot[1] is not None]
+            if priced:
+                out[sym] = sum(priced)
+        return out
+
+
+class _DiskLots:
+    def __init__(self, db):
+        self.db = db
+
+    def push(self, sym, qty, price, ts, order_id):
+        self.db.execute("INSERT INTO fifo_lots(symbol,qty,price,ts,order_id) VALUES(?,?,?,?,?)",
+                        (sym, qty, price, ts, order_id))
+
+    def head(self, sym):
+        lot = self.db.execute("SELECT seq,qty,price,ts,order_id FROM fifo_lots WHERE symbol=? ORDER BY seq LIMIT 1",
+                              (sym,)).fetchone()
+        return None if lot is None else (lot[0], float(lot[1]), lot[2], lot[3], lot[4])
+
+    def consume(self, sym, key, available, take):
+        if available - take <= _FIFO_EPS:
+            self.db.execute("DELETE FROM fifo_lots WHERE seq=?", (key,))
+        else:
+            self.db.execute("UPDATE fifo_lots SET qty=? WHERE seq=?", (available - take, key))
+
+    def priced_remaining(self):
+        return dict(self.db.execute("SELECT symbol,SUM(qty) FROM fifo_lots WHERE price IS NOT NULL GROUP BY symbol"))
+
+
+def _run_fifo(ordered_fills, lots, rows, seen_identity, positions, coverage, prepass):
+    """Shared FIFO core for the in-memory and disk ledgers.
+
+    ``prepass`` yields the same fills (any order) so that crypto aliases are
+    matched and opening inventory can be derived before the ordered pass.
+    """
+    net = Counter()
+    display = {}
+    pre_seen = set()
+    for fill in prepass:
+        parsed = _ledger_fill(fill)
+        if parsed is None:
+            continue
+        identity = str(fill.get("id") or "")
+        if identity:
+            if identity in pre_seen:
+                continue
+            pre_seen.add(identity)
+        _, shown, sym, side, qty, _ = parsed
+        if "/" in shown or sym not in display:
+            display[sym] = shown
+        net[sym] += qty if side == "buy" else -qty
+    del pre_seen
+    opening = _opening_inventory(positions, net)
+    reconciled = opening is not None
+    short = Counter()
+    opening_lots, covered, missing_basis, unmatched = Counter(), Counter(), Counter(), Counter()
+    for sym, qty in sorted((opening or {}).items()):
+        if qty > _OPENING_EPS:
+            lots.push(sym, qty, None, None, "")
+            opening_lots[display[sym]] += qty
+        elif qty < -_OPENING_EPS:
+            short[sym] = -qty
     unmatched_count = invalid = duplicates = 0
-    seen = set()
-    valid = []
-    for f in fills:
-        if not isinstance(f, dict):
+    for fill in ordered_fills:
+        parsed = _ledger_fill(fill)
+        if parsed is None:
             invalid += 1
             continue
-        dt = _parse_ts(f.get("transaction_time") or f.get("date"))
-        sym = str(f.get("symbol") or "").upper()
-        side = str(f.get("side") or "").lower()
-        qty, price = _num(f.get("qty")), _num(f.get("price"))
-        if not dt or not sym or side not in {"buy", "sell"} or qty <= 0 or price <= 0:
-            invalid += 1
-            continue
-        identity = str(f.get("id") or "")
-        if identity and identity in seen:
+        identity = str(fill.get("id") or "")
+        if identity and not seen_identity(identity):
             duplicates += 1
             continue
-        if identity:
-            seen.add(identity)
-        valid.append((dt, f, sym, side, qty, price))
-    # Stable time ordering uses actual UTC instants, not ISO text ordering.
-    valid.sort(key=lambda x: x[0])
-    for dt, f, sym, side, qty, price in valid:
+        dt, _, sym, side, qty, price = parsed
+        shown = display[sym]
         ts = _iso(dt)
+        order_id = str(fill.get("order_id") or "")
         if side == "buy":
-            lots[sym].append([qty, price, ts, str(f.get("order_id") or "")])
+            cover = min(qty, short[sym]) if reconciled else 0.0
+            if cover > _FIFO_EPS:
+                short[sym] -= cover
+                covered[shown] += cover
+                qty -= cover
+            if qty > _FIFO_EPS:
+                lots.push(sym, qty, price, ts, order_id)
             continue
         remain = qty
-        while remain > 1e-12 and lots[sym]:
-            lot = lots[sym][0]
-            take = min(remain, float(lot[0]))
-            pnl = (price - float(lot[1])) * take
-            entry_dt = _parse_ts(lot[2])
-            hold = (dt-entry_dt).total_seconds()
-            rows.append({
-                "symbol": sym, "qty": take, "entry_time": lot[2], "entry_price": lot[1],
-                "exit_time": ts, "exit_price": price, "hold_sec": hold, "gross_pnl_usd": round(pnl, 6),
-                "gross_return_pct": round((price/float(lot[1])-1)*100, 6),
-                "entry_order_id": lot[3], "exit_order_id": str(f.get("order_id") or ""),
-            })
-            lot[0] = float(lot[0]) - take
+        while remain > _FIFO_EPS:
+            lot = lots.head(sym)
+            if lot is None:
+                break
+            key, available, entry_price, entry_time, entry_order = lot
+            take = min(remain, available)
+            if entry_price is None:
+                missing_basis[shown] += take
+            else:
+                entry_price = float(entry_price)
+                rows.append({
+                    "symbol": shown, "qty": take, "entry_time": entry_time, "entry_price": entry_price,
+                    "exit_time": ts, "exit_price": price, "hold_sec": (dt - _parse_ts(entry_time)).total_seconds(),
+                    "gross_pnl_usd": round((price - entry_price) * take, 6),
+                    "gross_return_pct": round((price / entry_price - 1) * 100, 6),
+                    "entry_order_id": entry_order, "exit_order_id": order_id,
+                })
+            lots.consume(sym, key, available, take)
             remain -= take
-            if lot[0] <= 1e-12:
-                lots[sym].popleft()
-        if remain > 1e-12:
-            unmatched[sym] += remain
+        if remain > _FIFO_EPS:
+            unmatched[shown] += remain
             unmatched_count += 1
+            if reconciled:
+                short[sym] += remain
     if coverage is not None:
         coverage.update(
             unmatched_sell_fills=unmatched_count,
             unmatched_sell_qty_by_symbol=dict(unmatched),
-            unclosed_buy_qty_by_symbol={sym: sum(lot[0] for lot in queue) for sym, queue in lots.items() if queue},
+            unclosed_buy_qty_by_symbol={display[sym]: qty for sym, qty in lots.priced_remaining().items()},
             invalid_fill_rows=invalid, duplicate_fill_ids=duplicates,
-            inventory_caveat="Long-only FIFO; pre-window inventory and short sales cannot be reconstructed from this window.",
+            inventory_reconciled=reconciled,
+            opening_unknown_basis_qty_by_symbol=dict(opening_lots),
+            missing_basis_sell_qty_by_symbol=dict(missing_basis),
+            short_cover_qty_by_symbol=dict(covered),
+            inventory_caveat=_RECONCILED_CAVEAT if reconciled else _LONG_ONLY_CAVEAT,
         )
+
+
+def _trade_ledger(fills: List[Dict[str, Any]], coverage: Optional[Dict[str, Any]] = None, *,
+                  positions: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    """FIFO fill ledger; retain explicit evidence of unmatched inventory.
+
+    Without ``positions`` this is long-only, as before. With a position
+    snapshot taken at the same cutoff as the complete fills, pre-window
+    inventory and shorts are kept out of priced round trips.
+    """
+    if isinstance(fills, DiskRows):
+        return _disk_trade_ledger(fills, coverage, positions=positions)
+    keyed, invalid_rows = [], []
+    for index, fill in enumerate(fills):
+        parsed = _ledger_fill(fill)
+        if parsed is None:
+            invalid_rows.append(fill)
+        else:
+            keyed.append((parsed[0], index, fill))
+    # Stable time ordering uses actual UTC instants, not ISO text ordering.
+    keyed.sort(key=lambda item: (item[0], item[1]))
+    ordered = [fill for _, _, fill in keyed] + invalid_rows
+    seen = set()
+
+    def first(identity):
+        if identity in seen:
+            return False
+        seen.add(identity)
+        return True
+
+    rows: List[Dict[str, Any]] = []
+    _run_fifo(ordered, _MemoryLots(), rows, first, positions, coverage, ordered)
     return rows
 
 
-def _disk_trade_ledger(fills, coverage=None):
+def _disk_trade_ledger(fills, coverage=None, *, positions=None):
     """FIFO on the private spool, including unclosed lots and deduplication."""
     store = fills.store
     db = store.db
@@ -355,53 +504,32 @@ def _disk_trade_ledger(fills, coverage=None):
     db.execute("DELETE FROM fill_ids")
     db.execute("DELETE FROM report_rows WHERE collection='trade_ledger'")
     rows = store.rows("trade_ledger")
-    unmatched = Counter()
-    unmatched_count = invalid = duplicates = 0
-    for fill in fills.select(order="stamp,seq"):
-        dt = _parse_ts(fill.get("transaction_time") or fill.get("date"))
-        sym = str(fill.get("symbol") or "").upper()
-        side = str(fill.get("side") or "").lower()
-        qty, price = _num(fill.get("qty")), _num(fill.get("price"))
-        if not dt or not sym or side not in {"buy", "sell"} or qty <= 0 or price <= 0:
-            invalid += 1
-            continue
-        identity = str(fill.get("id") or "")
-        if identity and not db.execute("INSERT OR IGNORE INTO fill_ids VALUES(?)", (identity,)).rowcount:
-            duplicates += 1
-            continue
-        ts = _iso(dt)
-        if side == "buy":
-            db.execute("INSERT INTO fifo_lots(symbol,qty,price,ts,order_id) VALUES(?,?,?,?,?)",
-                       (sym, qty, price, ts, str(fill.get("order_id") or "")))
-            continue
-        remain = qty
-        while remain > 1e-12:
-            lot = db.execute("SELECT seq,qty,price,ts,order_id FROM fifo_lots WHERE symbol=? ORDER BY seq LIMIT 1", (sym,)).fetchone()
-            if lot is None:
-                break
-            seq, available, entry_price, entry_time, entry_order = lot
-            take = min(remain, available)
-            rows.append({"symbol": sym, "qty": take, "entry_time": entry_time, "entry_price": entry_price,
-                         "exit_time": ts, "exit_price": price, "hold_sec": (dt-_parse_ts(entry_time)).total_seconds(),
-                         "gross_pnl_usd": round((price-entry_price)*take, 6),
-                         "gross_return_pct": round((price/entry_price-1)*100, 6),
-                         "entry_order_id": entry_order, "exit_order_id": str(fill.get("order_id") or "")})
-            remain -= take
-            if available-take <= 1e-12:
-                db.execute("DELETE FROM fifo_lots WHERE seq=?", (seq,))
-            else:
-                db.execute("UPDATE fifo_lots SET qty=? WHERE seq=?", (available-take, seq))
-        if remain > 1e-12:
-            unmatched[sym] += remain
-            unmatched_count += 1
-    if coverage is not None:
-        coverage.update(unmatched_sell_fills=unmatched_count,
-                        unmatched_sell_qty_by_symbol=dict(unmatched),
-                        unclosed_buy_qty_by_symbol=dict(db.execute("SELECT symbol,SUM(qty) FROM fifo_lots GROUP BY symbol")),
-                        invalid_fill_rows=invalid, duplicate_fill_ids=duplicates,
-                        inventory_caveat="Long-only FIFO; pre-window inventory and short sales cannot be reconstructed from this window.")
+
+    def first(identity):
+        return bool(db.execute("INSERT OR IGNORE INTO fill_ids VALUES(?)", (identity,)).rowcount)
+
+    _run_fifo(fills.select(order="stamp,seq"), _DiskLots(db), rows, first, positions, coverage,
+              fills.select(order="stamp,seq"))
     db.commit()
     return rows
+
+
+def _position_snapshot(api):
+    """A complete, readable position list, or None. Read-only."""
+    try:
+        positions = api.positions()
+    except Exception as exc:
+        if isinstance(exc, MemoryError):
+            raise
+        return None
+    return positions if isinstance(positions, list) and position_quantities(positions) is not None else None
+
+
+def _stable_positions(before, after):
+    """Use a snapshot only if quantities did not move while history was read."""
+    if before is None or after is None or position_quantities(before) != position_quantities(after):
+        return None
+    return after
 
 
 def realized_winning_trades(api: Any, days: int, max_items: int = 50) -> Dict[str, Any]:
@@ -418,11 +546,13 @@ def realized_winning_trades(api: Any, days: int, max_items: int = 50) -> Dict[st
     # Bot trades are short-lived, but 30d gives enough context for positions that
     # were opened before the selected 1/3/7-day result window.
     history_start = now - timedelta(days=30)
+    positions_before = _position_snapshot(api)
     activities = _fetch_activities(api, history_start, now)
+    positions = _stable_positions(positions_before, _position_snapshot(api))
     fills = (activities.select("UPPER(event_kind)='FILL'") if isinstance(activities, DiskRows) else
              [x for x in activities if str(x.get("activity_type") or x.get("type") or "").upper() == "FILL"])
     coverage: Dict[str, Any] = {}
-    ledger = _trade_ledger(fills, coverage)
+    ledger = _trade_ledger(fills, coverage, positions=positions)
     closed: List[Dict[str, Any]] = []
     for row in ledger:
         exit_dt = _parse_ts(row.get("exit_time"))
@@ -585,9 +715,11 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None, *, store=None
             raise
         account_raw = {}; errors.append(f"account: {exc}")
     check_report_deadline()
+    positions_ok = False
     try:
         positions = api.positions()
         if not isinstance(positions, list): positions = []
+        else: positions_ok = True
     except Exception as exc:
         if isinstance(exc, MemoryError):
             raise
@@ -604,6 +736,11 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None, *, store=None
         if isinstance(exc, MemoryError) or str(exc).startswith(("REPORT_", "MEMORY_STATUS_UNAVAILABLE")):
             raise
         activities = []; errors.append(f"activities: {exc}")
+        positions_ok = False
+    # FIFO inventory is reconciled only to a snapshot that did not move while
+    # the fill history was read; an empty list after an error is not "flat".
+    ledger_positions = _stable_positions(positions if positions_ok else None,
+                                         _position_snapshot(api) if positions_ok else None)
     # Bracket exits may fill during this range although created before it.
     order_index = _flatten_order_map(orders)
     missing_ids=sorted({str(a.get("order_id")) for a in activities if a.get("order_id") and str(a["order_id"]) not in order_index})
@@ -659,7 +796,7 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None, *, store=None
     fee_rows = (x for x in activities if str(x.get("activity_type") or x.get("type") or "").upper() in fee_types or "fee" in str(x.get("description") or "").lower())
     fees = store.add("fees", fee_rows) if store else list(fee_rows)
     fill_coverage: Dict[str, Any] = {}
-    trade_ledger = _trade_ledger(fills, fill_coverage)
+    trade_ledger = _trade_ledger(fills, fill_coverage, positions=ledger_positions)
     summary = _summary(days, orders, activities, decisions, portfolio_rows)
     summary["fill_matching_coverage"] = fill_coverage
     summary["matched_round_trip_legs"] = len(trade_ledger)

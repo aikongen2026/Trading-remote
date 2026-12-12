@@ -50,6 +50,7 @@ from market_discovery_integration import expand_stock_universe, reconcile_discov
 from state_storage import resolve_state_dir, health as backup_health
 from render_usage_guard import read_usage, throttle_limits
 from trade_health import quote_health, bar_health, order_activity, stale_broker_supervision, canonical_bars, order_audit, entry_control_allows
+from position_state import FLAT, LONG, entry_position_allowed, hold_non_flat_position, position_state
 
 try:
     import tkinter as tk
@@ -2688,7 +2689,10 @@ def main() -> None:
                         saved_plan = trade_plans.get(pkey) if isinstance(trade_plans.get(pkey), dict) else {}
 
                         # Position management always has priority over entry-only filters.
-                        if st["pos_qty"] > 0 and st.get("avg_entry"):
+                        # Only a verified flat position may enter or clear saved exits/plans.
+                        pstate = position_state(st["pos_qty"], st.get("avg_entry"))
+                        st["debug"]["position_state"] = pstate
+                        if pstate == LONG:
                             entry_confirmation.reset(sym, "POSITION_EXISTS")
                             avg_entry = float(st["avg_entry"])
                             broker_price = 0.0
@@ -2890,6 +2894,24 @@ def main() -> None:
                                 st["action"] = "QUOTE_STALE_HOLD"
                                 symbols_state[sym] = st
                                 continue
+                        elif pstate != FLAT:
+                            # Short, unknown quantity or long without cost basis:
+                            # no new entry, no cover, no exit/plan cleanup.
+                            entry_confirmation.reset(sym, "POSITION_NOT_FLAT")
+                            hold_non_flat_position(
+                                st, pstate, market="STOCK", symbol=sym, guard=execution_guard,
+                                advance_existing_exit=lambda: execution_guard.advance_exit(
+                                    api, orders, market="STOCK", symbol=sym, position_qty=float(st["pos_qty"]),
+                                    reason=str((execution_guard.get_exit("STOCK", sym) or {}).get("latest_reason") or "PENDING_EXIT"),
+                                    regular_market_open=regular_market_open, extended_session_open=extended_session_open,
+                                    bid=float(st.get("bid") or 0) if st.get("bid") else None,
+                                    extended_limit_buffer_bps=extended_limit_buffer_bps,
+                                ),
+                            )
+                            if st["action"] == "EXIT_RECONCILE_REQUIRED":
+                                notes.append(f"ORDER RECONCILE REQUIRED {sym}")
+                            symbols_state[sym] = st
+                            continue
                         else:
                             position_peak_price.pop(sym, None)
                             position_seen_ts.pop(sym, None)
@@ -2928,7 +2950,7 @@ def main() -> None:
                         )
                         st["debug"]["group"] = current_group
                         st["debug"]["same_group_positions"] = same_group_count
-                        candidate_ok = (sig > 0 and st["pos_qty"] <= 0 and not quote_is_stale
+                        candidate_ok = (sig > 0 and entry_position_allowed(pstate) and not quote_is_stale
                                         and bool(intel.get("entry_allowed"))
                                         and (not profit_engine_enabled or (profit_plan is not None and profit_plan.allowed)))
                         last_bar_epoch = epoch((bars_cache.get_bars(sym)[-1] if bars_cache.get_bars(sym) else {}).get("t"))
@@ -2965,7 +2987,7 @@ def main() -> None:
                         st["debug"]["entry_confirmed"] = confirmed
                         st["debug"]["entry_confirmation"] = entry_confirmation.details.get(sym, {})
 
-                        if sig > 0 and st["pos_qty"] <= 0:
+                        if sig > 0 and entry_position_allowed(pstate):
                             qty = float(profit_plan.qty) if profit_engine_enabled and profit_plan is not None else stock_qty
                             # Read-only research eligibility. Never changes any order branch.
                             # Existing non-edge checks, with independent two-observation
@@ -3445,7 +3467,10 @@ def main() -> None:
                             k = trade_plan_key("CRYPTO", sym)
                             saved_plan = trade_plans.get(k) if isinstance(trade_plans.get(k), dict) else {}
 
-                            if st["pos_qty"] > 0 and st.get("avg_entry") and st.get("price"):
+                            pstate = position_state(st["pos_qty"], st.get("avg_entry"),
+                                                    price=st.get("price"), require_price=True)
+                            st["debug"]["position_state"] = pstate
+                            if pstate == LONG:
                                 avg_entry = float(st["avg_entry"])
                                 live_price = float(st["price"])
                                 pnl_pct = pct_change(avg_entry, live_price)
@@ -3550,6 +3575,19 @@ def main() -> None:
                                     st["action"] = "QUOTE_STALE_HOLD"
                                     symbols_state[sym] = st
                                     continue
+                            elif pstate != FLAT:
+                                # Same hold as stocks; Alpaca crypto cannot be shorted.
+                                hold_non_flat_position(
+                                    st, pstate, market="CRYPTO", symbol=sym, guard=execution_guard,
+                                    advance_existing_exit=lambda: execution_guard.advance_exit(
+                                        api, orders, market="CRYPTO", symbol=sym, position_qty=float(st["pos_qty"]),
+                                        reason=str((execution_guard.get_exit("CRYPTO", sym) or {}).get("latest_reason") or "PENDING_EXIT"),
+                                    ),
+                                )
+                                if st["action"] == "EXIT_RECONCILE_REQUIRED":
+                                    notes.append(f"ORDER RECONCILE REQUIRED {sym}")
+                                symbols_state[sym] = st
+                                continue
                             else:
                                 position_peak_price.pop(k, None)
                                 position_seen_ts.pop(k, None)
@@ -3565,7 +3603,7 @@ def main() -> None:
                                     save_trade_plans(trade_plans)
                                     saved_plan = {}
 
-                            if sig > 0 and st["pos_qty"] <= 0:
+                            if sig > 0 and entry_position_allowed(pstate):
                                 spread_bps = float(st["debug"].get("spread_bps", 0.0) or 0.0)
                                 confirmations = 1
                                 if crypto_strategy_mode == "scalp":
@@ -3678,7 +3716,7 @@ def main() -> None:
                                         intelligence.record_decision(sym, "CRYPTO", st.get("price"), sig, st["action"], intel_log, observed_at=entry_observed_at)
                                     crypto_position_count += 1
                             else:
-                                st["action"] = "QUOTE_STALE" if quote_is_stale and st["pos_qty"] <= 0 else "HOLD"
+                                st["action"] = "QUOTE_STALE" if quote_is_stale and entry_position_allowed(pstate) else "HOLD"
                         except Exception as e:
                             st["error"] = str(e)
                         symbols_state[sym] = st
