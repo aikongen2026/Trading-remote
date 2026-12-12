@@ -656,6 +656,17 @@ class CryptoUniverseResearch:
                 self.publish(w)
                 print("CRYPTO_USD_RESEARCH "+json.dumps({k:v for k,v in self._report.items() if k not in ("rows","results","note","v7_shadow")},sort_keys=True),flush=True)
                 self.update_catalog_context(source,w)
+                # Optional evidence reuse after freezing and publishing the
+                # prospective scan. Archive errors never erase its due mark.
+                try:
+                    if not self.stopped() and self.admit():
+                        from research_archive import archive_crypto_scan
+                        added=archive_crypto_scan(self.root,bars,boundary,self.clock())
+                        print("CRYPTO_SCAN_ARCHIVE "+json.dumps({
+                            "new_revisions":added,"boundary":boundary,
+                            "source":"crypto_rest_backfill"},sort_keys=True),flush=True)
+                except Exception as exc:
+                    print("CRYPTO_SCAN_ARCHIVE_DEFERRED "+type(exc).__name__,flush=True)
         except ResearchDeferred as exc:
             self.next_attempt=self.clock()+exc.retry
             self._report={**self._report,"state":exc.reason}
