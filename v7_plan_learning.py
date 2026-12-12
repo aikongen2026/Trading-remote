@@ -385,7 +385,77 @@ def candidate_samples(root, ordered, now, *, memory_ok=lambda:True, time_budget=
     return out,meta
 
 
-def label_symbol(candidates,bars,groups,coverage):
+class IndicativeReference:
+    """Fixed recorded-horizon endpoint marks, never strict plan or fill labels.
+
+    Read the same preselected observations before any outcome selection.
+    Exact endpoints can describe price direction despite a missing interior
+    minute or zero traded volume. Do not interpolate, infer TP/SL touches,
+    combine feeds, or use malformed/conflicting evidence.
+    """
+    def __init__(self):
+        self.counts={k:Counter() for k in ('ENTRY','EXIT')}
+        self.reasons={k:Counter() for k in self.counts}
+        self.sums={k:0. for k in self.counts}
+
+    def observe(self,candidate,index,strict_result,invalid_reason=None):
+        _t,at,kind,_x,g,cost,held=candidate
+        counts=self.counts[kind]
+        counts['selected']+=1
+        n=held['minutes'] if held else g['minutes']
+        reason=invalid_reason
+        first=last=None
+        if reason is None:
+            if type(n) is not int or not 1<=n<=MAX_MINUTES:
+                reason='invalid_plan'
+            else:
+                first=index.get(at)
+                last=index.get(at+(n-1)*60)
+                if first is None or last is None:
+                    reason='missing_endpoint'
+                elif any(b['v']==0 for b in index.values()):
+                    reason='zero_volume'
+                elif any(at+i*60 not in index for i in range(n)):
+                    reason='interior_gap'
+                elif strict_result is None:
+                    reason='invalid_plan_or_path'
+        if strict_result is None:
+            self.reasons[kind][reason or 'unknown']+=1
+        if reason not in (None,'zero_volume','interior_gap'):
+            return
+        start,end=number(first['o']),number(last['c'])
+        cost=number(cost)
+        if (start is None or end is None or start<=0 or end<=0
+                or cost is None or not 0<=cost<=2000):
+            return
+        # ENTRY is a round-trip reference mark, not a simulated barrier exit.
+        # EXIT compares selling now with selling at the recorded horizon,
+        # not with following the recorded protective plan. Equal exit costs.
+        net=(end/start-1)*10000-cost if kind=='ENTRY' else (1-end/start)*10000
+        if not math.isfinite(net):
+            return
+        counts['measured']+=1
+        counts['positive']+=int(net>0)
+        if reason:
+            counts['measured_'+reason]+=1
+        self.sums[kind]+=net
+
+    def report(self):
+        out={'schema':'v7_crypto_indicative_open_close_v1',
+             'source':'existing_same_feed_runtime_audit_or_compatible_recovered_window',
+             'basis':'fixed_horizon_price_reference_not_plan_exit_or_fill',
+             'strict_reason_stage':'before_queued_provider_recovery',
+             'order_authority':False,'auto_promotion':False}
+        for kind,counts in self.counts.items():
+            n=counts['measured']
+            out[kind]={**dict(counts),'selected':counts['selected'],'measured':n,
+                       'missing':counts['selected']-n,
+                       'mean_net_bps':round(self.sums[kind]/n,6) if n else None,
+                       'strict_missing_reasons':dict(self.reasons[kind])}
+        return out
+
+
+def label_symbol(candidates,bars,groups,coverage,*,reference=None,invalid_reason=None):
     """Reuse the existing homogeneous price-cache read, one symbol at a time."""
     if not candidates:
         return
@@ -394,6 +464,8 @@ def label_symbol(candidates,bars,groups,coverage):
         n=held['minutes'] if held else g['minutes']
         result=path_label([index.get(at+i*60) for i in range(n)],at,g,cost,held=held)
         coverage[kind+'_selected']+=1
+        if reference is not None:
+            reference.observe((t,at,kind,x,g,cost,held),index,result,invalid_reason)
         if result is None:
             coverage[kind+'_missing']+=1
             continue
@@ -402,11 +474,11 @@ def label_symbol(candidates,bars,groups,coverage):
 
 
 # Version only the historical path reader, not the locked evaluation protocol.
-PATH_READER = 'indexed_exact_utc_windows_v4'
+PATH_READER = 'indexed_exact_utc_windows_v5'
 
 
 def label_archived_symbol(db, symbols, feed, candidates, now, groups, coverage,
-                          *, deadline, memory_ok=lambda:True,recovery=None):
+                          *, deadline, memory_ok=lambda:True,recovery=None,reference=None):
     """Read the whole preselected path, independent of its price outcome.
 
     The archive primary key starts with (symbol, ts). UTC minute prefixes
@@ -426,10 +498,12 @@ def label_archived_symbol(db, symbols, feed, candidates, now, groups, coverage,
         if type(n) is not int or not 1<=n<=MAX_MINUTES:
             coverage[kind+'_selected']+=1
             coverage[kind+'_missing']+=1
+            if reference is not None:
+                reference.observe(candidate,{},None,'invalid_plan')
             continue
         end=at+n*60
         lower,upper=iso(at)[:17],iso(end)[:17]
-        index={};invalid=False
+        index={};invalid=False;invalid_reason=None
         for symbol in symbols:
             if time.monotonic()>=deadline or not memory_ok():
                 return False
@@ -439,25 +513,25 @@ def label_archived_symbol(db, symbols, feed, candidates, now, groups, coverage,
                 "ORDER BY ts LIMIT ?",
                 (symbol,lower,upper,feed,4*n+1)).fetchall()
             if len(rows)>4*n:
-                invalid=True
+                invalid=True;invalid_reason=invalid_reason or 'invalid_archive'
             for raw_ts,payload in rows:
                 try:
                     bar=json.loads(payload)
                     t=epoch(raw_ts)
                     if (not isinstance(bar,dict) or t is None or not at<=t<end
                             or t%60 or epoch(bar.get('t',bar.get('timestamp')))!=t):
-                        invalid=True
+                        invalid=True;invalid_reason=invalid_reason or 'invalid_archive'
                         continue
                     clean=clean_bars([bar],now=now,limit=1)
                     if len(clean)!=1 or clean[0]['t']!=t:
-                        invalid=True
+                        invalid=True;invalid_reason=invalid_reason or 'invalid_archive'
                         continue
                     value=clean[0]
                     if t in index and index[t]!=value:
-                        invalid=True
+                        invalid=True;invalid_reason='conflict'
                     index[t]=value
                 except (ValueError,TypeError,OverflowError):
-                    invalid=True
+                    invalid=True;invalid_reason=invalid_reason or 'invalid_archive'
         if time.monotonic()>=deadline or not memory_ok():
             return False
         bars=[] if invalid else list(index.values())
@@ -467,7 +541,8 @@ def label_archived_symbol(db, symbols, feed, candidates, now, groups, coverage,
                 bars=recovered
         if time.monotonic()>=deadline or not memory_ok():
             return False
-        label_symbol([candidate],bars,groups,coverage)
+        label_symbol([candidate],bars,groups,coverage,reference=reference,
+                     invalid_reason=invalid_reason)
     return True
 
 
@@ -506,6 +581,7 @@ def crypto_paths(root,candidates,now,history,groups,coverage,*,memory_ok=lambda:
     deadline=time.monotonic()+max(0.,min(8.,float(time_budget)))
     meta={'partial':False,'symbols_read':0,'symbols_with_candidates':0,
           'audit_symbols':0,'rolling_history_symbols':0,'missing_symbols':0}
+    reference=IndicativeReference()
     for pair in UNIVERSE:
         symbol=pair.replace('/','')
         rows=candidates.get(('CRYPTO',symbol),())
@@ -529,7 +605,8 @@ def crypto_paths(root,candidates,now,history,groups,coverage,*,memory_ok=lambda:
                     if archived:
                         meta['audit_symbols']+=1
                         complete=label_archived_symbol(db,aliases,'crypto',rows,now,groups,coverage,
-                                                       deadline=deadline,memory_ok=memory_ok,recovery=recovery)
+                                                       deadline=deadline,memory_ok=memory_ok,recovery=recovery,
+                                                       reference=reference)
                         if not complete:
                             meta['partial']=True
                             continue
@@ -547,7 +624,8 @@ def crypto_paths(root,candidates,now,history,groups,coverage,*,memory_ok=lambda:
                 bars=[]
                 meta['missing_symbols']+=1
             if recovery is None:
-                label_symbol(rows,bars,groups,coverage)
+                label_symbol(rows,bars,groups,coverage,reference=reference,
+                             invalid_reason='rolling_provenance_unverified')
             else:
                 index={b['t']:b for b in bars}
                 for candidate in rows:
@@ -558,6 +636,8 @@ def crypto_paths(root,candidates,now,history,groups,coverage,*,memory_ok=lambda:
                     n=held['minutes'] if held else g['minutes']
                     observed={at+i*60:index[at+i*60] for i in range(n) if at+i*60 in index}
                     recovered=recovery.offer('crypto',pair,candidate,observed,deadline)
-                    label_symbol([candidate],recovered if recovered is not None else list(observed.values()),groups,coverage)
+                    label_symbol([candidate],recovered if recovered is not None else list(observed.values()),groups,coverage,
+                                 reference=reference,invalid_reason=None if recovered is not None else 'rolling_provenance_unverified')
         meta['symbols_read']+=1
+    meta['indicative_reference']=reference.report()
     return meta
