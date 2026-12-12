@@ -25,6 +25,61 @@ class HistoryRecoveryTests(unittest.TestCase):
             self.assertEqual(len(groups['ENTRY']),1)
             self.assertEqual(recovery.counts['existing_rest_archive_complete'],1)
 
+
+    def test_cached_crypto_gap_can_use_later_complete_rest_archive_without_network(self):
+        from research_archive import append
+        for empty in (False, True):
+            with self.subTest(empty=empty), tempfile.TemporaryDirectory() as root:
+                path=init(root)
+                rows=[row(AT+i*60) for i in range(3)]
+                store(path,'BTC/USD','crypto',[rows[0],rows[2]])
+                before=path.read_bytes()
+                key=f'crypto:BTC/USD:{int(AT)}:3'
+                append(root,'v7_price_window',key,
+                       {'feed':'crypto','symbol':'BTC/USD','start':int(AT),
+                        'minutes':3,'bars':[] if empty else rows[:2]},
+                       immutable=True,now=NOW-60)
+                archive_bars(root,{'BTC/USD':rows},'crypto_rest_backfill',now=NOW)
+                recovery=Recovery(root,NOW,lambda *args:self.fail('unexpected fetch'))
+                groups={'ENTRY':[],'EXIT':[]};cov=Counter()
+                crypto_paths(root,{('CRYPTO','BTCUSD'):[candidate()]},NOW,{},
+                             groups,cov,recovery=recovery)
+                self.assertEqual(cov['ENTRY_selected'],1)
+                self.assertEqual(cov['ENTRY_missing'],0)
+                self.assertEqual(len(groups['ENTRY']),1)
+                self.assertAlmostEqual(groups['ENTRY'][0][2],-12.)
+                self.assertEqual(groups['ENTRY'][0][3],'TIMEOUT')
+                self.assertEqual(recovery.counts['queued'],0)
+                self.assertEqual(path.read_bytes(),before)
+                self.assertEqual(inventory(root)['records']['v7_price_window'],1)
+
+    def test_cached_crypto_conflicts_and_zero_volume_remain_unknown(self):
+        from research_archive import append
+        for reason in ('primary_conflict','archive_conflict','zero_volume','still_incomplete'):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as root:
+                path=init(root)
+                rows=[row(AT+i*60) for i in range(3)]
+                store(path,'BTC/USD','crypto',[rows[0],rows[2]])
+                cached={
+                    'primary_conflict':[row(AT,101.)],
+                    'archive_conflict':[rows[0],row(AT+60,101.)],
+                    'zero_volume':[rows[0],dict(rows[1],v=0.)],
+                    'still_incomplete':rows[:1],
+                }[reason]
+                append(root,'v7_price_window',f'crypto:BTC/USD:{int(AT)}:3',
+                       {'feed':'crypto','symbol':'BTC/USD','start':int(AT),
+                        'minutes':3,'bars':cached},immutable=True,now=NOW-60)
+                archive_bars(root,{'BTC/USD':rows[:1] if reason=='still_incomplete' else rows},
+                             'crypto_rest_backfill',now=NOW)
+                recovery=Recovery(root,NOW,lambda *args:self.fail('unexpected fetch'))
+                groups={'ENTRY':[],'EXIT':[]};cov=Counter()
+                crypto_paths(root,{('CRYPTO','BTCUSD'):[candidate()]},NOW,{},
+                             groups,cov,recovery=recovery)
+                self.assertEqual(cov['ENTRY_selected'],1)
+                self.assertEqual(cov['ENTRY_missing'],1)
+                self.assertEqual(groups['ENTRY'],[])
+                self.assertEqual(recovery.counts['queued'],0)
+
     def test_exact_provider_replay_and_cached_reuse(self):
         with tempfile.TemporaryDirectory() as root:
             path=init(root)

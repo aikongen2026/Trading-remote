@@ -402,7 +402,7 @@ def label_symbol(candidates,bars,groups,coverage):
 
 
 # Version only the historical path reader, not the locked evaluation protocol.
-PATH_READER = 'indexed_exact_utc_windows_v3'
+PATH_READER = 'indexed_exact_utc_windows_v4'
 
 
 def label_archived_symbol(db, symbols, feed, candidates, now, groups, coverage,
