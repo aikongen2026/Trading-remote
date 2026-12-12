@@ -244,10 +244,12 @@ def build_realized_report(activities, positions, *, asof, history_since,
         and not cash_crypto_fee(row)
         for row in activities
     )
-    has_short_side=any(isinstance(row,dict)
-                       and str(row.get("activity_type") or row.get("type") or "").upper()=="FILL"
-                       and str(row.get("side") or "").lower() in SHORT_SIDES for row in activities)
-    instruments = _order_instruments(orders) if has_unscoped_crypto_fee or has_short_side else {}
+    short_symbols={canonical_symbol(row.get("symbol")) for row in activities
+                   if isinstance(row,dict)
+                   and str(row.get("activity_type") or row.get("type") or "").upper()=="FILL"
+                   and str(row.get("side") or "").lower() in SHORT_SIDES
+                   and canonical_symbol(row.get("symbol"))}
+    instruments = _order_instruments(orders) if has_unscoped_crypto_fee or short_symbols else {}
     confirmed_equities = set()
     uncertain_instruments = set()
     for position in positions:
@@ -330,7 +332,8 @@ def build_realized_report(activities, positions, *, asof, history_since,
                                for field in ("execution_type", "type", "event")}
             if execution_flags & {"trade_bust", "trade_correct", "bust", "correction"}:
                 reasons[symbol].add("EXECUTION_CORRECTION_UNRESOLVED")
-        if side in SHORT_SIDES and symbol and not _confirmed_equity_fill(row,symbol,instruments):
+        # Every leg of a short inventory must have consistent equity provenance.
+        if symbol in short_symbols and not _confirmed_equity_fill(row,symbol,instruments):
             reasons[symbol].add("SHORT_BASIS_UNSUPPORTED")
             continue
         if not symbol or not identity or stamp is None or side not in ({"buy","sell"}|SHORT_SIDES) or qty is None or price is None or qty <= 0 or price <= 0:
