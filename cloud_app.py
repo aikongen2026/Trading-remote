@@ -425,6 +425,7 @@ def ai_training_scheduler():
     last_reported=None
     trend_reported=None
     crypto_trend_reported=None
+    snapshot_at=-1e9
     while not STOP_EVENT.wait(15):
         try:
             cfg=trading_bot.load_cfg()
@@ -464,6 +465,15 @@ def ai_training_scheduler():
                     crypto_trend_reported=ct_sig
                 except Exception as exc:
                     print('CRYPTO_TREND_PAPER_ERROR '+type(exc).__name__,flush=True)
+                try:
+                    # Read-only summary of what the dashboard shows, for log-based checks.
+                    import status_snapshot
+                    if time.monotonic()-snapshot_at>=status_snapshot.INTERVAL_SEC:
+                        from memory_runtime import memory_snapshot
+                        print(status_snapshot.line(trading_bot.STATE_DIR,memory=memory_snapshot()),flush=True)
+                        snapshot_at=time.monotonic()
+                except Exception as exc:
+                    print('STATUS_SNAPSHOT_ERROR '+type(exc).__name__,flush=True)
                 event=tick(trading_bot.STATE_DIR,history_fetch=lambda feed,symbol,at,n:
                     fetch_alpaca_window(cfg,feed,symbol,at,n))
                 signature=(event.get('state'),event.get('model_id'),event.get('next_due_epoch'),
