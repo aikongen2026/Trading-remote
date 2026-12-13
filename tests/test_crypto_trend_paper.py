@@ -29,6 +29,9 @@ class FakeApi:
         self.orders = {}
         self.submitted = []
         self.fill_price = 100.0
+        self.quotes = True
+        self.fill_limits = True
+        self.cancelled = []
 
     def account(self):
         return {'equity': str(self.equity)}
@@ -42,17 +45,44 @@ class FakeApi:
     def get_order_by_client_order_id(self, cid):
         return self.orders.get(cid)
 
+    def crypto_quotes_latest(self, symbols):
+        return {s: {'bp': self.fill_price * 0.999, 'ap': self.fill_price * 1.001} for s in symbols} if self.quotes else {}
+
+    def cancel_order(self, order_id):
+        self.cancelled.append(order_id)
+        for o in self.orders.values():
+            if o.get('id') == order_id:
+                o['status'] = 'canceled'
+
+    def _fill_buy(self, symbol, notional, cid, price):
+        qty = notional / price
+        self.orders[cid] = {'id': cid, 'status': 'filled', 'filled_qty': str(qty), 'filled_avg_price': str(price)}
+        key = symbol.replace('/', '')
+        old = self.pos.get(key)
+        mv = notional + (float(old['market_value']) if old else 0.0)
+        q = qty + (float(old['qty']) if old else 0.0)
+        self.pos[key] = {'qty': str(q), 'market_value': str(mv)}
+
     def submit_notional_order(self, symbol, side, notional, *, tif, order_type, client_order_id):
         self.submitted.append(('buy', symbol, notional, client_order_id))
-        qty = notional / self.fill_price
-        self.orders[client_order_id] = {'status': 'filled', 'filled_qty': str(qty),
-                                        'filled_avg_price': str(self.fill_price)}
-        self.pos[symbol.replace('/', '')] = {'qty': str(qty), 'market_value': str(notional)}
+        self._fill_buy(symbol, notional, client_order_id, self.fill_price)
 
-    def submit_order(self, symbol, side, qty, *, tif, order_type, client_order_id):
+    def submit_order(self, symbol, side, qty, *, tif, order_type, client_order_id, limit_price=None):
+        if order_type == 'limit' and side == 'buy':
+            notional = float(qty) * float(limit_price)
+            self.submitted.append(('buy', symbol, notional, client_order_id))
+            if self.fill_limits:
+                self._fill_buy(symbol, notional, client_order_id, float(limit_price))
+            else:
+                self.orders[client_order_id] = {'id': client_order_id, 'status': 'new',
+                                                'filled_qty': '0', 'filled_avg_price': None}
+            return
         self.submitted.append(('sell', symbol, qty, client_order_id))
+        if order_type == 'limit' and not self.fill_limits:
+            self.orders[client_order_id] = {'id': client_order_id, 'status': 'new', 'filled_qty': '0'}
+            return
         p = self.pos.pop(symbol.replace('/', ''))
-        self.orders[client_order_id] = {'status': 'filled', 'filled_qty': p['qty'],
+        self.orders[client_order_id] = {'id': client_order_id, 'status': 'filled', 'filled_qty': p['qty'],
                                         'filled_avg_price': str(float(p['market_value']) / float(p['qty']))}
 
 
@@ -97,8 +127,9 @@ class DecisionTests(Base):
         self.assertEqual(len(self.api.submitted), 1)
         side, symbol, notional, cid = self.api.submitted[0]
         self.assertEqual((side, symbol), ('buy', 'BTC/USD'))
-        self.assertAlmostEqual(notional, 7000.0)  # 7 % per coin cap
-        self.assertTrue(cid.startswith('tbp-ctrend-btcusd-20261213-b'))
+        self.assertAlmostEqual(notional, 7000.0, places=4)  # 7 % per coin cap
+        self.assertEqual(cid, 'tbp-ctrend-btcusd-20261213-b')
+        self.assertEqual(ct.read_state(self.root)['orders'][cid]['kind'], 'limit')
         self.assertEqual(ct.owned_symbols(self.root), frozenset({'BTCUSD'}))
         self.assertEqual(self.tick('2026-12-14 05:00')['state'], 'MONITORED')
         self.assertEqual(len(self.api.submitted), 1)
@@ -109,7 +140,7 @@ class DecisionTests(Base):
         self.tick('2026-12-14 00:15')
         total = sum(n for side, _, n, _ in self.api.submitted if side == 'buy')
         self.assertLessEqual(total, 20000.0 + 1e-6)
-        self.assertTrue(all(n <= 7000.0 for _, _, n, _ in self.api.submitted))
+        self.assertTrue(all(n <= 7000.0 + 1e-6 for _, _, n, _ in self.api.submitted))
 
     def test_coin_held_by_old_engine_is_not_claimed(self):
         self.api.pos['BTCUSD'] = {'qty': '1', 'market_value': '100'}
@@ -141,6 +172,7 @@ class KillSwitchTests(Base):
         self.assertAlmostEqual(budget, 20000.0)
         # Position falls by more than 15 % of the 20 000 budget.
         self.api.pos['BTCUSD']['market_value'] = str(7000.0 - 3100.0)
+        self.api.fill_limits = True
         result = self.tick('2026-12-14 03:00')
         self.assertEqual(result['state'], 'KILLED')
         self.assertEqual(self.api.submitted[-1][0], 'sell')
@@ -156,6 +188,28 @@ class KillSwitchTests(Base):
         self.tick('2026-12-14 00:15')
         self.api.pos['BTCUSD']['market_value'] = str(7000.0 - 2000.0)
         self.assertEqual(self.tick('2026-12-14 03:00')['state'], 'MONITORED')
+
+
+class LimitOrderTests(Base):
+    def test_unfilled_limit_is_cancelled_then_market_fallback(self):
+        self.api.fill_limits = False
+        self.tick('2026-12-14 00:15')
+        cid = 'tbp-ctrend-btcusd-20261213-b'
+        self.assertEqual(self.api.orders[cid]['status'], 'new')
+        self.assertEqual(self.tick('2026-12-14 00:45')['state'], 'MONITORED')
+        self.assertEqual(self.api.cancelled, [])
+        self.tick('2026-12-14 01:20')  # older than the wait: cancel
+        self.assertEqual(self.api.cancelled, [cid])
+        self.tick('2026-12-14 01:25')  # cancel is final: market fallback for the rest
+        self.assertEqual(self.api.submitted[-1][3], cid + 'm')
+        self.assertAlmostEqual(self.api.submitted[-1][2], 7000.0, places=4)
+        self.assertIn('BTCUSD', self.api.pos)
+
+    def test_without_quote_goes_to_market(self):
+        self.api.quotes = False
+        self.tick('2026-12-14 00:15')
+        cid = 'tbp-ctrend-btcusd-20261213-b'
+        self.assertEqual(ct.read_state(self.root)['orders'][cid]['kind'], 'market')
 
 
 class OwnedReadTests(Base):

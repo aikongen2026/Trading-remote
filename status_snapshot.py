@@ -13,7 +13,9 @@ from __future__ import annotations
 import json
 import math
 import re
+import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -55,6 +57,81 @@ def _age(stamp, now):
         return round(now - datetime.fromisoformat(str(stamp)).timestamp(), 1)
     except (TypeError, ValueError):
         return None
+
+
+FEE_TYPES = {'CFEE', 'FEE'}
+FEE_WINDOW_DAYS = 7
+
+
+def fill_fee_summary(state_dir, now=None, days=FEE_WINDOW_DAYS):
+    """Fills, notional and broker fees per symbol from the archived activities.
+
+    Read-only over broker_history.sqlite. Crypto fees (CFEE) are charged in
+    the asset; they are valued at the activity price. Order types come from
+    the archived orders, so limit (usually maker) and market (taker) fills
+    can be told apart.
+    """
+    now = time.time() if now is None else now
+    path = Path(state_dir) / 'broker_history.sqlite'
+    if not path.is_file():
+        return {'state': 'NO_ARCHIVE'}
+    since = datetime.fromtimestamp(now - days * 86400).astimezone().isoformat()
+    per = {}
+    try:
+        with closing(sqlite3.connect('file:' + path.as_posix() + '?mode=ro', uri=True, timeout=5)) as db:
+            types = {}
+            for (raw,) in db.execute('SELECT payload FROM orders'):
+                try:
+                    o = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(o, dict) and o.get('id'):
+                    types[str(o['id'])] = str(o.get('type') or o.get('order_type') or '')
+            for (raw,) in db.execute('SELECT payload FROM activities'):
+                try:
+                    a = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(a, dict):
+                    continue
+                kind = str(a.get('activity_type') or '').upper()
+                stamp = str(a.get('transaction_time') or a.get('date') or a.get('created_at') or '')
+                try:
+                    if datetime.fromisoformat(stamp).timestamp() < now - days * 86400:
+                        continue
+                except ValueError:
+                    continue
+                sym = str(a.get('symbol') or '?').upper().replace('/', '')
+                row = per.setdefault(sym, {'fills': 0, 'notional': 0.0, 'fee_usd': 0.0, 'limit_fills': 0,
+                                           'market_fills': 0})
+                if kind == 'FILL':
+                    row['fills'] += 1
+                    row['notional'] += abs(_num(a.get('qty'), 12) or 0) * (_num(a.get('price'), 12) or 0)
+                    otype = types.get(str(a.get('order_id')), '')
+                    if otype == 'limit':
+                        row['limit_fills'] += 1
+                    elif otype == 'market':
+                        row['market_fills'] += 1
+                elif kind in FEE_TYPES:
+                    qty = abs(_num(a.get('qty'), 12) or 0)
+                    price = _num(a.get('price'), 12)
+                    amount = abs(_num(a.get('net_amount'), 6) or 0)
+                    row['fee_usd'] += qty * price if qty and price else amount
+    except sqlite3.Error as exc:
+        return {'state': 'ARCHIVE_ERROR', 'error': type(exc).__name__}
+    out = {}
+    for sym, row in per.items():
+        if not row['fills'] and not row['fee_usd']:
+            continue
+        out[sym] = {'fills': row['fills'], 'notional_usd': round(row['notional'], 2),
+                    'fee_usd': round(row['fee_usd'], 4),
+                    'fee_bps': round(1e4 * row['fee_usd'] / row['notional'], 2) if row['notional'] else None,
+                    'limit_fills': row['limit_fills'], 'market_fills': row['market_fills']}
+    total_n = sum(v['notional_usd'] for v in out.values())
+    total_f = sum(v['fee_usd'] for v in out.values())
+    return {'state': 'OK', 'days': days, 'since': since[:19], 'symbols': dict(sorted(out.items())[:60]),
+            'total_notional_usd': round(total_n, 2), 'total_fee_usd': round(total_f, 4),
+            'total_fee_bps': round(1e4 * total_f / total_n, 2) if total_n else None}
 
 
 def build(state_dir, now=None, memory=None):
@@ -138,3 +215,8 @@ def build(state_dir, now=None, memory=None):
 def line(state_dir, now=None, memory=None):
     return 'STATUS_SNAPSHOT ' + json.dumps(build(state_dir, now, memory), sort_keys=True,
                                            separators=(',', ':'), default=str)
+
+
+def fee_line(state_dir, now=None):
+    return 'FILL_FEE_SUMMARY ' + json.dumps(fill_fee_summary(state_dir, now), sort_keys=True,
+                                            separators=(',', ':'), default=str)

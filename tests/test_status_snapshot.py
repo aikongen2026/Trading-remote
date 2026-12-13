@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from datetime import UTC
 from pathlib import Path
 
 import status_snapshot as ss
@@ -56,6 +57,44 @@ class StatusSnapshotTests(unittest.TestCase):
         snap = json.loads(ss.line(self.root).split(' ', 1)[1])
         self.assertIsNone(snap['engine_state'])
         self.assertEqual(snap['positions'], {})
+
+
+class FillFeeSummaryTests(unittest.TestCase):
+    def test_fees_per_symbol_with_order_types(self):
+        import sqlite3
+        from datetime import datetime
+        with tempfile.TemporaryDirectory() as d:
+            db = sqlite3.connect(Path(d) / 'broker_history.sqlite')
+            db.execute('CREATE TABLE orders(id TEXT PRIMARY KEY,payload TEXT)')
+            db.execute('CREATE TABLE activities(id TEXT PRIMARY KEY,payload TEXT)')
+            db.execute('INSERT INTO orders VALUES(?,?)', ('o1', json.dumps({'id': 'o1', 'type': 'limit'})))
+            db.execute('INSERT INTO orders VALUES(?,?)', ('o2', json.dumps({'id': 'o2', 'type': 'market'})))
+            rows = [
+                {'activity_type': 'FILL', 'symbol': 'BTC/USD', 'qty': '0.1', 'price': '50000', 'order_id': 'o1',
+                 'transaction_time': '2026-12-12T10:00:00Z'},
+                {'activity_type': 'FILL', 'symbol': 'BTC/USD', 'qty': '0.1', 'price': '50000', 'order_id': 'o2',
+                 'transaction_time': '2026-12-12T11:00:00Z'},
+                {'activity_type': 'CFEE', 'symbol': 'BTC/USD', 'qty': '-0.0002', 'price': '50000',
+                 'date': '2026-12-12'},
+                {'activity_type': 'FILL', 'symbol': 'AAPL', 'qty': '1', 'price': '100', 'order_id': 'x',
+                 'transaction_time': '2026-11-01T10:00:00Z'},
+            ]
+            for i, r in enumerate(rows):
+                db.execute('INSERT INTO activities VALUES(?,?)', (str(i), json.dumps(r)))
+            db.commit()
+            db.close()
+            now = datetime(2026, 12, 13, 12, tzinfo=UTC).timestamp()
+            out = ss.fill_fee_summary(d, now)
+        btc = out['symbols']['BTCUSD']
+        self.assertEqual((btc['fills'], btc['limit_fills'], btc['market_fills']), (2, 1, 1))
+        self.assertEqual(btc['notional_usd'], 10000.0)
+        self.assertEqual(btc['fee_usd'], 10.0)
+        self.assertEqual(btc['fee_bps'], 10.0)
+        self.assertNotIn('AAPL', out['symbols'])  # outside the 7-day window
+
+    def test_missing_archive(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(ss.fill_fee_summary(d)['state'], 'NO_ARCHIVE')
 
 
 if __name__ == '__main__':
