@@ -66,6 +66,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_DIR = str(resolve_state_dir(HERE))
 os.makedirs(STATE_DIR, exist_ok=True)
 CONTROL_PATH = os.path.join(STATE_DIR, "control.json")
+SNAPSHOT_MIN_INTERVAL_SEC = 300
 STATUS_PATH = os.path.join(STATE_DIR, "status.json")
 TRADE_PLANS_PATH = os.path.join(STATE_DIR, "trade_plans_v4.json")
 BOT_INSTANCE_PORT = int(os.getenv("TRADINGBOT_INSTANCE_PORT", "5051"))
@@ -241,7 +242,7 @@ DEFAULT_CONTROL: Dict[str, Any] = {
     # Block fresh entries around high-impact corporate actions from Alpaca Market Data.
     "corporate_actions_enabled": True,
     "corporate_action_lookahead_days": 3,
-    "decision_log_interval_sec": 60,
+    "decision_log_interval_sec": 300,
     # V4.5 adaptive edge: all enabled by default, but challengers are shadow-only.
     "adaptive_router_enabled": True,
     "dynamic_universe_enabled": True,
@@ -2090,7 +2091,10 @@ def main() -> None:
             )
             stock_entry_cutoff_min = max(0, int(control.get("stock_entry_cutoff_min", 15) or 0))
             stock_flatten_before_close_min = max(0, int(control.get("stock_flatten_before_close_min", 5) or 0))
-            decision_log_interval_sec = max(15, int(control.get("decision_log_interval_sec", 60) or 60))
+            # Periodic SNAPSHOT rows are research telemetry only. Since trend is the
+            # core strategy, one row per symbol every 5 minutes is enough and cuts
+            # the journal growth about five-fold. Existing history is kept.
+            decision_log_interval_sec = max(SNAPSHOT_MIN_INTERVAL_SEC, int(control.get("decision_log_interval_sec", SNAPSHOT_MIN_INTERVAL_SEC) or SNAPSHOT_MIN_INTERVAL_SEC))
             adaptive_router_enabled = bool(control.get("adaptive_router_enabled", True))
             dynamic_universe_enabled = bool(control.get("dynamic_universe_enabled", True))
             dynamic_universe_top_n = max(5, int(control.get("dynamic_universe_top_n", 18) or 18))
@@ -3833,6 +3837,8 @@ def main() -> None:
                         _action = str(_st.get("action") or "")
                         _sig = _st.get("signal")
                         _posq = float(_st.get("pos_qty") or 0)
+                        if _action == "TREND_ENGINE_OWNED":
+                            continue  # the trend engine keeps its own compact records
                         actionable = (_sig not in (None, 0, "0")) or _posq > 0 or (_action and _action not in {"NONE", "HOLD", "WAIT_MARKET", "QUOTE_STALE", "QUOTE_STALE_HOLD"})
                         if actionable and _st.get("price"):
                             _candidate_intel = intelligence_from_status(_st)
