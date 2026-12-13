@@ -2,7 +2,11 @@
 
 Only the allowlisted evidence SQLite databases are included. Secrets, OAuth tokens,
 control.json, order intents and trade plans are deliberately excluded. Temporary
-snapshots and the archive reside on the container's ephemeral /tmp, not /var/data.
+snapshots and the archive reside on the container's ephemeral /tmp, not /var/data,
+except for the verified expanded encrypted profile: its large learning snapshot can
+exceed the platform's bounded /tmp, so that profile uses a disposable work area
+beside the state directory on the same verified persistent mount (never inside it,
+never the source files), with the existing physical reserve kept free.
 """
 from __future__ import annotations
 
@@ -36,6 +40,61 @@ MAX_EXPANDED_LEARNING_DB_BYTES = 3 * 1024**3
 # envelope limit. Never assume an expanded disk from a path alone.
 MAX_ARCHIVE_BYTES = (len(EVIDENCE_FILES) + len(OPTIONAL_EVIDENCE_FILES)) * MAX_EVIDENCE_DB_BYTES + 8 * 1024 * 1024
 MAX_EXTENDED_ZIP_BYTES = 2 * 1024**3 - 454
+
+
+# Disposable work area beside STATE_DIR on the verified expanded mount. It is
+# outside the state inventory, holds only temporary copies, and is never used
+# for legacy/unverified profiles or downloads.
+WORK_AREA_NAME = '.tradingbot-archive-work'
+WORK_PREFIX = 'tradingbot-evidence-'
+WORK_RESERVE_BYTES = 512 * 1024**2
+STALE_WORK_SECONDS = 3600
+
+
+def archive_work_parent(root, base_db_limit):
+    """Persistent same-device work parent for the expanded profile, else None."""
+    if base_db_limit != MAX_EXPANDED_DB_BYTES:
+        return None
+    try:
+        root = Path(root).resolve()
+        parent = root.parent / WORK_AREA_NAME
+        parent.mkdir(mode=0o700, exist_ok=True)
+        if (parent.is_symlink() or not parent.is_dir() or not os.access(parent, os.W_OK)
+                or os.stat(parent).st_dev != os.stat(root).st_dev):
+            return None
+        return parent
+    except OSError:
+        return None
+
+
+def remove_stale_work(parent, now=None):
+    """Remove only abandoned disposable snapshot folders left by a killed build."""
+    now = time.time() if now is None else now
+    removed = 0
+    for entry in Path(parent).iterdir():
+        try:
+            if (entry.name.startswith(WORK_PREFIX) and entry.is_dir() and not entry.is_symlink()
+                    and now - entry.stat().st_mtime > STALE_WORK_SECONDS):
+                shutil.rmtree(entry)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def work_space_report(parent):
+    """Non-sensitive free-space facts for the archive work area and system temp."""
+    report = {'location': 'persistent_work_area' if parent is not None else 'system_temp',
+              'system_temp_free_bytes': None, 'work_free_bytes': None}
+    try:
+        report['system_temp_free_bytes'] = shutil.disk_usage(tempfile.gettempdir()).free
+    except OSError:
+        pass
+    try:
+        report['work_free_bytes'] = shutil.disk_usage(parent or tempfile.gettempdir()).free
+    except OSError:
+        pass
+    return report
 
 
 def evidence_db_limit(root, extended):
@@ -126,9 +185,17 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
     root = Path(state_dir)
     base_db_limit=evidence_db_limit(root,extended)
     zip_limit=MAX_EXTENDED_ZIP_BYTES if extended else MAX_ARCHIVE_BYTES
-    archive = tempfile.TemporaryFile(mode="w+b")
+    work_parent = archive_work_parent(root, base_db_limit)
+    work_reserve = WORK_RESERVE_BYTES if work_parent is not None else 0
+    stale_removed = remove_stale_work(work_parent) if work_parent is not None else 0
+    print('EVIDENCE_WORK_SPACE ' + json.dumps({**work_space_report(work_parent),
+                                                'stale_work_removed': stale_removed,
+                                                'reserve_bytes': work_reserve},
+                                               sort_keys=True), flush=True)
+    work_dir = str(work_parent) if work_parent is not None else None
+    archive = tempfile.TemporaryFile(mode="w+b", dir=work_dir)
     try:
-        with tempfile.TemporaryDirectory(prefix="tradingbot-evidence-") as work:
+        with tempfile.TemporaryDirectory(prefix=WORK_PREFIX, dir=work_dir) as work:
             with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED,
                                  compresslevel=2, allowZip64=True) as output:
                 items = []
@@ -148,7 +215,7 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                         raise EvidenceArchiveError("EVIDENCE_DATABASE_TOO_LARGE")
                     # Reserve actual temporary working space, including an
                     # expanding online snapshot. No persistent source deletion.
-                    temporary_headroom = max(0, shutil.disk_usage(work).free - 64*1024**2)
+                    temporary_headroom = max(0, shutil.disk_usage(work).free - 64*1024**2 - work_reserve)
                     if expanded_learning:
                         # For sizes above the previous boundary, reserve both
                         # the consistent snapshot and a possible disposable
@@ -208,7 +275,7 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                         # A pattern in a LIVE SQL row must still block export.
                         pulse("compact", name)
                         compact = Path(work) / (name + ".compacted")
-                        required = max(64 * 1024 * 1024, temp_db.stat().st_size + 64 * 1024 * 1024)
+                        required = max(64 * 1024 * 1024, temp_db.stat().st_size + 64 * 1024 * 1024) + work_reserve
                         if shutil.disk_usage(work).free < required:
                             raise EvidenceArchiveError("EVIDENCE_COMPACTION_DISK_LOW")
                         interrupted = []
