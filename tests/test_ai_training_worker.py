@@ -144,6 +144,53 @@ class TrainingWorkerTests(unittest.TestCase):
                 self.assertEqual(tick(root,NOW+1)['state'],'CURRENT')
                 fit.assert_called_once()
 
+    def test_crypto_sampler_revision_refreshes_once_under_existing_guards(self):
+        from v7_plan_learning import SCHEMA, PATH_READER, SAMPLING_PLAN
+        from v7_historical_replay import REPLAY_SCHEMA, REPLAY_COVERAGE_PLAN
+        from v7_signal_intelligence import SIGNAL_SCHEMA
+        from v7_multistrategy import SCHEMA as MULTISTRATEGY_SCHEMA
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
+            (root/'status.json').write_text(json.dumps(
+                {'paper': True, 'auth_ok': True, 'last_update': iso(NOW)}))
+            old = {'version': VERSION, 'asof': iso(NOW-1), 'mode': 'PAPER_SHADOW_ONLY',
+                   'order_authority': False, 'auto_promotion': False,
+                   'model_id': '0123456789abcdef', 'trained_models': 1,
+                   'models': {'decision_crypto': {'state': 'TRAINED_SHADOW'}},
+                   'sources': {'v7_plan_learning': {'schema': SCHEMA,
+                                                   'path_reader': PATH_READER,
+                                                   'sampling_plan': SAMPLING_PLAN},
+                               'v7_replay': {'schema': REPLAY_SCHEMA,
+                                             'coverage_plan': REPLAY_COVERAGE_PLAN,
+                                             'signal_research': {'schema': SIGNAL_SCHEMA}},
+                               'v7_multistrategy': {'schema': MULTISTRATEGY_SCHEMA},
+                               'decisions': {'crypto_coverage': {'plan': 'CRYPTO_FIXED_TIME_BUCKETS_V1',
+                                                                  'state': 'PARTIAL', 'partial': True}}}}
+            new = json.loads(json.dumps(old))
+            new.update(asof=iso(NOW), model_id='1123456789abcdef')
+            # Partial coverage remains partial: this marks which reader was
+            # attempted, not validation, promotion, or proof of full coverage.
+            new['sources']['decisions']['crypto_coverage']['traversal'] = 'symbol_round_robin_v1'
+            (root/MODEL_FILE).write_text(json.dumps(old))
+            budget = {'telemetry_allowed': True, 'small_research_allowed': True}
+            with patch('ai_training_worker.disk_budget', return_value=budget), \
+                 patch('ai_training_worker.admission', return_value=False), \
+                 patch('ai_training_worker.train', return_value=new) as fit:
+                result = tick(root, NOW)
+                self.assertEqual(result['state'], 'MEMORY_DEFERRED')
+                self.assertTrue(result['crypto_sampler_changed'])
+                fit.assert_not_called()
+                self.assertEqual(json.loads((root/MODEL_FILE).read_text()), old)
+            with patch('ai_training_worker.disk_budget', return_value=budget), \
+                 patch('ai_training_worker.admission', return_value=True), \
+                 patch('ai_training_worker.train', return_value=new) as fit:
+                self.assertEqual(tick(root, NOW)['state'], 'COMPLETED')
+                self.assertEqual(tick(root, NOW+1)['state'], 'CURRENT')
+                fit.assert_called_once()
+            self.assertEqual(json.loads((root/MODEL_FILE).read_text()), new)
+            self.assertFalse(HEAVY_WORK_LOCK.locked())
+
     def test_runtime_never_uses_blocked_budget_or_other_state_root(self):
         from ai_training_worker import runtime_training_allowed
         from trading_intelligence_v6 import read_current_model
