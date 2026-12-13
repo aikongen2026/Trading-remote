@@ -32,6 +32,12 @@ HISTORY_LIMIT = 1000
 LOOKBACK_DAYS = 420  # calendar days, enough for 200+ trading sessions
 DUE_HOUR_UTC = 22    # after the US close, also during daylight saving time
 MAX_STOCKS = 80
+# Global and multi-asset ETFs (US-listed): each held while above its 200-day
+# average, 1/N weight, the rest parked in SHY. Added after the 13 Dec study.
+ETFS = ('SPY', 'EFA', 'EWJ', 'EWG', 'EWU', 'EWC', 'EWA', 'EEM', 'FXI', 'INDA', 'EWZ',
+        'GLD', 'SLV', 'TLT', 'IEF', 'DBC', 'VNQ', 'USO', 'UUP')
+CASH_ETF = 'SHY'
+ETF_SMA = 200
 CRYPTO = ('BTC/USD', 'ETH/USD', 'SOL/USD', 'XRP/USD', 'DOGE/USD', 'LINK/USD', 'AVAX/USD')
 _SYMBOL = re.compile(r'[A-Z0-9./_-]{1,30}')
 
@@ -51,6 +57,16 @@ def stock_targets(closes, regime_symbol='SPY'):
     if not chosen:
         return {}, 'NO_TREND'
     return {s: 1.0 / len(chosen) for s in chosen}, 'RISK_ON'
+
+
+def etf_targets(closes):
+    """Time-series trend per ETF; unheld share goes to the cash ETF."""
+    weights = {s: 1.0 / len(ETFS) for s in ETFS
+               if len(closes.get(s) or []) >= ETF_SMA and closes[s][-1] > _sma(closes[s], ETF_SMA)}
+    rest = 1.0 - sum(weights.values())
+    if rest > 1e-9 and closes.get(CASH_ETF):
+        weights[CASH_ETF] = rest
+    return weights
 
 
 def crypto_targets(closes, previous):
@@ -95,7 +111,7 @@ def _apply(sleeve, prices, targets, side_bp):
             'prices': {s: prices[s] for s in targets if s in prices}}, gross, turnover
 
 
-def step(state, stock_day, stock_closes, crypto_day, crypto_closes):
+def step(state, stock_day, stock_closes, crypto_day, crypto_closes, stock_universe=None):
     """Advance each sleeve by at most one new completed session. Pure.
 
     Stocks and SPY advance on US sessions; crypto advances on its own UTC
@@ -107,19 +123,23 @@ def step(state, stock_day, stock_closes, crypto_day, crypto_closes):
     new_crypto = bool(crypto_day) and bool(crypto_closes) and state.get('crypto_day') != crypto_day
     if not (new_stock or new_crypto):
         return state, None
-    s_turn = c_turn = 0.0
+    s_turn = c_turn = e_turn = 0.0
     rebalance = False
     if new_stock:
         prices = {s: c[-1] for s, c in stock_closes.items() if c}
         iso = datetime.strptime(stock_day, '%Y-%m-%d').isocalendar()
         week = f'{iso[0]}-{iso[1]:02d}'
         rebalance = state.get('stock_week') != week
-        targets, regime = stock_targets(stock_closes)
+        own = {k: v for k, v in stock_closes.items() if stock_universe is None or k in stock_universe}
+        targets, regime = stock_targets(own)
         stock, _, s_turn = _apply(state.get('stock', {}), prices,
                                   targets if rebalance else None, STOCK_SIDE_BP)
         if rebalance:
             state['stock_week'] = week
             state['stock_regime'] = regime
+        etf, _, e_turn = _apply(state.get('etf', {}), prices,
+                                etf_targets(stock_closes) if rebalance else None, STOCK_SIDE_BP)
+        state['etf'] = etf
         spy = prices.get('SPY')
         ref = state.get('spy_reference') or ({'nav': 1.0, 'price': spy} if spy else None)
         if ref and spy and ref.get('price'):
@@ -137,6 +157,9 @@ def step(state, stock_day, stock_closes, crypto_day, crypto_closes):
     row = {'stock_day': state.get('stock_day'), 'crypto_day': state.get('crypto_day'),
            'stock_nav': round(stock.get('nav', 1.0), 6), 'crypto_nav': round(crypto.get('nav', 1.0), 6),
            'spy_hold_nav': round(ref['nav'], 6) if ref else None,
+           'etf_nav': round(state.get('etf', {}).get('nav', 1.0), 6),
+           'etf_positions': len([w for w in state.get('etf', {}).get('weights', {}) if w != CASH_ETF]),
+           'etf_turnover': round(e_turn, 4),
            'stock_positions': len(stock.get('weights', {})),
            'crypto_positions': len(crypto.get('weights', {})),
            'stock_regime': state.get('stock_regime'), 'stock_rebalanced': rebalance,
@@ -187,6 +210,8 @@ def summary(state):
             'stock_day': last.get('stock_day'), 'crypto_day': last.get('crypto_day'),
             'stock_return_pct': round((last['stock_nav'] - 1) * 100, 3),
             'crypto_return_pct': round((last['crypto_nav'] - 1) * 100, 3),
+            'etf_return_pct': round((last.get('etf_nav', 1.0) - 1) * 100, 3),
+            'etf_positions': last.get('etf_positions'),
             'spy_hold_return_pct': round((last['spy_hold_nav'] - 1) * 100, 3) if last.get('spy_hold_nav') else None,
             'stock_positions': last['stock_positions'], 'crypto_positions': last['crypto_positions'],
             'stock_regime': last.get('stock_regime')}
@@ -225,7 +250,9 @@ def tick(root, now=None, *, paper=False, fetch=None):
     start = datetime.fromtimestamp(now - LOOKBACK_DAYS * 86400, UTC).strftime('%Y-%m-%dT00:00:00Z')
     yesterday = datetime.fromtimestamp(now - 86400, UTC).strftime('%Y-%m-%d')
     # After 22 UTC today's US session has closed; today's UTC crypto day has not.
-    stocks = _completed_closes(fetch('stocks', universe(root), start), today)
+    stock_universe = set(universe(root))
+    symbols = sorted(stock_universe | set(ETFS) | {CASH_ETF})
+    stocks = _completed_closes(fetch('stocks', symbols, start), today)
     crypto = _completed_closes(fetch('crypto', list(CRYPTO), start), yesterday)
     if not stocks.get('SPY') and not crypto:
         return report('DATA_UNAVAILABLE', **summary(state))
@@ -234,7 +261,7 @@ def tick(root, now=None, *, paper=False, fetch=None):
     sc = {s: [c for _, c in v] for s, v in stocks.items() if v[-1][0] == day} if day else {}
     cday = max((v[-1][0] for v in crypto.values()), default=None)
     cc = {s: [c for _, c in v] for s, v in crypto.items() if v[-1][0] == cday}
-    state, row = step(state, day, sc, cday, cc)
+    state, row = step(state, day, sc, cday, cc, stock_universe)
     state['evaluated_utc_day'] = today
     write_state(root, state)
     return report('EVALUATED' if row else 'SESSION_ALREADY_RECORDED', **summary(state))
