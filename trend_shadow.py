@@ -1,0 +1,277 @@
+"""Longer-horizon trend strategy, shadow only: never orders, never risk changes.
+
+Stock sleeve: equal weight among universe names whose close is above their
+100-day average, only while SPY is above its 200-day average; rebalanced on
+the first evaluation of each ISO week. Crypto sleeve: 20-day breakout entry,
+10-day low exit, equal weight. Both sleeves are tracked as virtual net asset
+values with fixed per-side costs, beside a SPY buy-and-hold reference.
+
+Selected after the 13 Dec 2026 offline study (dagsdata 2016-2026). The
+shadow measures prospective results only. It has no order authority and no
+automatic promotion; any trading use needs a separate owner decision.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+SCHEMA = 'trend_shadow_v1'
+STATE_FILE = 'trend_shadow.json'
+STOCK_SMA = 100
+REGIME_SMA = 200
+BREAKOUT_IN = 20
+BREAKOUT_OUT = 10
+STOCK_SIDE_BP = 5.0
+CRYPTO_SIDE_BP = 25.0
+HISTORY_LIMIT = 1000
+LOOKBACK_DAYS = 420  # calendar days, enough for 200+ trading sessions
+DUE_HOUR_UTC = 22    # after the US close, also during daylight saving time
+MAX_STOCKS = 80
+CRYPTO = ('BTC/USD', 'ETH/USD', 'SOL/USD', 'XRP/USD', 'DOGE/USD', 'LINK/USD', 'AVAX/USD')
+_SYMBOL = re.compile(r'[A-Z0-9./_-]{1,30}')
+
+
+def _sma(values, n):
+    return sum(values[-n:]) / n if len(values) >= n else None
+
+
+def stock_targets(closes, regime_symbol='SPY'):
+    """closes: {symbol: [close, ...] oldest first}. Returns equal weights."""
+    spy = closes.get(regime_symbol) or []
+    spy_avg = _sma(spy, REGIME_SMA)
+    if spy_avg is None or spy[-1] <= spy_avg:
+        return {}, 'RISK_OFF' if spy_avg is not None else 'REGIME_HISTORY_SHORT'
+    chosen = sorted(s for s, c in closes.items()
+                    if s != regime_symbol and len(c) >= STOCK_SMA and c[-1] > _sma(c, STOCK_SMA))
+    if not chosen:
+        return {}, 'NO_TREND'
+    return {s: 1.0 / len(chosen) for s in chosen}, 'RISK_ON'
+
+
+def crypto_targets(closes, previous):
+    """Breakout state machine on completed daily closes; previous is a set."""
+    held = set()
+    for s, c in closes.items():
+        if len(c) < BREAKOUT_IN + 1:
+            continue
+        hi = max(c[-BREAKOUT_IN - 1:-1])
+        lo = min(c[-BREAKOUT_OUT - 1:-1])
+        if s in previous:
+            if c[-1] >= lo:
+                held.add(s)
+        elif c[-1] > hi:
+            held.add(s)
+    return ({s: 1.0 / len(held) for s in sorted(held)} if held else {}), sorted(held)
+
+
+def _apply(sleeve, prices, targets, side_bp):
+    """Mark the previous weights to today's closes, then rebalance with costs."""
+    nav = sleeve.get('nav', 1.0)
+    weights = sleeve.get('weights', {})
+    last = sleeve.get('prices', {})
+    gross = 0.0
+    for s, w in weights.items():
+        if s in prices and s in last and last[s] > 0:
+            gross += w * (prices[s] / last[s] - 1.0)
+    nav *= 1.0 + gross
+    # Weights drift with prices before the rebalance.
+    drifted = {}
+    if weights:
+        total = 1.0 + gross
+        for s, w in weights.items():
+            r = prices[s] / last[s] if s in prices and s in last and last[s] > 0 else 1.0
+            drifted[s] = w * r / total if total > 0 else 0.0
+    if targets is None:
+        targets = drifted
+    turnover = sum(abs(targets.get(s, 0.0) - drifted.get(s, 0.0))
+                   for s in set(targets) | set(drifted))
+    nav *= 1.0 - turnover * side_bp / 1e4
+    return {'nav': nav, 'weights': targets,
+            'prices': {s: prices[s] for s in targets if s in prices}}, gross, turnover
+
+
+def step(state, stock_day, stock_closes, crypto_day, crypto_closes):
+    """Advance each sleeve by at most one new completed session. Pure.
+
+    Stocks and SPY advance on US sessions; crypto advances on its own UTC
+    days, so weekend crypto moves are evaluated on time. Returns the new
+    state and a history row, or the unchanged state and None.
+    """
+    state = json.loads(json.dumps(state)) if state else {}
+    new_stock = bool(stock_day) and bool(stock_closes) and state.get('stock_day') != stock_day
+    new_crypto = bool(crypto_day) and bool(crypto_closes) and state.get('crypto_day') != crypto_day
+    if not (new_stock or new_crypto):
+        return state, None
+    s_turn = c_turn = 0.0
+    rebalance = False
+    if new_stock:
+        prices = {s: c[-1] for s, c in stock_closes.items() if c}
+        iso = datetime.strptime(stock_day, '%Y-%m-%d').isocalendar()
+        week = f'{iso[0]}-{iso[1]:02d}'
+        rebalance = state.get('stock_week') != week
+        targets, regime = stock_targets(stock_closes)
+        stock, _, s_turn = _apply(state.get('stock', {}), prices,
+                                  targets if rebalance else None, STOCK_SIDE_BP)
+        if rebalance:
+            state['stock_week'] = week
+            state['stock_regime'] = regime
+        spy = prices.get('SPY')
+        ref = state.get('spy_reference') or ({'nav': 1.0, 'price': spy} if spy else None)
+        if ref and spy and ref.get('price'):
+            ref = {'nav': ref['nav'] * spy / ref['price'], 'price': spy}
+        state.update(stock=stock, spy_reference=ref, stock_day=stock_day)
+    if new_crypto:
+        cprices = {s: c[-1] for s, c in crypto_closes.items() if c}
+        held_before = set(state.get('crypto', {}).get('weights', {}))
+        ctargets, held = crypto_targets(crypto_closes, held_before)
+        crypto, _, c_turn = _apply(state.get('crypto', {}), cprices, ctargets, CRYPTO_SIDE_BP)
+        state.update(crypto=crypto, crypto_day=crypto_day, crypto_held=held)
+    stock = state.get('stock', {})
+    crypto = state.get('crypto', {})
+    ref = state.get('spy_reference')
+    row = {'stock_day': state.get('stock_day'), 'crypto_day': state.get('crypto_day'),
+           'stock_nav': round(stock.get('nav', 1.0), 6), 'crypto_nav': round(crypto.get('nav', 1.0), 6),
+           'spy_hold_nav': round(ref['nav'], 6) if ref else None,
+           'stock_positions': len(stock.get('weights', {})),
+           'crypto_positions': len(crypto.get('weights', {})),
+           'stock_regime': state.get('stock_regime'), 'stock_rebalanced': rebalance,
+           'stock_turnover': round(s_turn, 4), 'crypto_turnover': round(c_turn, 4)}
+    history = (state.get('history') or [])[-(HISTORY_LIMIT - 1):] + [row]
+    state.update(schema=SCHEMA, history=history, order_authority=False, auto_promotion=False)
+    return state, row
+
+
+def read_state(root):
+    path = Path(root) / STATE_FILE
+    try:
+        if path.stat().st_size > 2 * 1024 * 1024:
+            return {}
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) and data.get('schema') == SCHEMA else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(root, state):
+    path = Path(root) / STATE_FILE
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(state, separators=(',', ':')), encoding='utf-8')
+    os.replace(tmp, path)
+
+
+def universe(root):
+    """Read-only stock list from the persisted control state, else the seed."""
+    for path in (Path(root) / 'control.json', Path(__file__).with_name('control.json')):
+        try:
+            symbols = json.loads(path.read_text(encoding='utf-8')).get('symbols')
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(symbols, list):
+            clean = [s for s in symbols if isinstance(s, str) and _SYMBOL.fullmatch(s) and '/' not in s]
+            if clean:
+                return sorted(set(clean[:MAX_STOCKS]) | {'SPY'})
+    return ['SPY']
+
+
+def summary(state):
+    hist = state.get('history') or []
+    if not hist:
+        return {'days': 0}
+    last = hist[-1]
+    return {'days': len(hist), 'since': hist[0].get('stock_day') or hist[0].get('crypto_day'),
+            'stock_day': last.get('stock_day'), 'crypto_day': last.get('crypto_day'),
+            'stock_return_pct': round((last['stock_nav'] - 1) * 100, 3),
+            'crypto_return_pct': round((last['crypto_nav'] - 1) * 100, 3),
+            'spy_hold_return_pct': round((last['spy_hold_nav'] - 1) * 100, 3) if last.get('spy_hold_nav') else None,
+            'stock_positions': last['stock_positions'], 'crypto_positions': last['crypto_positions'],
+            'stock_regime': last.get('stock_regime')}
+
+
+def _completed_closes(bars, last_day):
+    """Only daily bars dated on or before last_day (a completed session)."""
+    out = {}
+    for s, rows in (bars or {}).items():
+        series = []
+        for b in rows or []:
+            t, c = b.get('t'), b.get('c')
+            if isinstance(t, str) and t[:10] <= last_day and isinstance(c, (int, float)) and c > 0 and math.isfinite(c):
+                series.append((t[:10], float(c)))
+        series.sort()
+        if series:
+            out[s] = series
+    return out
+
+
+def tick(root, now=None, *, paper=False, fetch=None):
+    """At most one evaluation per UTC day after the US close. Never orders."""
+    def report(state, **kw):
+        return {'schema': SCHEMA, 'state': state, 'order_authority': False,
+                'auto_promotion': False, **kw}
+    if paper is not True:
+        return report('PAPER_REQUIRED')
+    now = time.time() if now is None else now
+    stamp = datetime.fromtimestamp(now, UTC)
+    today = stamp.strftime('%Y-%m-%d')
+    state = read_state(root)
+    if stamp.hour < DUE_HOUR_UTC or state.get('evaluated_utc_day') == today:
+        return report('NOT_DUE', **summary(state))
+    if fetch is None:
+        return report('NO_DATA_SOURCE')
+    start = datetime.fromtimestamp(now - LOOKBACK_DAYS * 86400, UTC).strftime('%Y-%m-%dT00:00:00Z')
+    yesterday = datetime.fromtimestamp(now - 86400, UTC).strftime('%Y-%m-%d')
+    # After 22 UTC today's US session has closed; today's UTC crypto day has not.
+    stocks = _completed_closes(fetch('stocks', universe(root), start), today)
+    crypto = _completed_closes(fetch('crypto', list(CRYPTO), start), yesterday)
+    if not stocks.get('SPY') and not crypto:
+        return report('DATA_UNAVAILABLE', **summary(state))
+    day = stocks['SPY'][-1][0] if stocks.get('SPY') else None
+    # Use only symbols that have a close on the same latest session.
+    sc = {s: [c for _, c in v] for s, v in stocks.items() if v[-1][0] == day} if day else {}
+    cday = max((v[-1][0] for v in crypto.values()), default=None)
+    cc = {s: [c for _, c in v] for s, v in crypto.items() if v[-1][0] == cday}
+    state, row = step(state, day, sc, cday, cc)
+    state['evaluated_utc_day'] = today
+    write_state(root, state)
+    return report('EVALUATED' if row else 'SESSION_ALREADY_RECORDED', **summary(state))
+
+
+def alpaca_daily_fetch(cfg):
+    """Bounded daily-bar reader using the bot's existing Alpaca budget."""
+    from trading_bot import AlpacaRest
+
+    def fetch(kind, symbols, start):
+        if (cfg.paper is not True or cfg.trading_base.rstrip('/') != 'https://paper-api.alpaca.markets'
+                or cfg.data_base.rstrip('/') != 'https://data.alpaca.markets'):
+            raise ValueError('paper_required')
+        if kind not in ('stocks', 'crypto'):
+            raise ValueError('kind')
+        if kind == 'stocks':
+            url = 'https://data.alpaca.markets/v2/stocks/bars'
+            base = {'timeframe': '1Day', 'start': start, 'feed': 'iex', 'adjustment': 'all', 'limit': 10000}
+        else:
+            url = 'https://data.alpaca.markets/v1beta3/crypto/us/bars'
+            base = {'timeframe': '1Day', 'start': start, 'limit': 10000}
+        out = {}
+        api = AlpacaRest(cfg)
+        try:
+            for i in range(0, len(symbols), 40):
+                token = None
+                for _ in range(4):  # bounded pagination
+                    params = dict(base, symbols=','.join(symbols[i:i + 40]))
+                    if token:
+                        params['page_token'] = token
+                    data = api._req('GET', url, params=params, timeout=(3, 10), budget_reserve=20) or {}
+                    for s, rows in (data.get('bars') or {}).items():
+                        out.setdefault(s, []).extend(rows if isinstance(rows, list) else [])
+                    token = data.get('next_page_token')
+                    if not token:
+                        break
+        finally:
+            api.s.close()
+        return out
+    return fetch
