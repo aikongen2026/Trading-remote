@@ -11,6 +11,7 @@ import json
 import os
 import math
 import re
+import secrets
 import sqlite3
 import shutil
 import subprocess
@@ -32,7 +33,10 @@ MAX_UPLOAD_BYTES = 80 * 1024 * 1024
 
 
 class RcloneBackup:
-    def __init__(self, state_dir):
+    def __init__(self, state_dir, *, pairing_only=False):
+        # Production uses this transport for a bounded connection proof only.
+        # The existing encrypted relay remains the automatic archive path.
+        self.pairing_only = pairing_only
         self.state = Path(state_dir)
         self.path = self.state / "onedrive-rclone.conf"
         self.health_path = self.state / "onedrive_rclone_health.json"
@@ -61,6 +65,8 @@ class RcloneBackup:
     def status(self):
         return {
             "connected": self.connected(),
+            "pairing_verified_utc": self.health.get("pairing_verified_utc"),
+            "automatic_backup_enabled": not self.pairing_only,
             "server_ready": bool(self.binary and self.drive_id),
             "destination": self.folder,
             "last_success_utc": self.health.get("last_success_utc"),
@@ -135,7 +141,25 @@ class RcloneBackup:
                 probe = Path(folder) / "rclone.conf"
                 probe.write_text(config_content, encoding="utf-8")
                 os.chmod(probe, 0o600)
-                self._run(probe, ["lsf", REMOTE + self.folder], timeout=90)
+                self._run(probe, ["lsf", REMOTE + self.folder],
+                          timeout=20 if self.pairing_only else 90)
+                if self.pairing_only:
+                    # Only this tiny, non-sensitive file crosses the network.
+                    # The config is outside the transfer directory. No existing
+                    # file is replaced and no remote or local history is removed.
+                    nonce = secrets.token_hex(16)
+                    check_dir = Path(folder) / "pair-test"
+                    check_dir.mkdir()
+                    sample = check_dir / ("Tradingbot-pair-" + nonce + ".txt")
+                    sample.write_bytes(b"Tradingbot OneDrive connection probe v1.\n" +
+                                       nonce.encode("ascii") + b"\n")
+                    destination = REMOTE + self.folder + "/Render-test"
+                    self._reserve_transfer(sample.stat().st_size)
+                    self._run(probe, ["copyto", str(sample), destination + "/" + sample.name,
+                                      "--immutable"], timeout=20)
+                    self._run(probe, ["check", str(check_dir), destination,
+                                      "--include", "/" + sample.name, "--one-way",
+                                      "--download", "--checkers", "1"], timeout=20)
                 # rclone may rotate the token during the probe; preserve its
                 # rewritten config, not the outdated initial token.
                 verified_config = probe.read_bytes()
@@ -154,10 +178,15 @@ class RcloneBackup:
                     if os.path.exists(temporary):
                         os.unlink(temporary)
                 os.chmod(self.path, 0o600)
-            self.health.update(last_error="", last_success_utc=None,
-                               connected_utc=datetime.now(timezone.utc).isoformat())
+            verified_at = datetime.now(timezone.utc).isoformat()
+            self.health.update(last_error="", connected_utc=verified_at)
+            if self.pairing_only:
+                self.health["pairing_verified_utc"] = verified_at
+            else:
+                self.health["last_success_utc"] = None
             self._save_health()
-            self.wake.set()
+            if not self.pairing_only:
+                self.wake.set()
 
     def _verified_upload(self, local, remote_path):
         local = Path(local)
@@ -236,6 +265,8 @@ class RcloneBackup:
             return digest.hexdigest()
 
     def offload_archives(self):
+        if self.pairing_only:
+            return False
         if not self.connected() or os.getenv('ALPACA_PAPER','true').lower() not in ('true','1','yes','on'):
             return False
         with self.lock:
@@ -298,6 +329,8 @@ class RcloneBackup:
                 return False
 
     def backup_once(self):
+        if self.pairing_only:
+            return False
         if os.getenv("ALPACA_PAPER", "true").lower() not in ("1", "true", "yes", "on"):
             self.health["last_error"] = "PAPER_ONLY_REQUIRED"
             self._save_health()
@@ -361,7 +394,7 @@ class RcloneBackup:
 
     def _scheduled_attempt(self):
         """Return True only if a scheduled backup actually passed admission."""
-        if not self.connected():
+        if self.pairing_only or not self.connected():
             return False
         from memory_runtime import HEAVY_WORK_LOCK, export_memory_status
         if not HEAVY_WORK_LOCK.acquire(blocking=False):
@@ -388,6 +421,8 @@ class RcloneBackup:
             HEAVY_WORK_LOCK.release()
 
     def start(self):
+        if self.pairing_only:
+            return
         if self.thread and self.thread.is_alive():
             return
         def worker():

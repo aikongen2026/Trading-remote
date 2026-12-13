@@ -47,6 +47,75 @@ class RcloneOnedriveTests(unittest.TestCase):
         self.assertEqual(seen[0], ["lsf", "tradingbot:AI/TR bots/Lagring"])
         self.assertEqual(self.worker.status()["destination"], "AI/TR bots/Lagring")
 
+    def test_connection_only_pair_checks_exact_remote_bytes_without_backup(self):
+        self.worker = RcloneBackup(self.root, pairing_only=True)
+        self.worker.binary = "fake-rclone"
+        remote = {}
+        original = self.root / "learning_v3.sqlite"
+        original.write_bytes(b"original history")
+        snapshots = self.root / "evidence_snapshots"
+        snapshots.mkdir()
+        for i in range(4):
+            (snapshots / f"learning_v3.sqlite.{i}.gz").write_bytes(b"retain")
+
+        def transport(config, args, timeout=120):
+            self.assertFalse(self.worker.path.exists())
+            if args[0] == "lsf":
+                self.assertEqual(args[1], "tradingbot:AI/TR bots/Lagring")
+            elif args[0] == "copyto":
+                self.assertTrue(args[2].startswith(
+                    "tradingbot:AI/TR bots/Lagring/Render-test/Tradingbot-pair-"))
+                self.assertIn("--immutable", args)
+                remote[args[2]] = Path(args[1]).read_bytes()
+                self.assertLess(len(remote[args[2]]), 256)
+            elif args[0] == "check":
+                name = args[args.index("--include")+1].lstrip("/")
+                self.assertIn("--download", args)
+                self.assertEqual((Path(args[1])/name).read_bytes(),
+                                 remote[args[2]+"/"+name])
+            else:
+                self.fail("Unexpected transport operation")
+            return b""
+
+        self.worker._run = transport
+        self.worker.connect({"access_token":"a"*25, "refresh_token":"b"*25,
+                             "expiry":"2026-11-16T00:00:00Z"})
+        self.assertTrue(self.worker.connected())
+        self.assertEqual(len(remote), 1)
+        self.assertTrue(self.worker.status()["pairing_verified_utc"])
+        self.assertFalse(self.worker.status()["automatic_backup_enabled"])
+        with patch.object(self.worker, "_run",
+                          side_effect=AssertionError("Unexpected legacy transfer")), \
+                patch("onedrive_rclone.threading.Thread") as thread:
+            self.worker.start()
+            self.assertFalse(self.worker.backup_once())
+            self.assertFalse(self.worker.offload_archives())
+            self.assertFalse(self.worker._scheduled_attempt())
+            thread.assert_not_called()
+        self.assertIsNone(self.worker.thread)
+        self.assertEqual(original.read_bytes(), b"original history")
+        self.assertEqual(len(list(snapshots.glob("*.gz"))), 4)
+
+    def test_connection_only_does_not_commit_config_after_failed_write_or_readback(self):
+        for failing_stage in ("copyto", "check"):
+            with self.subTest(failing_stage=failing_stage):
+                self.worker = RcloneBackup(self.root, pairing_only=True)
+                self.worker.binary = "fake-rclone"
+
+                def transport(config, args, timeout=120):
+                    if args[0] == failing_stage:
+                        raise OneDriveBackupError("ONEDRIVE_COMMAND_FAILED")
+                    return b""
+
+                self.worker._run = transport
+                with self.assertRaises(OneDriveBackupError):
+                    self.worker.connect({"access_token":"a"*25,
+                                         "refresh_token":"b"*25,
+                                         "expiry":"2026-11-16T00:00:00Z"})
+                self.assertFalse(self.worker.connected())
+                self.assertFalse(self.worker.path.exists())
+                self.assertIsNone(self.worker.status()["pairing_verified_utc"])
+
     def test_rclone_is_the_selected_provider_without_entra_registration(self):
         self.assertEqual(self.worker.folder, "AI/TR bots/Lagring")
         self.assertFalse(self.worker.connected())

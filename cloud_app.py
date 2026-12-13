@@ -81,7 +81,7 @@ SAXO_SIM = SaxoSimEngine(trading_bot.STATE_DIR)
 register_saxo_oauth(app, SAXO_SIM)
 ONEDRIVE_BACKUP = OneDriveBackup(trading_bot.STATE_DIR)
 register_onedrive_oauth(app, ONEDRIVE_BACKUP)
-RCLONE_BACKUP = RcloneBackup(trading_bot.STATE_DIR)
+RCLONE_BACKUP = RcloneBackup(trading_bot.STATE_DIR, pairing_only=True)
 GOOGLE_BACKUP = GoogleDriveBackup(trading_bot.STATE_DIR)
 
 def report_storage_status():
@@ -504,8 +504,8 @@ def main() -> None:
     threading.Thread(target=ai_training_scheduler, name="paper-ai-training", daemon=True).start()
     threading.Thread(target=research_worker, name="paper-research-scheduler", daemon=True).start()
     backup.start()
-    # Custom Entra/Graph backup intentionally disabled: owner chose rclone.
-    # No unnecessary Graph polling thread or duplicate heavy backup jobs.
+    # OneDrive pairing does not start a second archival worker. Preserve
+    # the existing encrypted GitHub relay and every local historical copy.
     RCLONE_BACKUP.start()
     GOOGLE_BACKUP.start()
     threading.Thread(target=watchdog, name="engine-watchdog", daemon=True).start()
