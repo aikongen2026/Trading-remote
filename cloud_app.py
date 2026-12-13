@@ -423,6 +423,7 @@ def ai_training_scheduler():
     from ai_training_worker import tick
     import json
     last_reported=None
+    trend_reported=None
     while not STOP_EVENT.wait(15):
         try:
             cfg=trading_bot.load_cfg()
@@ -434,6 +435,16 @@ def ai_training_scheduler():
                     print('TRADING_V7_FORWARD_SHADOW '+json.dumps(shadow,sort_keys=True),flush=True)
                 except Exception as exc:
                     print('TRADING_V7_FORWARD_SHADOW_ERROR '+type(exc).__name__,flush=True)
+                try:
+                    # Longer-horizon trend shadow: virtual results only, never orders.
+                    import trend_shadow
+                    trend=trend_shadow.tick(trading_bot.STATE_DIR,paper=True,
+                                            fetch=trend_shadow.alpaca_daily_fetch(cfg))
+                    if trend.get('state')!='NOT_DUE' or trend_reported is None:
+                        print('TREND_SHADOW '+json.dumps(trend,sort_keys=True),flush=True)
+                    trend_reported=trend.get('state')
+                except Exception as exc:
+                    print('TREND_SHADOW_ERROR '+type(exc).__name__,flush=True)
                 event=tick(trading_bot.STATE_DIR,history_fetch=lambda feed,symbol,at,n:
                     fetch_alpaca_window(cfg,feed,symbol,at,n))
                 signature=(event.get('state'),event.get('model_id'),event.get('next_due_epoch'),

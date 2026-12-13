@@ -1,0 +1,165 @@
+import json
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+
+import trend_shadow as ts
+
+
+def epoch(text):
+    return datetime.strptime(text, '%Y-%m-%d %H:%M').replace(tzinfo=UTC).timestamp()
+
+
+def series(n, start=100.0, step=1.0):
+    return [start + i * step for i in range(n)]
+
+
+class TargetTests(unittest.TestCase):
+    def test_risk_on_picks_names_above_average(self):
+        closes = {'SPY': series(210), 'UP': series(120), 'DOWN': series(120, 300, -1)}
+        weights, regime = ts.stock_targets(closes)
+        self.assertEqual(regime, 'RISK_ON')
+        self.assertEqual(weights, {'UP': 1.0})
+
+    def test_risk_off_when_spy_below_long_average(self):
+        closes = {'SPY': series(210, 400, -1), 'UP': series(120)}
+        self.assertEqual(ts.stock_targets(closes), ({}, 'RISK_OFF'))
+
+    def test_short_regime_history_holds_nothing(self):
+        self.assertEqual(ts.stock_targets({'SPY': series(50), 'UP': series(120)}),
+                         ({}, 'REGIME_HISTORY_SHORT'))
+
+    def test_breakout_enters_on_new_high_and_exits_on_low(self):
+        flat = [100.0] * 25
+        weights, held = ts.crypto_targets({'BTC/USD': flat + [101.0]}, set())
+        self.assertEqual(held, ['BTC/USD'])
+        self.assertEqual(weights, {'BTC/USD': 1.0})
+        # Held and still above the 10-day low: stays in.
+        self.assertEqual(ts.crypto_targets({'BTC/USD': flat + [100.0]}, {'BTC/USD'})[1], ['BTC/USD'])
+        # Not held and no breakout: stays out.
+        self.assertEqual(ts.crypto_targets({'BTC/USD': flat + [100.0]}, set())[1], [])
+        # Close below the 10-day low exits.
+        self.assertEqual(ts.crypto_targets({'BTC/USD': flat + [99.0]}, {'BTC/USD'})[1], [])
+
+
+class NavTests(unittest.TestCase):
+    def test_costs_and_marking(self):
+        sleeve, gross, turnover = ts._apply({}, {'A': 10.0}, {'A': 1.0}, 5.0)
+        self.assertAlmostEqual(turnover, 1.0)
+        self.assertAlmostEqual(sleeve['nav'], 1 - 5e-4)
+        sleeve, gross, turnover = ts._apply(sleeve, {'A': 11.0}, None, 5.0)
+        self.assertAlmostEqual(gross, 0.1)
+        self.assertAlmostEqual(turnover, 0.0)
+        self.assertAlmostEqual(sleeve['nav'], (1 - 5e-4) * 1.1)
+        sleeve, _, turnover = ts._apply(sleeve, {'A': 11.0}, {}, 5.0)
+        self.assertAlmostEqual(turnover, 1.0)
+        self.assertAlmostEqual(sleeve['nav'], (1 - 5e-4) * 1.1 * (1 - 5e-4))
+
+    def test_drift_counts_in_rebalance_turnover(self):
+        sleeve, _, _ = ts._apply({}, {'A': 10.0, 'B': 10.0}, {'A': 0.5, 'B': 0.5}, 0.0)
+        sleeve, _, turnover = ts._apply(sleeve, {'A': 20.0, 'B': 10.0}, {'A': 0.5, 'B': 0.5}, 0.0)
+        # Drifted to 2/3 and 1/3, so 1/6 + 1/6 is traded back.
+        self.assertAlmostEqual(turnover, 1 / 3)
+
+
+class StepTests(unittest.TestCase):
+    def setUp(self):
+        self.stocks = {'SPY': series(210), 'UP': series(120)}
+        self.crypto = {'BTC/USD': [100.0] * 25 + [101.0]}
+
+    def test_step_is_idempotent_per_day_and_has_no_authority(self):
+        state, row = ts.step({}, '2026-12-11', self.stocks, '2026-12-12', self.crypto)
+        self.assertIsNotNone(row)
+        self.assertIs(state['order_authority'], False)
+        self.assertIs(state['auto_promotion'], False)
+        self.assertEqual(row['stock_positions'], 1)
+        self.assertEqual(row['crypto_positions'], 1)
+        again, none = ts.step(state, '2026-12-11', self.stocks, '2026-12-12', self.crypto)
+        self.assertIsNone(none)
+        self.assertEqual(again['history'], state['history'])
+
+    def test_crypto_advances_on_weekend_without_stock_session(self):
+        state, _ = ts.step({}, '2026-12-11', self.stocks, '2026-12-11', self.crypto)
+        moved = dict(self.crypto, **{'BTC/USD': self.crypto['BTC/USD'] + [110.0]})
+        state, row = ts.step(state, '2026-12-11', self.stocks, '2026-12-12', moved)
+        self.assertIsNotNone(row)
+        self.assertFalse(row['stock_rebalanced'])
+        self.assertGreater(row['crypto_nav'], 1.05)
+
+    def test_stocks_rebalance_once_per_week(self):
+        state, row = ts.step({}, '2026-12-07', self.stocks, None, {})
+        self.assertTrue(row['stock_rebalanced'])
+        state, row = ts.step(state, '2026-12-08', self.stocks, None, {})
+        self.assertFalse(row['stock_rebalanced'])
+        state, row = ts.step(state, '2026-12-14', self.stocks, None, {})
+        self.assertTrue(row['stock_rebalanced'])
+
+    def test_history_is_bounded(self):
+        state = {'history': [{'stock_day': 'x'}] * ts.HISTORY_LIMIT}
+        state, _ = ts.step(state, '2026-12-11', self.stocks, None, {})
+        self.assertEqual(len(state['history']), ts.HISTORY_LIMIT)
+
+
+def bars(symbol_days):
+    out = {}
+    for s, (days, closes) in symbol_days.items():
+        out[s] = [{'t': d + ('T00:00:00Z' if '/' in s else 'T05:00:00Z'), 'c': c}
+                  for d, c in zip(days, closes)]
+    return out
+
+
+class TickTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+        (self.root / 'control.json').write_text(json.dumps({'symbols': ['UP', 'BTC/USD', 'bad sym']}))
+        self.calls = []
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def fetch(self, kind, symbols, start):
+        self.calls.append((kind, tuple(symbols)))
+        if kind == 'stocks':
+            days = ['2026-12-10', '2026-12-11', '2026-12-12']
+            return bars({'SPY': (days, [500, 501, 502]), 'UP': (days, [10, 11, 12])})
+        days = ['2026-12-11', '2026-12-12', '2026-12-13']
+        return bars({'BTC/USD': (days, [1, 2, 3])})
+
+    def test_paper_is_required(self):
+        result = ts.tick(self.root, epoch('2026-12-12 23:00'), paper=False, fetch=self.fetch)
+        self.assertEqual(result['state'], 'PAPER_REQUIRED')
+        self.assertEqual(self.calls, [])
+
+    def test_not_due_before_hour(self):
+        result = ts.tick(self.root, epoch('2026-12-13 21:59'), paper=True, fetch=self.fetch)
+        self.assertEqual(result['state'], 'NOT_DUE')
+        self.assertEqual(self.calls, [])
+
+    def test_evaluates_once_per_day_using_completed_bars_only(self):
+        result = ts.tick(self.root, epoch('2026-12-12 22:30'), paper=True, fetch=self.fetch)
+        self.assertEqual(result['state'], 'EVALUATED')
+        self.assertIs(result['order_authority'], False)
+        state = ts.read_state(self.root)
+        # Today's US session is complete after 22 UTC; today's crypto day is not.
+        self.assertEqual(state['stock_day'], '2026-12-12')
+        self.assertEqual(state['crypto_day'], '2026-12-11')
+        self.assertEqual(self.calls[0], ('stocks', ('SPY', 'UP')))
+        again = ts.tick(self.root, epoch('2026-12-12 23:30'), paper=True, fetch=self.fetch)
+        self.assertEqual(again['state'], 'NOT_DUE')
+        self.assertEqual(len(self.calls), 2)
+
+    def test_missing_data_is_reported_and_not_marked_done(self):
+        result = ts.tick(self.root, epoch('2026-12-12 22:30'), paper=True,
+                         fetch=lambda kind, symbols, start: {})
+        self.assertEqual(result['state'], 'DATA_UNAVAILABLE')
+        self.assertEqual(ts.read_state(self.root), {})
+
+    def test_corrupt_state_starts_fresh(self):
+        (self.root / ts.STATE_FILE).write_text('{not json')
+        self.assertEqual(ts.read_state(self.root), {})
+
+
+if __name__ == '__main__':
+    unittest.main()
