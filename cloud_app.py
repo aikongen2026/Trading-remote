@@ -507,6 +507,9 @@ def ai_training_scheduler():
                         from memory_runtime import memory_snapshot
                         print(status_snapshot.line(trading_bot.STATE_DIR,memory=memory_snapshot()),flush=True)
                         snapshot_at=time.monotonic()
+                    weekly=status_snapshot.weekly_line(trading_bot.STATE_DIR)
+                    if weekly:
+                        print(weekly,flush=True)
                     if time.monotonic()-fee_summary_at>=3600:
                         print(status_snapshot.fee_line(trading_bot.STATE_DIR),flush=True)
                         fee_summary_at=time.monotonic()
