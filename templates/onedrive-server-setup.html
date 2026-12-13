@@ -25,6 +25,7 @@ button:disabled{opacity:.5;cursor:wait}p,li{max-width:75ch}code{background:#0615
 <li>Avbryt den gamle Microsoft-forespørselen, som ba om for store rettigheter.</li>
 <li>Kjør denne kommandoen der rclone og nettleseren kan fullføre den samme OAuth-flyten:
 <pre><code>rclone authorize "onedrive" --onedrive-access-scopes "Files.ReadWrite offline_access" --onedrive-disable-site-permission</code></pre></li>
+<li class="small">I et allerede godkjent Windows-miljø heter den samme kommandoen <code>rclone.exe authorize</code> med identiske argumenter. Dette er bare et alternativ; den eksisterende krypterte arkivjobben kan kjøre uten at Windows-PC-en må være på.</li>
 <li>Kontroller at Microsoft nå kun ber om tilgang til filer i din egen OneDrive og om å opprettholde tilgangen. Godkjenn dersom Strayes sikkerhetsregler tillater det. <strong>Hvis du fortsatt får «Godkjenning er nødvendig», avbryt; flere forsøk vil ikke hjelpe uten godkjenning fra bedriftens IT.</strong></li>
 <li>Kopier bare JSON-objektet som vises mellom «Paste the following» og «End paste» til feltet under. Ikke send det i chatten eller lagre det i OneDrive.</li>
 <li>Legg inn Tradingbot-passordet og velg <strong>Koble rclone til Render</strong>. Serveren kontrollerer riktig mappe, skriver en unik liten testfil i Render-test, leser den tilbake og lagrer først deretter fornyelsestilgangen privat.</li>
