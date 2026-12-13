@@ -19,7 +19,7 @@ SUPPLEMENTAL={'trading_ai_models_v6.json','trading_ai_prospective.json',
               'trading_ai_supervisor.json','paper_research_results.json'}
 MAX_DB=2*1024**3
 # Same narrow raw-member contract as the extended encrypted exporter.
-MAX_EXTENDED_LEARNING_DB_BYTES=3*1024**3
+MAX_EXTENDED_LEARNING_DB_BYTES=5*1024**3
 MAX_SUPPLEMENTAL=128*1024**2
 MAX_MANIFEST=1024**2
 

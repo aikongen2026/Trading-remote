@@ -35,7 +35,7 @@ MAX_EVIDENCE_DB_BYTES = 768 * 1024 * 1024
 MAX_EXPANDED_DB_BYTES = 2 * 1024**3
 # Extended encrypted learning snapshots may exceed the compressed envelope
 # limit. Bound only that raw member on the verified existing expanded mount.
-MAX_EXPANDED_LEARNING_DB_BYTES = 3 * 1024**3
+MAX_EXPANDED_LEARNING_DB_BYTES = 5 * 1024**3
 # Keep the installed legacy ZIP contract; encrypted relay has a 2 GiB
 # envelope limit. Never assume an expanded disk from a path alone.
 MAX_ARCHIVE_BYTES = (len(EVIDENCE_FILES) + len(OPTIONAL_EVIDENCE_FILES)) * MAX_EVIDENCE_DB_BYTES + 8 * 1024 * 1024
@@ -217,12 +217,13 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                     # expanding online snapshot. No persistent source deletion.
                     temporary_headroom = max(0, shutil.disk_usage(work).free - 64*1024**2 - work_reserve)
                     if expanded_learning:
-                        # For sizes above the previous boundary, reserve both
-                        # the consistent snapshot and a possible disposable
-                        # compaction copy. Keep the older admission for smaller
-                        # snapshots; the page-progress check covers growth.
+                        # For sizes above the previous boundary, keep a fifth of
+                        # the work space for the compressed ZIP. A clean rescan
+                        # after the in-place scrub avoids a second full copy; if
+                        # compaction is still required and space is short, the
+                        # build stops with EVIDENCE_COMPACTION_DISK_LOW.
                         temporary_headroom = max(min(base_db_limit, temporary_headroom),
-                                                 temporary_headroom // 2)
+                                                 (temporary_headroom * 4) // 5)
                     working_limit = min(db_limit, temporary_headroom)
                     if source_size > working_limit:
                         raise EvidenceArchiveError("EVIDENCE_SNAPSHOT_DISK_LOW")
@@ -269,51 +270,71 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                             clean = scrub_learning_copy(temp_db, lambda: pulse('credential_check', name))
                             if clean['redacted_values']:
                                 redaction_summary[name] = clean
-                        # Raw SQLite pages can retain bytes of deleted records.
-                        # VACUUM INTO rewrites *only a temporary snapshot* to
-                        # eliminate non-live remnants while retaining SQL rows.
-                        # A pattern in a LIVE SQL row must still block export.
-                        pulse("compact", name)
-                        compact = Path(work) / (name + ".compacted")
-                        required = max(64 * 1024 * 1024, temp_db.stat().st_size + 64 * 1024 * 1024) + work_reserve
-                        if shutil.disk_usage(work).free < required:
-                            raise EvidenceArchiveError("EVIDENCE_COMPACTION_DISK_LOW")
-                        interrupted = []
-                        with closing(sqlite3.connect(str(temp_db), timeout=15)) as compactor:
-                            _bound_sqlite_cache(compactor)
-                            def vacuum_watchdog():
-                                try:
-                                    pulse("compact", name)
-                                except EvidenceArchiveError as exc:
-                                    interrupted.append(exc)
-                                    return 1
-                                return 0
-                            compactor.set_progress_handler(vacuum_watchdog, 50000)
+                        # The scrub runs with secure_delete, so replaced values
+                        # are overwritten in place. If the complete raw file now
+                        # passes the same credential scan, a full disposable
+                        # VACUUM copy (another database-sized file) is not
+                        # needed. Otherwise fall back to compaction unchanged.
+                        needs_compaction = True
+                        if name == 'learning_v3.sqlite':
+                            pulse("integrity", name)
+                            with closing(sqlite3.connect(str(temp_db), timeout=15)) as check:
+                                _bound_sqlite_cache(check)
+                                if checked_integrity(check, "PRAGMA quick_check", name) != ("ok",):
+                                    raise EvidenceArchiveError("EVIDENCE_DATABASE_INVALID")
+                            _release_file_cache(temp_db)
                             try:
-                                compactor.execute("VACUUM INTO ?", (str(compact),))
-                            except sqlite3.OperationalError as sql_error:
-                                if interrupted:
-                                    raise interrupted[0] from sql_error
-                                raise EvidenceArchiveError("EVIDENCE_COMPACTION_FAILED") from sql_error
-                            finally:
-                                compactor.set_progress_handler(None, 0)
-                        pulse("integrity", name)
-                        with closing(sqlite3.connect(str(compact), timeout=15)) as check:
-                            _bound_sqlite_cache(check)
-                            if checked_integrity(check, "PRAGMA quick_check", name) != ("ok",):
-                                raise EvidenceArchiveError("EVIDENCE_COMPACTION_INVALID")
-                        _release_file_cache(compact)
-                        try:
-                            checked_scan(compact)
-                        except ValueError as actual:
-                            if str(actual) == "ARCHIVE_CREDENTIAL_PATTERN_BLOCKED":
-                                print('EVIDENCE_CREDENTIAL_DIAGNOSTIC ' + json.dumps({
-                                    'database': name, **credential_location(compact, actual)
-                                }, sort_keys=True), flush=True)
-                                raise EvidenceArchiveError("EVIDENCE_CREDENTIAL_PATTERN_BLOCKED") from actual
-                            raise
-                        os.replace(compact, temp_db)
-                        pulse("credential_check", name, temp_db.stat().st_size, temp_db.stat().st_size)
+                                checked_scan(temp_db)
+                                needs_compaction = False
+                            except ValueError as rescan:
+                                if str(rescan) != "ARCHIVE_CREDENTIAL_PATTERN_BLOCKED":
+                                    raise
+                        if needs_compaction:
+                            # Raw SQLite pages can retain bytes of deleted records.
+                            # VACUUM INTO rewrites *only a temporary snapshot* to
+                            # eliminate non-live remnants while retaining SQL rows.
+                            # A pattern in a LIVE SQL row must still block export.
+                            pulse("compact", name)
+                            compact = Path(work) / (name + ".compacted")
+                            required = max(64 * 1024 * 1024, temp_db.stat().st_size + 64 * 1024 * 1024) + work_reserve
+                            if shutil.disk_usage(work).free < required:
+                                raise EvidenceArchiveError("EVIDENCE_COMPACTION_DISK_LOW")
+                            interrupted = []
+                            with closing(sqlite3.connect(str(temp_db), timeout=15)) as compactor:
+                                _bound_sqlite_cache(compactor)
+                                def vacuum_watchdog():
+                                    try:
+                                        pulse("compact", name)
+                                    except EvidenceArchiveError as exc:
+                                        interrupted.append(exc)
+                                        return 1
+                                    return 0
+                                compactor.set_progress_handler(vacuum_watchdog, 50000)
+                                try:
+                                    compactor.execute("VACUUM INTO ?", (str(compact),))
+                                except sqlite3.OperationalError as sql_error:
+                                    if interrupted:
+                                        raise interrupted[0] from sql_error
+                                    raise EvidenceArchiveError("EVIDENCE_COMPACTION_FAILED") from sql_error
+                                finally:
+                                    compactor.set_progress_handler(None, 0)
+                            pulse("integrity", name)
+                            with closing(sqlite3.connect(str(compact), timeout=15)) as check:
+                                _bound_sqlite_cache(check)
+                                if checked_integrity(check, "PRAGMA quick_check", name) != ("ok",):
+                                    raise EvidenceArchiveError("EVIDENCE_COMPACTION_INVALID")
+                            _release_file_cache(compact)
+                            try:
+                                checked_scan(compact)
+                            except ValueError as actual:
+                                if str(actual) == "ARCHIVE_CREDENTIAL_PATTERN_BLOCKED":
+                                    print('EVIDENCE_CREDENTIAL_DIAGNOSTIC ' + json.dumps({
+                                        'database': name, **credential_location(compact, actual)
+                                    }, sort_keys=True), flush=True)
+                                    raise EvidenceArchiveError("EVIDENCE_CREDENTIAL_PATTERN_BLOCKED") from actual
+                                raise
+                            os.replace(compact, temp_db)
+                            pulse("credential_check", name, temp_db.stat().st_size, temp_db.stat().st_size)
                     pulse("hashing", name)
                     digest, size = _file_hash(temp_db, on_progress=lambda done: pulse(
                         "hashing", name, done, temp_db.stat().st_size))
