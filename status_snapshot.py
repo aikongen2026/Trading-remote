@@ -77,6 +77,8 @@ def fill_fee_summary(state_dir, now=None, days=FEE_WINDOW_DAYS):
         return {'state': 'NO_ARCHIVE'}
     since = datetime.fromtimestamp(now - days * 86400).astimezone().isoformat()
     per = {}
+    crypto_days = {}
+    unscoped = []
     try:
         with closing(sqlite3.connect('file:' + path.as_posix() + '?mode=ro', uri=True, timeout=5)) as db:
             types = {}
@@ -101,7 +103,14 @@ def fill_fee_summary(state_dir, now=None, days=FEE_WINDOW_DAYS):
                         continue
                 except ValueError:
                     continue
-                sym = str(a.get('symbol') or '?').upper().replace('/', '')
+                raw_sym = str(a.get('symbol') or '')
+                sym = raw_sym.upper().replace('/', '') or '?'
+                if kind == 'FILL' and '/' in raw_sym:
+                    crypto_days.setdefault(stamp[:10], set()).add(sym)
+                if kind in FEE_TYPES and sym == '?':
+                    # Cash-only crypto fee rows carry no symbol or order id.
+                    unscoped.append(a)
+                    continue
                 row = per.setdefault(sym, {'fills': 0, 'notional': 0.0, 'fee_usd': 0.0, 'limit_fills': 0,
                                            'market_fills': 0})
                 if kind == 'FILL':
@@ -119,6 +128,17 @@ def fill_fee_summary(state_dir, now=None, days=FEE_WINDOW_DAYS):
                     row['fee_usd'] += qty * price if qty and price else amount
     except sqlite3.Error as exc:
         return {'state': 'ARCHIVE_ERROR', 'error': type(exc).__name__}
+    # A symbol-less fee goes to the only crypto symbol filled that day; if
+    # there were several or none, it is shown as an unattributed crypto fee.
+    for a in unscoped:
+        stamp = str(a.get('transaction_time') or a.get('date') or a.get('created_at') or '')
+        day_syms = crypto_days.get(stamp[:10]) or set()
+        sym = next(iter(day_syms)) if len(day_syms) == 1 else 'CRYPTO_UNATTRIBUTED'
+        row = per.setdefault(sym, {'fills': 0, 'notional': 0.0, 'fee_usd': 0.0, 'limit_fills': 0,
+                                   'market_fills': 0})
+        qty = abs(_num(a.get('qty'), 12) or 0)
+        price = _num(a.get('price'), 12)
+        row['fee_usd'] += qty * price if qty and price else abs(_num(a.get('net_amount'), 6) or 0)
     out = {}
     for sym, row in per.items():
         if not row['fills'] and not row['fee_usd']:

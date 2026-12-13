@@ -92,6 +92,33 @@ class FillFeeSummaryTests(unittest.TestCase):
         self.assertEqual(btc['fee_bps'], 10.0)
         self.assertNotIn('AAPL', out['symbols'])  # outside the 7-day window
 
+    def test_symbol_less_crypto_fee_is_attributed(self):
+        import sqlite3
+        from datetime import datetime
+        with tempfile.TemporaryDirectory() as d:
+            db = sqlite3.connect(Path(d) / 'broker_history.sqlite')
+            db.execute('CREATE TABLE orders(id TEXT PRIMARY KEY,payload TEXT)')
+            db.execute('CREATE TABLE activities(id TEXT PRIMARY KEY,payload TEXT)')
+            rows = [
+                {'activity_type': 'FILL', 'symbol': 'ETH/USD', 'qty': '1', 'price': '3000',
+                 'transaction_time': '2026-12-12T10:00:00Z'},
+                {'activity_type': 'CFEE', 'net_amount': '-0.25', 'date': '2026-12-12'},
+                {'activity_type': 'FILL', 'symbol': 'BTC/USD', 'qty': '0.01', 'price': '50000',
+                 'transaction_time': '2026-12-11T10:00:00Z'},
+                {'activity_type': 'FILL', 'symbol': 'SOL/USD', 'qty': '1', 'price': '200',
+                 'transaction_time': '2026-12-11T11:00:00Z'},
+                {'activity_type': 'CFEE', 'net_amount': '-0.11', 'date': '2026-12-11'},
+            ]
+            for i, r in enumerate(rows):
+                db.execute('INSERT INTO activities VALUES(?,?)', (str(i), json.dumps(r)))
+            db.commit()
+            db.close()
+            out = ss.fill_fee_summary(d, datetime(2026, 12, 13, 12, tzinfo=UTC).timestamp())
+        self.assertNotIn('?', out['symbols'])
+        self.assertEqual(out['symbols']['ETHUSD']['fee_usd'], 0.25)
+        self.assertEqual(out['symbols']['CRYPTO_UNATTRIBUTED']['fee_usd'], 0.11)
+        self.assertEqual(out['total_fee_usd'], 0.36)
+
     def test_missing_archive(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(ss.fill_fee_summary(d)['state'], 'NO_ARCHIVE')
