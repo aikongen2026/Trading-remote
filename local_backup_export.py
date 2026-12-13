@@ -29,6 +29,9 @@ OPTIONAL_EVIDENCE_FILES = ('market_discovery.sqlite',)
 EXTENDED_EVIDENCE_FILES = ('research_archive.sqlite',)
 MAX_EVIDENCE_DB_BYTES = 768 * 1024 * 1024
 MAX_EXPANDED_DB_BYTES = 2 * 1024**3
+# Extended encrypted learning snapshots may exceed the compressed envelope
+# limit. Bound only that raw member on the verified existing expanded mount.
+MAX_EXPANDED_LEARNING_DB_BYTES = 3 * 1024**3
 # Keep the installed legacy ZIP contract; encrypted relay has a 2 GiB
 # envelope limit. Never assume an expanded disk from a path alone.
 MAX_ARCHIVE_BYTES = (len(EVIDENCE_FILES) + len(OPTIONAL_EVIDENCE_FILES)) * MAX_EVIDENCE_DB_BYTES + 8 * 1024 * 1024
@@ -121,7 +124,7 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
     if os.getenv("ALPACA_PAPER", "true").lower() not in ("true", "1", "yes", "on"):
         raise EvidenceArchiveError("PAPER_ONLY_REQUIRED")
     root = Path(state_dir)
-    db_limit=evidence_db_limit(root,extended)
+    base_db_limit=evidence_db_limit(root,extended)
     zip_limit=MAX_EXTENDED_ZIP_BYTES if extended else MAX_ARCHIVE_BYTES
     archive = tempfile.TemporaryFile(mode="w+b")
     try:
@@ -138,11 +141,22 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                     if not source.is_file():
                         raise EvidenceArchiveError("EVIDENCE_DATABASE_MISSING")
                     source_size=source.stat().st_size
+                    expanded_learning = (extended and name == 'learning_v3.sqlite'
+                                         and base_db_limit == MAX_EXPANDED_DB_BYTES)
+                    db_limit = MAX_EXPANDED_LEARNING_DB_BYTES if expanded_learning else base_db_limit
                     if source_size > db_limit:
                         raise EvidenceArchiveError("EVIDENCE_DATABASE_TOO_LARGE")
                     # Reserve actual temporary working space, including an
                     # expanding online snapshot. No persistent source deletion.
-                    working_limit=min(db_limit,max(0,shutil.disk_usage(work).free-64*1024**2))
+                    temporary_headroom = max(0, shutil.disk_usage(work).free - 64*1024**2)
+                    if expanded_learning:
+                        # For sizes above the previous boundary, reserve both
+                        # the consistent snapshot and a possible disposable
+                        # compaction copy. Keep the older admission for smaller
+                        # snapshots; the page-progress check covers growth.
+                        temporary_headroom = max(min(base_db_limit, temporary_headroom),
+                                                 temporary_headroom // 2)
+                    working_limit = min(db_limit, temporary_headroom)
                     if source_size > working_limit:
                         raise EvidenceArchiveError("EVIDENCE_SNAPSHOT_DISK_LOW")
                     temp_db = Path(work) / name
