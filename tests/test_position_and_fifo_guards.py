@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import trade_export
 from execution_guard import ExecutionGuard
@@ -250,6 +250,30 @@ class RealizedWinningTradesTests(unittest.TestCase):
             result = trade_export.realized_winning_trades(FakeApi(self.fills(), snapshots), 1)
             self.assertFalse(result["fill_matching_coverage"]["inventory_reconciled"])
 
+    def test_cutoff_must_include_first_snapshot_boundary(self):
+        start = datetime(2026, 12, 13, 1, 0, tzinfo=timezone.utc)
+        fills = [
+            fill("1", "buy", 1, 100, (start-timedelta(hours=2)).isoformat()),
+            fill("2", "sell", 1, 110, (start-timedelta(hours=1)).isoformat()),
+            fill("3", "buy", 1, 120, (start+timedelta(seconds=1)).isoformat()),
+        ]
+        snapshot = [{"symbol": "XYZ", "qty": "1", "side": "long"}]
+        with patch("trade_export._now", side_effect=[start, start+timedelta(seconds=2)]):
+            result = trade_export.realized_winning_trades(FakeApi(fills, [snapshot, snapshot]), 1)
+        self.assertFalse(result["fill_matching_coverage"]["inventory_reconciled"])
+
+    def test_quantity_adjustment_cannot_be_inferred_as_opening_short(self):
+        start = datetime.now(timezone.utc)-timedelta(hours=5)
+        t = lambda i: (start+timedelta(minutes=i)).isoformat()
+        fills = [fill("1", "buy", 1, 100, t(1), "BTC/USD"),
+                 fill("2", "sell", 1, 110, t(2), "BTC/USD"),
+                 fill("3", "buy", 1, 200, t(3), "BTC/USD"),
+                 {"id": "fee", "activity_type": "CFEE", "symbol": "BTC/USD",
+                  "qty": "-0.1", "transaction_time": t(4)},
+                 fill("4", "sell", 0.9, 220, t(5), "BTC/USD")]
+        result = trade_export.realized_winning_trades(FakeApi(fills, [[], []]), 1)
+        self.assertFalse(result["fill_matching_coverage"]["inventory_reconciled"])
+        self.assertEqual(result["fill_matching_coverage"]["short_cover_qty_by_symbol"], {})
 
 
 class BrokerPositionBoundaryTests(unittest.TestCase):
