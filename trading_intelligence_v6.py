@@ -32,6 +32,7 @@ TECHNICAL_FEATURES=('technical','mtf','relative','spread_bps','estimated_cost_bp
 # Crypto relative strength is currently a constant zero. Do not require that
 # field or unrelated external news features for a separate technical cohort.
 CRYPTO_TECHNICAL_FEATURES=('technical','mtf','spread_bps','estimated_cost_bps')
+CRYPTO_SAMPLER_TRAVERSAL='symbol_round_robin_v1'
 CRYPTO_BUCKETS=64
 CRYPTO_ROWS_PER_BUCKET=8
 CRYPTO_BUCKET_SECONDS=7200
@@ -177,7 +178,7 @@ def crypto_snapshot_rows(path,now,*,time_budget=4,memory_ok=lambda:True):
     from market_learning import UNIVERSE
     meta={'state':'UNAVAILABLE','plan':'CRYPTO_FIXED_TIME_BUCKETS_V1',
           'max_rows':CRYPTO_SAMPLE_MAX_ROWS,'rows':0,'symbols':{},'partial':False,
-          'traversal':'symbol_round_robin_v1'}
+          'traversal':CRYPTO_SAMPLER_TRAVERSAL}
     rows=[]
     deadline=time.monotonic()+time_budget
     if not memory_ok() or time_budget<=0:
