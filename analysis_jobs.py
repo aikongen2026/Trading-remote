@@ -43,7 +43,7 @@ class AnalysisJobs:
             return {'phase': 'idle'}
         job = self.job
         result = {key: job.get(key) for key in (
-            'id', 'days', 'phase', 'started_utc', 'filename', 'size_bytes',
+            'id', 'days', 'phase', 'started_utc', 'filename', 'size_bytes', 'paper',
             'sha256', 'error', 'memory_before', 'memory_after','stage','rows_processed')}
         end = job.get('finished', time.monotonic())
         result['elapsed_seconds'] = max(0, int(end - job.get('started_monotonic', end)))
@@ -137,6 +137,7 @@ class AnalysisJobs:
                     return
                 self.job.update(phase='ready', stage='READY', handle=handle, size_bytes=size,
                     sha256=digest.hexdigest(), schema=manifest.get('export_schema', ''),
+                    paper=manifest.get('paper') is True,
                     finished=time.monotonic(), memory_after=memory_snapshot())
                 handle = None  # the job owns the descriptor until download/expiry
             print('ANALYSIS_EXPORT_READY ' + json.dumps({'days': days, 'bytes': size,
