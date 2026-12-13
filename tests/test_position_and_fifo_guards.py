@@ -42,7 +42,8 @@ def both_ledgers(test, fills, positions=None):
 class PositionStateTests(unittest.TestCase):
     def test_classification(self):
         self.assertEqual(position_state(0, None), FLAT)
-        self.assertEqual(position_state(1e-12, 0), FLAT)
+        self.assertEqual(position_state(1e-12, 0), LONG_BASIS_MISSING)
+        self.assertEqual(position_state(-1e-12, 100), SHORT)
         self.assertEqual(position_state(5, 101.5), LONG)
         self.assertEqual(position_state(-10, 50), SHORT)
         self.assertEqual(position_state(5, 0), LONG_BASIS_MISSING)
@@ -110,7 +111,7 @@ class ExecutionGuardShortTests(unittest.TestCase):
         self.guard = ExecutionGuard(self.tmp.name)
 
     def test_negative_or_invalid_qty_never_reports_done_or_submits(self):
-        for qty in (-5.0, float("nan"), float("-inf")):
+        for qty in (-5.0, float("nan"), float("-inf"), None, "", False, True):
             with self.subTest(qty=qty):
                 self.guard.start_exit("STOCK", "XYZ", 5, "STOP")
                 api = MagicMock()
@@ -248,6 +249,42 @@ class RealizedWinningTradesTests(unittest.TestCase):
         for snapshots in (moved, [RuntimeError("down"), []]):
             result = trade_export.realized_winning_trades(FakeApi(self.fills(), snapshots), 1)
             self.assertFalse(result["fill_matching_coverage"]["inventory_reconciled"])
+
+
+
+class BrokerPositionBoundaryTests(unittest.TestCase):
+    def test_invalid_position_response_is_not_a_fresh_flat_snapshot(self):
+        from trading_bot import AlpacaRest
+        from types import SimpleNamespace
+        api = object.__new__(AlpacaRest)
+        api.cfg = SimpleNamespace(trading_base="https://paper-api.alpaca.markets")
+        valid = [{"symbol": "AAPL", "qty": "1", "side": "long",
+                  "avg_entry_price": "100"}]
+        for response in (
+            None, {}, [{"symbol": "AAPL"}],
+            [{"symbol": "AAPL", "qty": None}],
+            [{"symbol": "AAPL", "qty": ""}],
+            [{"symbol": "AAPL", "qty": "nan"}],
+            [{"symbol": "AAPL", "qty": True}],
+            [{"symbol": "AAPL", "qty": "1", "side": "short"}],
+            [{"symbol": "AAPL", "qty": "-1", "side": "long"}],
+            valid + valid,
+        ):
+            with self.subTest(response=response):
+                api._req = MagicMock(return_value=response)
+                with self.assertRaises(ValueError):
+                    api.positions()
+        for response in ([], valid, [{"symbol": "XYZ", "qty": "-2", "side": "short"}]):
+            api._req = MagicMock(return_value=response)
+            self.assertEqual(api.positions(), response)
+
+    def test_invalid_fill_prevents_reconciled_inventory_claim(self):
+        rows, cov = both_ledgers(self, [
+            fill("1", "buy", 1, 100, "2026-12-01T10:00:00Z"),
+            fill("2", "sell", "bad", 110, "2026-12-01T11:00:00Z"),
+        ], positions=[])
+        self.assertFalse(cov["inventory_reconciled"])
+        self.assertEqual(cov["invalid_fill_rows"], 1)
 
 
 if __name__ == "__main__":
