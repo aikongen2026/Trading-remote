@@ -120,6 +120,63 @@ def cash_crypto_fee(row):
     return True
 
 
+def coin_crypto_fee(row):
+    """Strict observed USD-spot coin deduction; not a cash fee or fill.
+
+    Alpaca fees are charged in the received asset. Legacy CFEE rows use a
+    compact symbol, a negative quantity, a positive price, zero cash amount
+    and a creation timestamp distinct from the settlement date. Matching the
+    acquired lot is a separate, conservative step; no rate is estimated.
+    """
+    if (not isinstance(row, dict)
+            or str(row.get("activity_type") or row.get("type") or "").upper() != "CFEE"
+            or not row.get("id") or str(row.get("status") or "").lower() != "executed"
+            or str(row.get("currency") or "").upper() != "USD"
+            or str(row.get("price_currency") or "USD").upper() != "USD"
+            or str(row.get("asset_class") or "").lower() not in ("", "crypto")
+            or str(row.get("activity_sub_type") or "").strip().upper() in BASIS_EVENTS-{"CFEE"}):
+        return None
+    symbol = canonical_symbol(row.get("symbol"))
+    raw = str(row.get("symbol") or "").upper()
+    if (not symbol or not symbol.endswith("USD") or len(symbol) <= 3
+            or ("/" in raw and raw.count("/") != 1)
+            or ("/" in raw and not raw.endswith("/USD"))
+            or (str(row.get("asset_class") or "").lower() != "crypto"
+                and row.get("description") != "Coin Pair Transaction Fee (Non USD)")):
+        return None
+    qty, price, amount = (_number(row.get(key)) for key in ("qty", "price", "net_amount"))
+    stamp = _date(row.get("created_at"))
+    try:
+        day = datetime.fromisoformat(str(row.get("date"))).date()
+    except (TypeError, ValueError):
+        return None
+    if (qty is None or qty >= ZERO or price is None or price <= ZERO
+            or amount != ZERO or stamp is None
+            or day not in (stamp.date(), stamp.date() + timedelta(days=1))):
+        return None
+    if row.get("transaction_time") not in (None, ""):
+        if _date(row.get("transaction_time")) != stamp:
+            return None
+    return symbol, -qty, price, stamp
+
+
+def _confirmed_usd_crypto_fill(row, symbol, instruments):
+    """A USD suffix alone is not proof of a crypto instrument."""
+    raw = str(row.get("symbol") or "").strip().upper()
+    kind = str(row.get("asset_class") or "").lower()
+    if (_unsupported_instrument(row, symbol) or kind not in ("", "crypto")
+            or any(str(row.get(field) or "USD").upper() != "USD"
+                   for field in ("currency", "price_currency"))
+            or not symbol.endswith("USD") or len(symbol) <= 3):
+        return False
+    if "/" in raw and (raw.count("/") != 1 or not raw.endswith("/USD")):
+        return False
+    identity = str(row.get("order_id") or "")
+    if identity and identity in instruments:
+        return instruments[identity] == (symbol, "crypto")
+    return kind == "crypto" or raw.endswith("/USD")
+
+
 def _unsupported_instrument(row, symbol):
     asset_class = str(row.get("asset_class") or "").lower()
     currency = str(row.get("currency") or row.get("price_currency") or "USD").upper()
@@ -249,7 +306,8 @@ def build_realized_report(activities, positions, *, asof, history_since,
                    and str(row.get("activity_type") or row.get("type") or "").upper()=="FILL"
                    and str(row.get("side") or "").lower() in SHORT_SIDES
                    and canonical_symbol(row.get("symbol"))}
-    instruments = _order_instruments(orders) if has_unscoped_crypto_fee or short_symbols else {}
+    fee_symbols = {fee[0] for row in activities if (fee := coin_crypto_fee(row)) is not None}
+    instruments = _order_instruments(orders) if has_unscoped_crypto_fee or short_symbols or fee_symbols else {}
     confirmed_equities = set()
     uncertain_instruments = set()
     for position in positions:
@@ -268,6 +326,10 @@ def build_realized_report(activities, positions, *, asof, history_since,
     unscoped_counts = defaultdict(int)
     unallocated_crypto_fees = 0
     cash_crypto_fee_ids=set()
+    fee_seen = {}
+    coin_fees = defaultdict(list)
+    crypto_fills = {}
+    uncertain_crypto = set()
     for row in activities:
         if not isinstance(row, dict):
             unscoped_error = True
@@ -289,10 +351,35 @@ def build_realized_report(activities, positions, *, asof, history_since,
         elif stamp is not None and not history_since <= stamp <= asof:
             continue
         if kind != "FILL":
+            if kind == "CFEE" and row.get("id"):
+                identity = str(row["id"])
+                if identity in fee_seen:
+                    original = fee_seen[identity]
+                    if original != row:
+                        for affected in (symbol, canonical_symbol(original.get("symbol"))):
+                            if affected:
+                                symbols.add(affected)
+                                reasons[affected].add("CONFLICTING_CRYPTO_FEE_ID")
+                        if not symbol or not canonical_symbol(original.get("symbol")):
+                            unallocated_crypto_fees += 1
+                            unscoped_counts["CFEE"] += 1
+                    continue
+                fee_seen[identity] = row
             if cash_crypto_fee(row):
                 cash_crypto_fee_ids.add(str(row["id"]))
                 continue
             if _cash_activity(row, kind):
+                continue
+            fee = coin_crypto_fee(row)
+            if fee is not None:
+                fee_symbol, fee_qty, fee_price, fee_stamp = fee
+                symbols.add(fee_symbol)
+                # A posting after the report cutoff is not evidence as of cutoff.
+                if fee_stamp > asof:
+                    reasons[fee_symbol].add("CRYPTO_FEE_CUTOFF_UNCERTAIN")
+                else:
+                    coin_fees[fee_symbol].append((fee_qty, fee_price, fee_stamp,
+                                                  str(row.get("order_id") or "")))
                 continue
             if symbol:
                 symbols.add(symbol)
@@ -344,6 +431,15 @@ def build_realized_report(activities, positions, *, asof, history_since,
                 unscoped_counts['unscoped_fill'] += 1
             continue
         signature = (symbol, stamp, side, qty, price)
+        confirmed_crypto = symbol in fee_symbols and _confirmed_usd_crypto_fill(row, symbol, instruments)
+        if symbol in fee_symbols:
+            # Identical economics do not make contradictory acquisition
+            # provenance interchangeable. Keep the decision order-independent.
+            signature += (str(row.get("order_id") or ""),
+                          str(row.get("asset_class") or "").lower(),
+                          str(row.get("currency") or "").upper(),
+                          str(row.get("price_currency") or "").upper(),
+                          confirmed_crypto)
         if identity in seen:
             duplicates += 1
             if seen[identity] != signature:
@@ -351,6 +447,11 @@ def build_realized_report(activities, positions, *, asof, history_since,
                 reasons[seen[identity][0]].add("CONFLICTING_FILL_ID")
             continue
         seen[identity] = signature
+        if symbol in fee_symbols:
+            if confirmed_crypto:
+                crypto_fills[identity] = str(row.get("order_id") or "")
+            else:
+                uncertain_crypto.add(symbol)
         valid[symbol].append((stamp, identity, side, qty, price))
         net[symbol] += qty if side == "buy" else -qty
     if unscoped_error or len(symbols) > MAX_SYMBOLS:
@@ -378,7 +479,46 @@ def build_realized_report(activities, positions, *, asof, history_since,
             directions[stamp].add(side)
         if any(len(sides) > 1 for sides in directions.values()):
             reasons[symbol].add("AMBIGUOUS_FILL_ORDER")
+        # A coin fee reduces the acquired lot, not the oldest unrelated
+        # inventory. Only a unique, consistent same-day earlier buy with the
+        # exact documented price (and order ID if supplied) is eligible.
+        # Multiple candidates, missing provenance, and impossible inventory
+        # remain incomplete. Do not infer a fee rate or a missing activity.
+        if coin_fees[symbol]:
+            # Rows are chronologically sorted. Store only the first two
+            # candidates in each bucket: a fee can have zero, one, or at least
+            # two earlier acquisitions. A later candidate cannot resolve an
+            # earlier ambiguity. Order-specific and unlinked lookups are O(1).
+            buys = defaultdict(list)
+            for stamp, identity, side, qty, price in rows:
+                if side == "buy" and identity in crypto_fills:
+                    candidate = (stamp, identity, qty)
+                    for key in ((stamp.date(), price, ""),
+                                (stamp.date(), price, crypto_fills[identity])):
+                        bucket = buys[key]
+                        if len(bucket) < 2 and (not bucket or bucket[-1] != candidate):
+                            bucket.append(candidate)
+            deductions = defaultdict(lambda: ZERO)
+            if symbol in uncertain_crypto:
+                reasons[symbol].add("CRYPTO_FEE_INSTRUMENT_UNCERTAIN")
+            for fee_qty, fee_price, fee_stamp, order_id in coin_fees[symbol]:
+                candidates = buys.get((fee_stamp.date(), fee_price, order_id), ())
+                if (not candidates or candidates[0][0] > fee_stamp
+                        or (len(candidates) > 1 and candidates[1][0] <= fee_stamp)):
+                    reasons[symbol].add("CRYPTO_FEE_LOT_AMBIGUOUS")
+                    continue
+                _, identity, qty = candidates[0]
+                if deductions[identity] + fee_qty >= qty:
+                    reasons[symbol].add("CRYPTO_FEE_QUANTITY_INVALID")
+                    continue
+                deductions[identity] += fee_qty
+            if not reasons[symbol]:
+                rows = [(stamp, identity, side, qty-deductions[identity], price)
+                        for stamp, identity, side, qty, price in rows]
+                net[symbol] -= sum(deductions.values(), ZERO)
         opening = quantities.get(symbol, ZERO) - net[symbol]
+        if coin_fees[symbol] and opening < -EPSILON:
+            reasons[symbol].add("CRYPTO_FEE_INVENTORY_MISMATCH")
         lots = deque()
         short_lots = deque()
         if opening > EPSILON:
@@ -447,6 +587,8 @@ def build_realized_report(activities, positions, *, asof, history_since,
                 last_exit = stamp.isoformat()
             if remain > EPSILON:
                 short_lots.append([remain,None])
+                if coin_fees[symbol]:
+                    reasons[symbol].add("CRYPTO_FEE_INVENTORY_MISMATCH")
                 if in_window:
                     reasons[symbol].add("SHORT_BASIS_UNSUPPORTED")
             if (include_sales and in_window and closed == qty and remain <= EPSILON
