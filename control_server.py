@@ -26,7 +26,7 @@ from state_storage import resolve_state_dir
 from resource_policy import register_compact_responses, compact_status, disk_budget
 from memory_runtime import HEAVY_WORK_LOCK, export_memory_status, memory_snapshot
 
-from flask import Flask, Response, jsonify, redirect, render_template_string, request, session, url_for, send_file
+from flask import Flask, Response, g, jsonify, redirect, render_template_string, request, session, url_for, send_file
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 HERE = Path(__file__).resolve().parent
@@ -131,9 +131,52 @@ def require_login():
         return None
     if public or is_authed():
         return None
+    if viewer_request_allowed(p):
+        g.read_only_viewer = True
+        return None
     if p.startswith("/api/"):
         return jsonify({"ok": False, "error": "login_required"}), 401
     return redirect(url_for("login", next=p))
+
+
+# Read-only viewer for monitoring screenshots. Enabled only when
+# STATUS_READ_TOKEN (32+ characters) is set. It covers GET on the dashboard
+# page and the read APIs it polls; exports, downloads and every POST stay
+# behind the dashboard login. No session or cookie is created.
+VIEWER_HEADER = "X-Status-Token"
+VIEWER_PATHS = frozenset({
+    "/", "/api/status", "/api/control", "/api/profit_trades", "/api/analysis/status",
+    "/api/report-storage", "/api/evidence-backup/status", "/api/market-discovery",
+    "/api/market-chart", "/api/research",
+})
+
+
+def viewer_request_allowed(path: str) -> bool:
+    given = request.headers.get(VIEWER_HEADER)
+    if given is None or request.method not in ("GET", "HEAD") or path not in VIEWER_PATHS:
+        return False
+    expected = os.getenv("STATUS_READ_TOKEN", "").strip()
+    if len(expected) < 32:
+        return False
+    key = "viewer:" + str(request.remote_addr or "?")
+    if login_rate_limited(key):
+        return False
+    if hmac.compare_digest(str(given).encode(), expected.encode()):
+        return True
+    record_login_failure(key)
+    return False
+
+
+VIEWER_HTML = r"""
+<style>#readOnlyBanner{position:fixed;top:0;left:0;right:0;z-index:99999;background:#5a4300;color:#fff;
+font:700 13px system-ui;text-align:center;padding:4px}body{padding-top:22px}</style>
+<div id="readOnlyBanner">KUN LESING – kontroller er låst</div>
+<script>(function(){window.READ_ONLY_VIEW=true;const f=window.fetch;
+window.fetch=function(u,o){const m=String((o&&o.method)||'GET').toUpperCase();
+if(m!=='GET'&&m!=='HEAD')return Promise.reject(new Error('read_only_view'));return f(u,o)};
+function lock(){document.querySelectorAll('button,input,select,textarea').forEach(e=>{e.disabled=true})}
+document.addEventListener('DOMContentLoaded',lock);new MutationObserver(lock).observe(document.documentElement,{subtree:true,childList:true})})();</script>
+"""
 
 
 LOGIN_HTML = r"""
@@ -3010,7 +3053,12 @@ def home():
     # avoids Jinja interpreting client-side syntax while still substituting the
     # two server values the page needs. Login remains a normal Jinja template.
     page = HTML.replace("</body>", MARKET_TERMINAL_HTML + "</body>").replace("{{ bot_version }}", str(BOT_VERSION)).replace("{{ build_id }}", str(BUILD_ID))
-    return Response(page, mimetype="text/html")
+    if g.get("read_only_viewer"):
+        page = page.replace("</body>", VIEWER_HTML + "</body>", 1)
+    resp = Response(page, mimetype="text/html")
+    if g.get("read_only_viewer"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.get("/manifest.webmanifest")
