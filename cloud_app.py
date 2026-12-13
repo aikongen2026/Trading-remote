@@ -425,6 +425,7 @@ def ai_training_scheduler():
     last_reported=None
     trend_reported=None
     crypto_trend_reported=None
+    stock_trend_reported=None
     snapshot_at=-1e9
     fix_reported=None
     fee_summary_at=-1e9
@@ -467,6 +468,24 @@ def ai_training_scheduler():
                     crypto_trend_reported=ct_sig
                 except Exception as exc:
                     print('CRYPTO_TREND_PAPER_ERROR '+type(exc).__name__,flush=True)
+                try:
+                    # Stock/ETF trend engine, Alpaca PAPER only, shared trend risk rules:
+                    # 20 % of equity in total, 2 % per name, stop after 15 % loss.
+                    import stock_trend_paper
+                    import trend_shadow
+                    stt_api=trading_bot.AlpacaRest(cfg)
+                    try:
+                        stt=stock_trend_paper.tick(trading_bot.STATE_DIR,paper=cfg.paper,
+                            trading_base=cfg.trading_base,api=stt_api,
+                            fetch=trend_shadow.alpaca_daily_fetch(cfg))
+                    finally:
+                        stt_api.s.close()
+                    stt_sig=(stt.get('state'),tuple(stt.get('owned') or ()),stt.get('pending_orders'))
+                    if stt.get('orders_sent') or stt_sig!=stock_trend_reported:
+                        print('STOCK_TREND_PAPER '+json.dumps(stt,sort_keys=True),flush=True)
+                    stock_trend_reported=stt_sig
+                except Exception as exc:
+                    print('STOCK_TREND_PAPER_ERROR '+type(exc).__name__,flush=True)
                 try:
                     # Owner-approved one-off (13 Dec 2026): close the legacy -1 XLV short on PAPER.
                     import paper_position_fix

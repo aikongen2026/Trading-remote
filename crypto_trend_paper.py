@@ -21,16 +21,18 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+import trend_risk
 import trend_shadow
 
 SCHEMA = 'crypto_trend_paper_v1'
 STATE_FILE = 'crypto_trend_paper.json'
 PAPER_BASE = 'https://paper-api.alpaca.markets'
 TAG = 'tbp-ctrend-'
-TOTAL_PCT = 0.20
-PER_SYMBOL_PCT = 0.07
-KILL_LOSS_PCT = 0.15
-MIN_NOTIONAL = 10.0
+# Shared trend risk rules (trend_risk.LIMITS['crypto']): 20 % / 7 % / 15 %.
+TOTAL_PCT = trend_risk.LIMITS['crypto']['total']
+PER_SYMBOL_PCT = trend_risk.LIMITS['crypto']['per_symbol']
+KILL_LOSS_PCT = trend_risk.LIMITS['crypto']['kill_loss']
+MIN_NOTIONAL = trend_risk.MIN_NOTIONAL
 LIMIT_WAIT_SEC = 60 * 60  # resting maker limit, then fall back to a market order
 DUE_MINUTE_UTC = 10       # minutes after 00:00 UTC, when the daily bar is complete
 CLAIM_WAIT_SEC = 30
@@ -272,7 +274,10 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
             orders_sent.append(cid)
 
     blocked = []
-    if entries:
+    allowed = trend_risk.control_allows_entries(root)
+    if entries and not allowed:
+        blocked = list(entries)
+    elif entries:
         others = _open_order_symbols(api)
         candidates = [s for s in entries if key(s) not in positions and key(s) not in others]
         blocked = [s for s in entries if s not in candidates]

@@ -1,0 +1,78 @@
+"""Shared risk rules for the two trend engines (stocks/ETFs and crypto).
+
+Owner plan 13 Dec 2026: the bot's core strategy is trend following with
+longer holds. Both trend engines use the same rule set:
+
+* a fixed budget, set once from PAPER equity (``total``),
+* a cap per symbol (``per_symbol``),
+* a hard stop that closes everything and stops the engine for good after a
+  loss of ``kill_loss`` of its budget,
+* no new buys while the owner's controls say kill, paused or not armed.
+
+The old intraday engines are data-collection only: they keep evaluating and
+logging every signal, they still manage exits on positions they already
+hold, but they no longer submit new entries. PAPER only, never LIVE.
+"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+LIMITS = {
+    # Owner-approved 13 Dec 2026 (crypto trend on PAPER).
+    'crypto': {'total': 0.20, 'per_symbol': 0.07, 'kill_loss': 0.15},
+    # Same total and stop as crypto; smaller cap per name because the
+    # stock/ETF list is long and well diversified.
+    'stocks': {'total': 0.20, 'per_symbol': 0.02, 'kill_loss': 0.15},
+}
+MIN_NOTIONAL = 10.0
+
+# The old intraday stock and crypto engines only collect data.
+LEGACY_ENTRIES_ENABLED = False
+LEGACY_DATA_ONLY_ACTION = 'DATA_ONLY_TREND_CORE'
+
+
+def _f(value, default=0.0):
+    try:
+        out = float(value)
+        return out if math.isfinite(out) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def legacy_entries_enabled():
+    return LEGACY_ENTRIES_ENABLED is True
+
+
+def control_allows_entries(root):
+    """New trend buys only while the persisted controls are armed and not
+    killed or paused. Exits and the hard stop are never blocked by this.
+    An unreadable control file blocks new buys."""
+    try:
+        control = json.loads((Path(root) / 'control.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(control, dict):
+        return False
+    return control.get('armed') is True and not control.get('kill') and not control.get('paused')
+
+
+def kill_hit(pnl, budget, kind):
+    budget = _f(budget)
+    return budget > 0 and _f(pnl) < -LIMITS[kind]['kill_loss'] * budget
+
+
+def budget_for(equity, kind):
+    return round(LIMITS[kind]['total'] * _f(equity), 2)
+
+
+def slot_notional(equity, held_count, kind):
+    """Equal weight among the names in trend, never above the per-name cap."""
+    lim = LIMITS[kind]
+    equity = _f(equity)
+    return min(lim['per_symbol'] * equity, lim['total'] * equity / max(1, int(held_count)))
+
+
+def room(equity, held_value, kind):
+    return LIMITS[kind]['total'] * _f(equity) - _f(held_value)

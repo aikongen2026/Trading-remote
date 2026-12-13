@@ -1,0 +1,222 @@
+import json
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+
+import runtime_audit
+import saxo_sim
+import stock_trend_paper as stp
+import trend_risk
+
+PAPER = 'https://paper-api.alpaca.markets'
+
+
+def epoch(text):
+    return datetime.strptime(text, '%Y-%m-%d %H:%M').replace(tzinfo=UTC).timestamp()
+
+
+def daily(symbol_closes, last_day='2026-12-11'):
+    out = {}
+    end = datetime.strptime(last_day, '%Y-%m-%d').toordinal()
+    for s, closes in symbol_closes.items():
+        days = [datetime.fromordinal(end - len(closes) + 1 + i).strftime('%Y-%m-%d') for i in range(len(closes))]
+        out[s] = [{'t': d + 'T05:00:00Z', 'c': c} for d, c in zip(days, closes)]
+    return out
+
+
+def up(n=210):
+    return [100.0 + i for i in range(n)]
+
+
+def down(n=210):
+    return [400.0 - i for i in range(n)]
+
+
+class FakeApi:
+    def __init__(self, equity=100000.0):
+        self.equity = equity
+        self.pos = {}
+        self.open_symbols = set()
+        self.orders = {}
+        self.submitted = []
+        self.is_open = True
+        self.next_close = '2026-12-14T21:00:00Z'
+
+    def clock(self):
+        return {'is_open': self.is_open, 'next_close': self.next_close}
+
+    def account(self):
+        return {'equity': str(self.equity)}
+
+    def positions(self):
+        return [dict(symbol=s, **p) for s, p in self.pos.items()]
+
+    def get_orders(self, limit=30, status='all', nested=True):
+        return [{'symbol': s} for s in self.open_symbols]
+
+    def get_order_by_client_order_id(self, cid):
+        return self.orders.get(cid)
+
+    def submit_notional_order(self, symbol, side, notional, *, tif, order_type, client_order_id):
+        assert tif == 'day' and order_type == 'market' and side == 'buy'
+        self.submitted.append(('buy', symbol, notional, client_order_id))
+        qty = notional / 100.0
+        self.orders[client_order_id] = {'id': client_order_id, 'status': 'filled',
+                                        'filled_qty': str(qty), 'filled_avg_price': '100'}
+        self.pos[symbol] = {'qty': str(qty), 'market_value': str(notional)}
+
+    def submit_order(self, symbol, side, qty, *, tif, order_type, client_order_id, limit_price=None):
+        assert side == 'sell' and order_type == 'market'
+        self.submitted.append(('sell', symbol, qty, client_order_id))
+        p = self.pos.pop(symbol)
+        self.orders[client_order_id] = {'id': client_order_id, 'status': 'filled', 'filled_qty': p['qty'],
+                                        'filled_avg_price': str(float(p['market_value']) / float(p['qty']))}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+        self.api = FakeApi()
+        self.control(armed=True, paused=False, kill=False, symbols=['AAPL', 'MSFT', 'SPY'])
+        self.bars = daily({'SPY': up(), 'AAPL': up(), 'MSFT': down(), 'GLD': up(), 'TLT': down()})
+        stp._owned_cache.update(mtime=None, owned=frozenset())
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def control(self, **kw):
+        (self.root / 'control.json').write_text(json.dumps(kw), encoding='utf-8')
+
+    def fetch(self, kind, symbols, start):
+        assert kind == 'stocks'
+        self.asked = list(symbols)
+        return self.bars
+
+    def tick(self, at='2026-12-14 15:30', **kw):
+        return stp.tick(self.root, epoch(at), paper=True, trading_base=PAPER, api=self.api,
+                        fetch=self.fetch, sleep=lambda s: None, **kw)
+
+
+class RuleTests(unittest.TestCase):
+    def test_etf_rule_and_stock_rule_with_regime(self):
+        closes = {'SPY': up(), 'AAPL': up(), 'MSFT': down(), 'GLD': up(), 'TLT': down()}
+        held, regime = stp.targets(closes)
+        self.assertEqual(regime, 'RISK_ON')
+        self.assertEqual(held, {'SPY', 'AAPL', 'GLD'})
+
+    def test_risk_off_keeps_only_trending_etfs(self):
+        closes = {'SPY': down(), 'AAPL': up(), 'GLD': up()}
+        held, regime = stp.targets(closes)
+        self.assertEqual(regime, 'RISK_OFF')
+        self.assertEqual(held, {'GLD'})
+
+    def test_shared_limits(self):
+        self.assertEqual(trend_risk.LIMITS['stocks'], {'total': 0.20, 'per_symbol': 0.02, 'kill_loss': 0.15})
+        self.assertEqual(trend_risk.LIMITS['crypto'], {'total': 0.20, 'per_symbol': 0.07, 'kill_loss': 0.15})
+        self.assertAlmostEqual(trend_risk.slot_notional(100000, 3, 'stocks'), 2000.0)
+        self.assertAlmostEqual(trend_risk.slot_notional(100000, 40, 'stocks'), 500.0)
+
+    def test_legacy_engines_are_data_only(self):
+        self.assertFalse(trend_risk.legacy_entries_enabled())
+
+
+class GuardTests(Base):
+    def test_live_is_refused(self):
+        self.assertEqual(stp.tick(self.root, paper=False, trading_base=PAPER, api=self.api)['state'],
+                         'PAPER_REQUIRED')
+        self.assertEqual(stp.tick(self.root, paper=True, trading_base='https://api.alpaca.markets',
+                                  api=self.api)['state'], 'PAPER_REQUIRED')
+        self.assertEqual(self.api.submitted, [])
+
+    def test_waits_for_open_session_and_thirty_minutes(self):
+        self.api.is_open = False
+        self.assertEqual(self.tick()['state'], 'MONITORED')
+        self.api.is_open = True
+        self.assertEqual(self.tick('2026-12-14 14:40')['state'], 'MONITORED')  # 10 min after open
+        self.assertEqual(self.api.submitted, [])
+
+    def test_paused_controls_block_buys(self):
+        self.control(armed=True, paused=True, symbols=['AAPL'])
+        result = self.tick()
+        self.assertEqual(result['state'], 'DECIDED')
+        self.assertEqual(self.api.submitted, [])
+        self.assertEqual(stp.owned_symbols(self.root), frozenset())
+
+
+class DecisionTests(Base):
+    def test_buys_trend_names_within_limits_once_per_week(self):
+        result = self.tick()
+        self.assertEqual(result['state'], 'DECIDED')
+        self.assertEqual(result['target_held'], ['AAPL', 'GLD', 'SPY'])
+        self.assertIn('EWJ', self.asked)
+        buys = [x for x in self.api.submitted if x[0] == 'buy']
+        self.assertEqual(sorted(b[1] for b in buys), ['AAPL', 'GLD', 'SPY'])
+        self.assertTrue(all(b[2] <= 2000.0 + 1e-6 for b in buys))  # 2 % per name
+        self.assertTrue(buys[0][3].startswith('tbp-strend-'))
+        self.assertEqual(stp.owned_symbols(self.root), frozenset({'AAPL', 'GLD', 'SPY'}))
+        self.assertEqual(self.tick('2026-12-15 15:30')['state'], 'MONITORED')
+        self.assertEqual(len(self.api.submitted), 3)
+
+    def test_total_never_above_twenty_percent(self):
+        names = {f'S{i}': up() for i in range(60)}
+        names['SPY'] = up()
+        self.bars = daily(names)
+        self.control(armed=True, symbols=sorted(names))
+        self.tick()
+        total = sum(n for side, _, n, _ in self.api.submitted if side == 'buy')
+        self.assertLessEqual(total, 20000.0 + 1e-6)
+
+    def test_name_held_elsewhere_is_not_claimed(self):
+        self.api.pos['AAPL'] = {'qty': '2', 'market_value': '300'}
+        self.api.open_symbols = {'GLD'}
+        result = self.tick()
+        self.assertEqual(result['blocked'], ['AAPL', 'GLD'])
+        self.assertEqual([x[1] for x in self.api.submitted], ['SPY'])
+
+    def test_weekly_exit_sells_full_quantity_and_releases(self):
+        self.tick()
+        self.bars = daily({'SPY': down(), 'AAPL': up(), 'GLD': up()}, last_day='2026-12-18')
+        self.api.next_close = '2026-12-21T21:00:00Z'
+        result = self.tick('2026-12-21 15:30')
+        self.assertEqual(result['exits'], ['AAPL', 'SPY'])  # risk off: stocks out, SPY below its 200d
+        sells = [x for x in self.api.submitted if x[0] == 'sell']
+        self.assertEqual(sorted(s[1] for s in sells), ['AAPL', 'SPY'])
+        self.tick('2026-12-21 15:45')
+        self.assertEqual(stp.owned_symbols(self.root), frozenset({'GLD'}))
+
+
+class KillSwitchTests(Base):
+    def test_fifteen_percent_loss_closes_and_stops(self):
+        self.tick()
+        self.assertAlmostEqual(stp.read_state(self.root)['budget_usd'], 20000.0)
+        for p in self.api.pos.values():
+            p['market_value'] = '0.01'
+        self.api.pos['AAPL']['market_value'] = str(6000 - 3100)
+        result = self.tick('2026-12-14 16:00')
+        self.assertEqual(result['state'], 'KILLED')
+        self.assertEqual(self.api.pos, {})
+        count = len(self.api.submitted)
+        self.api.next_close = '2026-12-21T21:00:00Z'
+        self.assertEqual(self.tick('2026-12-21 15:30')['state'], 'KILLED')
+        self.assertEqual(len(self.api.submitted), count)
+
+
+class OldEngineSeparationTests(Base):
+    def test_supervisor_skips_trend_owned_names(self):
+        class Guard:
+            def get_exit(self, *a):
+                return None
+        pos = [{'symbol': 'GLD', 'qty': '3'}]
+        out = runtime_audit.supervise_stocks(None, pos, [], {}, Guard(), {'armed': True}, {'is_open': True},
+                                             None, skip=frozenset({'GLD'}), open_orders=[])
+        self.assertEqual(out['unknown_positions'], [])
+        self.assertEqual(out['actions'], {})
+
+    def test_saxo_sim_has_the_shared_data_only_switch(self):
+        self.assertIs(saxo_sim.trend_risk, trend_risk)
+
+
+if __name__ == '__main__':
+    unittest.main()

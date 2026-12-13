@@ -237,7 +237,7 @@ def manual_stop_coverage(symbol, qty, open_orders):
     return data
 
 
-def supervise_stocks(api, positions, orders, plans, guard, control, clock, audit, now=None, *, open_orders=None):
+def supervise_stocks(api, positions, orders, plans, guard, control, clock, audit, now=None, *, open_orders=None, skip=frozenset()):
     """Run before quotes/signals. A pause stops entries, while protection continues."""
     now = time.time() if now is None else now
     result = {'actions': {}, 'unknown_positions': [], 'missing_protection': [], 'unmanaged_positions': {}, 'broker_data_fresh': True}
@@ -252,6 +252,8 @@ def supervise_stocks(api, positions, orders, plans, guard, control, clock, audit
         symbol = str(pos.get('symbol') or '').upper()
         qty = float(pos.get('qty') or 0)
         if qty <= 0 or '/' in symbol or str(pos.get('asset_class', '')).lower() == 'crypto':
+            continue
+        if symbol in skip:  # owned by the stock/ETF trend engine
             continue
         key = 'STOCK:' + symbol
         plan = plans.get(key) or {}
