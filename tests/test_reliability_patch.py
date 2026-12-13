@@ -51,6 +51,29 @@ class SnapshotTests(unittest.TestCase):
             self.assertTrue(__import__('gzip').decompress(files[0].read_bytes()).startswith(b'SQLite format 3'))
             self.assertFalse(any('control' in p.name for p in files))
 
+    def test_oversized_database_is_skipped_and_small_ones_still_snapshotted(self):
+        import state_storage
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ('learning_v3.sqlite', 'runtime_audit.sqlite'):
+                with sqlite3.connect(root / name) as db:
+                    db.execute('CREATE TABLE checks (id INTEGER PRIMARY KEY, pad BLOB)')
+                    db.execute('INSERT INTO checks VALUES (1, ?)',
+                               (b'x' * (200_000 if name.startswith('learning') else 10),))
+            original = state_storage.MAX_BYTES
+            state_storage.MAX_BYTES = 100_000
+            try:
+                backup = StateBackup(root)
+                backup.local_snapshot()
+            finally:
+                state_storage.MAX_BYTES = original
+            files = [p.name for p in (root / 'evidence_snapshots').glob('*.gz')]
+            self.assertEqual(len(files), 1)
+            self.assertTrue(files[0].startswith('runtime_audit.sqlite'))
+            self.assertEqual(backup.status['local_snapshot_error'], '')
+            self.assertEqual(backup.status['local_snapshot_skipped'], ['learning_v3.sqlite'])
+            self.assertTrue((root / 'learning_v3.sqlite').exists())
+
 
 
 
