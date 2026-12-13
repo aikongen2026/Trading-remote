@@ -124,5 +124,32 @@ class FillFeeSummaryTests(unittest.TestCase):
             self.assertEqual(ss.fill_fee_summary(d)['state'], 'NO_ARCHIVE')
 
 
+class TrendWeeklyTests(unittest.TestCase):
+    def test_once_per_week_on_monday_evening(self):
+        from datetime import datetime
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'trend_shadow.json').write_text(json.dumps({'history': [
+                {'stock_day': '2026-12-11', 'stock_nav': 1.0, 'etf_nav': 1.0, 'crypto_nav': 1.0, 'spy_hold_nav': 1.0},
+                {'stock_day': '2026-12-14', 'stock_nav': 1.01, 'etf_nav': 1.005, 'crypto_nav': 0.99,
+                 'spy_hold_nav': 1.02, 'stock_regime': 'RISK_OFF'}]}))
+            (root / 'stock_trend_paper.json').write_text(json.dumps({
+                'budget_usd': 20000, 'owned': ['GLD'], 'history': [{'event': 'DECISION', 'pnl': -100.0}]}))
+            sunday = datetime(2026, 12, 13, 23, tzinfo=UTC).timestamp()
+            monday_noon = datetime(2026, 12, 14, 12, tzinfo=UTC).timestamp()
+            monday_night = datetime(2026, 12, 14, 22, 30, tzinfo=UTC).timestamp()
+            self.assertIsNone(ss.weekly_line(d, sunday))
+            self.assertIsNone(ss.weekly_line(d, monday_noon))
+            line = ss.weekly_line(d, monday_night)
+            self.assertTrue(line.startswith('TREND_WEEKLY_REPORT '))
+            data = json.loads(line.split(' ', 1)[1])
+            self.assertEqual(data['week'], '2026-W51')
+            self.assertEqual(data['shadow']['spy_hold_pct'], 2.0)
+            self.assertEqual(data['shadow']['etf_trend_pct'], 0.5)
+            self.assertEqual(data['stock_trend_paper']['pnl_pct_of_budget'], -0.5)
+            self.assertIsNone(data['crypto_trend_paper'])
+            self.assertIsNone(ss.weekly_line(d, monday_night + 60))
+
+
 if __name__ == '__main__':
     unittest.main()

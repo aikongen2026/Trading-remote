@@ -16,7 +16,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 INTERVAL_SEC = 15 * 60
@@ -247,3 +247,61 @@ def line(state_dir, now=None, memory=None):
 def fee_line(state_dir, now=None):
     return 'FILL_FEE_SUMMARY ' + json.dumps(fill_fee_summary(state_dir, now), sort_keys=True,
                                             separators=(',', ':'), default=str)
+
+
+WEEKLY_STATE = 'trend_weekly_report.json'
+
+
+def _engine_result(state):
+    """Profit/loss of a trend engine's own positions, from its state file."""
+    if not state:
+        return None
+    hist = state.get('history') or []
+    pnl = None
+    for row in reversed(hist):
+        if isinstance(row, dict) and row.get('pnl') is not None:
+            pnl = _num(row.get('pnl'))
+            break
+    budget = _num(state.get('budget_usd'))
+    return {'owned': state.get('owned') or [], 'budget_usd': budget, 'last_pnl_usd': pnl,
+            'pnl_pct_of_budget': round(100 * pnl / budget, 2) if pnl is not None and budget else None,
+            'killed': bool(state.get('killed'))}
+
+
+def trend_weekly(state_dir):
+    """Read-only weekly summary: trend engines and trend shadow against SPY."""
+    root = Path(state_dir)
+    shadow = _read(root / 'trend_shadow.json')
+    hist = shadow.get('history') or []
+    out = {'stock_trend_paper': _engine_result(_read(root / 'stock_trend_paper.json')),
+           'crypto_trend_paper': _engine_result(_read(root / 'crypto_trend_paper.json'))}
+    if hist:
+        first, last = hist[0], hist[-1]
+        pct = lambda v: round((v - 1) * 100, 2) if isinstance(v, (int, float)) else None
+        out['shadow'] = {'since': first.get('stock_day') or first.get('crypto_day'),
+                         'days': len(hist),
+                         'stock_trend_pct': pct(last.get('stock_nav')),
+                         'etf_trend_pct': pct(last.get('etf_nav')),
+                         'crypto_trend_pct': pct(last.get('crypto_nav')),
+                         'spy_hold_pct': pct(last.get('spy_hold_nav')),
+                         'stock_regime': last.get('stock_regime')}
+    return out
+
+
+def weekly_line(state_dir, now=None):
+    """Once per ISO week, on Monday after 22 UTC (after the trend shadow
+    has recorded the session). Returns the log line or None."""
+    now = time.time() if now is None else now
+    stamp = datetime.fromtimestamp(now, timezone.utc)
+    if stamp.weekday() != 0 or stamp.hour < 22:
+        return None
+    iso = stamp.isocalendar()
+    week = f'{iso[0]}-W{iso[1]:02d}'
+    path = Path(state_dir) / WEEKLY_STATE
+    if _read(path).get('week') == week:
+        return None
+    report = {'week': week, **trend_weekly(state_dir)}
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'week': week}), encoding='utf-8')
+    tmp.replace(path)
+    return 'TREND_WEEKLY_REPORT ' + json.dumps(report, sort_keys=True, separators=(',', ':'), default=str)
