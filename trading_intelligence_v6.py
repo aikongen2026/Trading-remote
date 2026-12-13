@@ -170,11 +170,14 @@ def crypto_snapshot_rows(path,now,*,time_budget=4,memory_ok=lambda:True):
 
     Fixed 2-hour calendar buckets, spread across the available 90-day span
     and its most recent day. Select on ex-ante fields only, not outcomes.
+    Plan the same buckets first, then interleave symbols so a partial read
+    does not always exhaust its deadline on the first few symbols.
     No full table scan, schema changes, network, or execution authority.
     """
     from market_learning import UNIVERSE
     meta={'state':'UNAVAILABLE','plan':'CRYPTO_FIXED_TIME_BUCKETS_V1',
-          'max_rows':CRYPTO_SAMPLE_MAX_ROWS,'rows':0,'symbols':{},'partial':False}
+          'max_rows':CRYPTO_SAMPLE_MAX_ROWS,'rows':0,'symbols':{},'partial':False,
+          'traversal':'symbol_round_robin_v1'}
     rows=[]
     deadline=time.monotonic()+time_budget
     if not memory_ok() or time_budget<=0:
@@ -184,6 +187,7 @@ def crypto_snapshot_rows(path,now,*,time_budget=4,memory_ok=lambda:True):
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_decisions_sym_ts'").fetchone():
                 return rows,{**meta,'state':'INDEX_UNAVAILABLE'}
             mature=int(now-EMBARGO)
+            work=[]
             for symbol in UNIVERSE:
                 if time.monotonic()>deadline or not memory_ok():
                     meta['partial']=True
@@ -210,7 +214,16 @@ def crypto_snapshot_rows(path,now,*,time_budget=4,memory_ok=lambda:True):
                 slots=sorted(old_slots|set(range(last_slot-recent+1,last_slot+1)),reverse=True)
                 entry={'buckets_planned':len(slots),'buckets_read':0,'rows':0}
                 meta['symbols'][symbol]=entry
-                for slot in slots:
+                work.append((symbol,lo,slots,entry))
+            # The calendar sample and query/row/time limits are unchanged.
+            # Only traversal changes; no later outcome affects selection.
+            for depth in range(max((len(slots) for _,_,slots,_ in work),default=0)):
+                if meta['partial']:
+                    break
+                for symbol,lo,slots,entry in work:
+                    if depth>=len(slots):
+                        continue
+                    slot=slots[depth]
                     if time.monotonic()>deadline or not memory_ok():
                         meta['partial']=True
                         break
