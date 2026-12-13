@@ -426,6 +426,8 @@ def ai_training_scheduler():
     trend_reported=None
     crypto_trend_reported=None
     snapshot_at=-1e9
+    fix_reported=None
+    fee_summary_at=-1e9
     while not STOP_EVENT.wait(15):
         try:
             cfg=trading_bot.load_cfg()
@@ -466,12 +468,29 @@ def ai_training_scheduler():
                 except Exception as exc:
                     print('CRYPTO_TREND_PAPER_ERROR '+type(exc).__name__,flush=True)
                 try:
+                    # Owner-approved one-off (13 Dec 2026): close the legacy -1 XLV short on PAPER.
+                    import paper_position_fix
+                    fx_api=trading_bot.AlpacaRest(cfg)
+                    try:
+                        fx=paper_position_fix.tick(trading_bot.STATE_DIR,fx_api,paper=cfg.paper,
+                                                   trading_base=cfg.trading_base)
+                    finally:
+                        fx_api.s.close()
+                    if fx!=fix_reported:
+                        print('XLV_SHORT_FIX '+json.dumps(fx,sort_keys=True),flush=True)
+                    fix_reported=fx
+                except Exception as exc:
+                    print('XLV_SHORT_FIX_ERROR '+type(exc).__name__,flush=True)
+                try:
                     # Read-only summary of what the dashboard shows, for log-based checks.
                     import status_snapshot
                     if time.monotonic()-snapshot_at>=status_snapshot.INTERVAL_SEC:
                         from memory_runtime import memory_snapshot
                         print(status_snapshot.line(trading_bot.STATE_DIR,memory=memory_snapshot()),flush=True)
                         snapshot_at=time.monotonic()
+                    if time.monotonic()-fee_summary_at>=3600:
+                        print(status_snapshot.fee_line(trading_bot.STATE_DIR),flush=True)
+                        fee_summary_at=time.monotonic()
                 except Exception as exc:
                     print('STATUS_SNAPSHOT_ERROR '+type(exc).__name__,flush=True)
                 event=tick(trading_bot.STATE_DIR,history_fetch=lambda feed,symbol,at,n:

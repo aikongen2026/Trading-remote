@@ -31,6 +31,7 @@ TOTAL_PCT = 0.20
 PER_SYMBOL_PCT = 0.07
 KILL_LOSS_PCT = 0.15
 MIN_NOTIONAL = 10.0
+LIMIT_WAIT_SEC = 60 * 60  # resting maker limit, then fall back to a market order
 DUE_MINUTE_UTC = 10       # minutes after 00:00 UTC, when the daily bar is complete
 CLAIM_WAIT_SEC = 30
 HISTORY_LIMIT = 500
@@ -96,8 +97,12 @@ def _open_order_symbols(api):
     return {key(o.get('symbol')) for o in orders if isinstance(o, dict)}
 
 
-def _reconcile(api, state):
-    """Account filled cash flows of our own orders exactly once."""
+def _reconcile(api, state, now):
+    """Account filled cash flows of our own orders exactly once.
+
+    A resting limit order older than LIMIT_WAIT_SEC is cancelled; once the
+    cancel is final, the remainder is marked for a market-order fallback.
+    """
     pending = 0
     for cid, rec in (state.get('orders') or {}).items():
         if rec.get('accounted'):
@@ -110,8 +115,17 @@ def _reconcile(api, state):
         status = str(order.get('status') or '')
         rec['status'] = status
         if status not in TERMINAL:
+            if (rec.get('kind') == 'limit' and not rec.get('cancel_sent')
+                    and now - _f(rec.get('submitted_at'), now) > LIMIT_WAIT_SEC and order.get('id')):
+                try:
+                    api.cancel_order(order['id'])
+                    rec['cancel_sent'] = True
+                except Exception as exc:  # noqa: BLE001 - retried next tick
+                    rec['cancel_error'] = type(exc).__name__
             pending += 1
             continue
+        if rec.get('kind') == 'limit' and status != 'filled':
+            rec['fallback_due'] = True
         filled = _f(order.get('filled_qty')) * _f(order.get('filled_avg_price'))
         sign = 1.0 if rec.get('side') == 'buy' else -1.0
         state['net_cash_out'] = _f(state.get('net_cash_out')) + sign * filled
@@ -120,13 +134,23 @@ def _reconcile(api, state):
     return pending
 
 
-def _submit(api, state, symbol, side, day, *, notional=None, qty=None):
-    cid = f'{TAG}{key(symbol).lower()}-{day.replace("-", "")}-{side[0]}'
+def _submit(api, state, symbol, side, day, *, notional=None, qty=None, limit=None, now=None, suffix=''):
+    cid = f'{TAG}{key(symbol).lower()}-{day.replace("-", "")}-{side[0]}{suffix}'
     if cid in (state.get('orders') or {}):
         return None
-    state.setdefault('orders', {})[cid] = {'symbol': symbol, 'side': side, 'day': day, 'accounted': False}
+    rec = {'symbol': symbol, 'side': side, 'day': day, 'accounted': False,
+           'kind': 'limit' if limit else 'market', 'submitted_at': now}
+    if notional is not None:
+        rec['notional'] = round(notional, 2)
+    state.setdefault('orders', {})[cid] = rec
     try:
-        if side == 'buy':
+        if limit and side == 'buy':
+            api.submit_order(symbol, 'buy', f'{notional / limit:.9f}', tif='gtc', order_type='limit',
+                             limit_price=limit, client_order_id=cid)
+        elif limit:
+            api.submit_order(symbol, 'sell', qty, tif='gtc', order_type='limit',
+                             limit_price=limit, client_order_id=cid)
+        elif side == 'buy':
             api.submit_notional_order(symbol, 'buy', round(notional, 2), tif='gtc',
                                       order_type='market', client_order_id=cid)
         else:
@@ -134,6 +158,21 @@ def _submit(api, state, symbol, side, day, *, notional=None, qty=None):
     except Exception as exc:  # noqa: BLE001 - reconciled by client order id next tick
         state['orders'][cid]['submit_error'] = type(exc).__name__
     return cid
+
+
+def _passive_prices(api, symbols):
+    """Bid for buys and ask for sells, so the limit order rests as a maker."""
+    try:
+        quotes = api.crypto_quotes_latest(list(symbols)) or {}
+    except Exception:  # noqa: BLE001 - without a quote the order goes to market
+        return {}
+    out = {}
+    for s in symbols:
+        q = quotes.get(s) or {}
+        bid, ask = _f(q.get('bp')), _f(q.get('ap'))
+        if 0 < bid <= ask and (ask - bid) / ask < 0.02:
+            out[s] = (bid, ask)
+    return out
 
 
 def _event(state, **row):
@@ -154,7 +193,7 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
     today = stamp.strftime('%Y-%m-%d')
     state = read_state(root) or {'schema': SCHEMA, 'owned': [], 'orders': {}, 'net_cash_out': 0.0,
                                  'killed': False, 'history': []}
-    pending = _reconcile(api, state)
+    pending = _reconcile(api, state, now)
     positions = _positions(api)
     owned = [s for s in state.get('owned') or []]
     mine = {key(s): positions[key(s)] for s in owned if key(s) in positions}
@@ -162,6 +201,23 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
     pnl = market_value - _f(state.get('net_cash_out'))
     budget = _f(state.get('budget_usd'))
     orders_sent = []
+
+    # Market fallback for limit orders that did not fill within the wait.
+    for cid, rec in list((state.get('orders') or {}).items()):
+        if not rec.get('fallback_due') or rec.get('fallback_sent'):
+            continue
+        rec['fallback_sent'] = True
+        s = rec['symbol']
+        if rec['side'] == 'buy' and not state.get('killed'):
+            rest = _f(rec.get('notional')) - _f(rec.get('filled_notional'))
+            if rest >= MIN_NOTIONAL:
+                sent = _submit(api, state, s, 'buy', rec['day'], notional=rest, now=now, suffix='m')
+                orders_sent += [sent] if sent else []
+        elif rec['side'] == 'sell' and positions.get(key(s)):
+            sent = _submit(api, state, s, 'sell', rec['day'], qty=positions[key(s)].get('qty'),
+                           now=now, suffix='m')
+            orders_sent += [sent] if sent else []
+    pending = sum(1 for r in (state.get('orders') or {}).values() if not r.get('accounted'))
 
     # Hard stop: 15 % loss on the managed part, then close and stop for good.
     if budget > 0 and not pending and not state.get('killed') and pnl < -KILL_LOSS_PCT * budget:
@@ -208,8 +264,10 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
     held = set(held) | {s for s in held_before if s not in closes}
     exits = sorted(held_before - held)
     entries = sorted(s for s in held - held_before)
+    passive = _passive_prices(api, sorted(set(exits) | set(entries)))
     for s in exits:
-        cid = _submit(api, state, s, 'sell', yesterday, qty=mine[key(s)].get('qty'))
+        limit = passive.get(s, (None, None))[1]
+        cid = _submit(api, state, s, 'sell', yesterday, qty=mine[key(s)].get('qty'), limit=limit, now=now)
         if cid:
             orders_sent.append(cid)
 
@@ -237,7 +295,8 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
                 blocked.append(s)
                 state['owned'] = [x for x in state['owned'] if x != s]
                 continue
-            cid = _submit(api, state, s, 'buy', yesterday, notional=notional)
+            limit = passive.get(s, (None, None))[0]
+            cid = _submit(api, state, s, 'buy', yesterday, notional=notional, limit=limit, now=now)
             if cid:
                 orders_sent.append(cid)
                 room -= notional
