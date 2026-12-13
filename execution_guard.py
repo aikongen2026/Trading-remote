@@ -366,8 +366,8 @@ class ExecutionGuard:
         market = str(market).upper()
         symbol = str(symbol).upper()
         try:
-            qty = float(position_qty or 0.0)
-        except (TypeError, ValueError):
+            qty = float(position_qty) if not isinstance(position_qty, bool) else float("nan")
+        except (TypeError, ValueError, OverflowError):
             qty = float("nan")
         if not math.isfinite(qty) or qty < 0:
             # A short or unreadable quantity is not "closed". Keep the saved

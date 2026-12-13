@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Tuple, Optional
 
 import trading_bot
-from symbol_pnl import canonical_symbol, position_quantities
+from symbol_pnl import canonical_symbol, position_quantities, _cash_activity
 from report_streaming import (ReportStore, DiskRows, OrderMap, FieldCounts, journal_rows, runtime_evidence,
                               broker_evidence, timestamp as report_timestamp, check_report_deadline)
 
@@ -283,7 +283,8 @@ def _learning_rows(state_dir: Path, since: datetime, until: datetime | None = No
 
 _FIFO_EPS = 1e-12
 _OPENING_EPS = 1e-9
-_LONG_ONLY_CAVEAT = "Long-only FIFO; pre-window inventory and short sales cannot be reconstructed from this window."
+_LONG_ONLY_CAVEAT = ("Unreconciled long-only FIFO reference; pre-window inventory, short sales and "
+                     "quantity/basis adjustments may make matched results incomplete.")
 _RECONCILED_CAVEAT = ("FIFO reconciled to a position snapshot: inventory held before the window is an "
                       "unknown-cost lot (never priced from later buys); buys that cover a short are not "
                       "long lots; short P/L is not computed.")
@@ -377,21 +378,28 @@ def _run_fifo(ordered_fills, lots, rows, seen_identity, positions, coverage, pre
     net = Counter()
     display = {}
     pre_seen = set()
+    reconcilable = True
     for fill in prepass:
         parsed = _ledger_fill(fill)
         if parsed is None:
+            reconcilable = False
             continue
         identity = str(fill.get("id") or "")
-        if identity:
-            if identity in pre_seen:
-                continue
+        if not identity:
+            reconcilable = False
+        elif identity in pre_seen:
+            # Upstream history deduplicates exact repeats. A residual duplicate
+            # cannot certify complete, nonconflicting inventory evidence.
+            reconcilable = False
+            continue
+        else:
             pre_seen.add(identity)
         _, shown, sym, side, qty, _ = parsed
         if "/" in shown or sym not in display:
             display[sym] = shown
         net[sym] += qty if side == "buy" else -qty
     del pre_seen
-    opening = _opening_inventory(positions, net)
+    opening = _opening_inventory(positions, net) if reconcilable else None
     reconciled = opening is not None
     short = Counter()
     opening_lots, covered, missing_basis, unmatched = Counter(), Counter(), Counter(), Counter()
@@ -525,10 +533,32 @@ def _position_snapshot(api):
     return positions if isinstance(positions, list) and position_quantities(positions) is not None else None
 
 
-def _stable_positions(before, after):
-    """Use a snapshot only if quantities did not move while history was read."""
-    if before is None or after is None or position_quantities(before) != position_quantities(after):
+def _stable_positions(before, after, activities, bracket_start, cutoff):
+    """Reconcile only a complete fill stream bracketed by equal snapshots.
+
+    Equal quantities alone do not prove the cutoff: reject boundary fills
+    and any quantity/basis event that this long-only ledger cannot allocate.
+    Keep the original activities; no additional provider calls or guessed lots.
+    """
+    left, right = position_quantities(before), position_quantities(after)
+    if left is None or right is None or left != right or cutoff < bracket_start:
         return None
+    for index, row in enumerate(activities):
+        if index % 256 == 0:
+            check_report_deadline()
+        if not isinstance(row, dict):
+            return None
+        kind = str(row.get("activity_type") or row.get("type") or "").upper()
+        if kind == "FILL":
+            stamp = _parse_ts(row.get("transaction_time"))
+            if not row.get("id") or _ledger_fill(row) is None or stamp is None:
+                return None
+            if bracket_start <= stamp <= cutoff or stamp > cutoff:
+                return None
+        elif not _cash_activity(row, kind):
+            # Coin fees, corporate actions and unknown movements are not
+            # priced from later buys or inferred as an opening short.
+            return None
     return after
 
 
@@ -541,14 +571,16 @@ def realized_winning_trades(api: Any, days: int, max_items: int = 50) -> Dict[st
     guessed or allocated to individual trades.
     """
     days = max(1, min(7, int(days)))
+    bracket_start = _now()
+    positions_before = _position_snapshot(api)
     now = _now()
     window_start = now - timedelta(days=days)
     # Bot trades are short-lived, but 30d gives enough context for positions that
     # were opened before the selected 1/3/7-day result window.
     history_start = now - timedelta(days=30)
-    positions_before = _position_snapshot(api)
     activities = _fetch_activities(api, history_start, now)
-    positions = _stable_positions(positions_before, _position_snapshot(api))
+    positions = _stable_positions(positions_before, _position_snapshot(api),
+                                  activities, bracket_start, now)
     fills = (activities.select("UPPER(event_kind)='FILL'") if isinstance(activities, DiskRows) else
              [x for x in activities if str(x.get("activity_type") or x.get("type") or "").upper() == "FILL"])
     coverage: Dict[str, Any] = {}
@@ -715,6 +747,7 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None, *, store=None
             raise
         account_raw = {}; errors.append(f"account: {exc}")
     check_report_deadline()
+    bracket_start = _now()
     positions_ok = False
     try:
         positions = api.positions()
@@ -724,6 +757,8 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None, *, store=None
         if isinstance(exc, MemoryError):
             raise
         positions = []; errors.append(f"positions: {exc}")
+    now = _now()
+    since = now - timedelta(days=days)
     try:
         orders = _fetch_orders(api, since, until=now, _store=store)
     except Exception as exc:
@@ -740,7 +775,8 @@ def _collect_analysis_data(days, state_dir, bot_version, api=None, *, store=None
     # FIFO inventory is reconciled only to a snapshot that did not move while
     # the fill history was read; an empty list after an error is not "flat".
     ledger_positions = _stable_positions(positions if positions_ok else None,
-                                         _position_snapshot(api) if positions_ok else None)
+                                         _position_snapshot(api) if positions_ok else None,
+                                         activities, bracket_start, now)
     # Bracket exits may fill during this range although created before it.
     order_index = _flatten_order_map(orders)
     missing_ids=sorted({str(a.get("order_id")) for a in activities if a.get("order_id") and str(a["order_id"]) not in order_index})

@@ -29,9 +29,24 @@ def _finite(value: Any):
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
+
+ 
+def validate_broker_positions(rows):
+    """Keep an invalid or contradictory broker response distinct from flat."""
+    from symbol_pnl import position_quantities
+    if position_quantities(rows) is None:
+        raise ValueError("Invalid broker position snapshot")
+    for row in rows:
+        quantity = _finite(row.get("qty"))
+        side = str(row.get("side") or "").lower()
+        if (quantity is None or side not in ("", "long", "short")
+                or (side == "short" and quantity > 0)
+                or (side == "long" and quantity < 0)):
+            raise ValueError("Invalid broker position quantity or side")
+    return rows
 
 
 def position_state(qty: Any, avg_entry: Any, *, price: Any = None,
@@ -39,7 +54,7 @@ def position_state(qty: Any, avg_entry: Any, *, price: Any = None,
     quantity = _finite(qty)
     if quantity is None:
         return UNKNOWN
-    if abs(quantity) <= QTY_EPSILON:
+    if quantity == 0:
         return FLAT
     if quantity < 0:
         return SHORT

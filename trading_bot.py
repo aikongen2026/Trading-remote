@@ -50,7 +50,8 @@ from market_discovery_integration import expand_stock_universe, reconcile_discov
 from state_storage import resolve_state_dir, health as backup_health
 from render_usage_guard import read_usage, throttle_limits
 from trade_health import quote_health, bar_health, order_activity, stale_broker_supervision, canonical_bars, order_audit, entry_control_allows
-from position_state import FLAT, LONG, entry_position_allowed, hold_non_flat_position, position_state
+from position_state import (FLAT, LONG, entry_position_allowed, hold_non_flat_position,
+                            position_state, validate_broker_positions)
 
 try:
     import tkinter as tk
@@ -747,7 +748,7 @@ class AlpacaRest:
         return self._req("GET", f"{self.cfg.trading_base}/v2/clock")
 
     def positions(self) -> List[Dict[str, Any]]:
-        return self._req("GET", f"{self.cfg.trading_base}/v2/positions")
+        return validate_broker_positions(self._req("GET", f"{self.cfg.trading_base}/v2/positions"))
 
     def get_orders(self, limit: int = 30, status: str = "all", nested: bool = True) -> List[Dict[str, Any]]:
         return self._req(
@@ -2193,6 +2194,9 @@ def main() -> None:
             if isinstance(results.get("positions"), list):
                 cached_positions["value"] = results["positions"]
                 cached_positions["ts"] = time.time()
+            elif "positions" in future_map.values():
+                # Keep the last evidence, but never act on a failed fresh read.
+                cached_positions["ts"] = 0.0
             if isinstance(results.get("open_orders"), list):
                 cached_open_orders["value"] = results["open_orders"]
                 cached_open_orders["ts"] = time.time()
@@ -2690,6 +2694,11 @@ def main() -> None:
 
                         # Position management always has priority over entry-only filters.
                         # Only a verified flat position may enter or clear saved exits/plans.
+                        if time.time() - cached_positions["ts"] >= 15:
+                            entry_confirmation.reset(sym, "BROKER_POSITION_UNKNOWN")
+                            st["action"] = "WAIT_BROKER_DATA"
+                            symbols_state[sym] = st
+                            continue
                         pstate = position_state(st["pos_qty"], st.get("avg_entry"))
                         st["debug"]["position_state"] = pstate
                         if pstate == LONG:
@@ -3467,6 +3476,10 @@ def main() -> None:
                             k = trade_plan_key("CRYPTO", sym)
                             saved_plan = trade_plans.get(k) if isinstance(trade_plans.get(k), dict) else {}
 
+                            if time.time() - cached_positions["ts"] >= 15:
+                                st["action"] = "WAIT_BROKER_DATA"
+                                symbols_state[sym] = st
+                                continue
                             pstate = position_state(st["pos_qty"], st.get("avg_entry"),
                                                     price=st.get("price"), require_price=True)
                             st["debug"]["position_state"] = pstate
