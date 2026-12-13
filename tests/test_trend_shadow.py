@@ -43,6 +43,22 @@ class TargetTests(unittest.TestCase):
         self.assertEqual(ts.crypto_targets({'BTC/USD': flat + [99.0]}, {'BTC/USD'})[1], [])
 
 
+class EtfTests(unittest.TestCase):
+    def test_trending_etfs_held_rest_in_cash_etf(self):
+        closes = {'GLD': series(210), 'TLT': series(210, 400, -1), 'SHY': [80.0] * 210}
+        w = ts.etf_targets(closes)
+        self.assertAlmostEqual(w['GLD'], 1 / len(ts.ETFS))
+        self.assertNotIn('TLT', w)
+        self.assertAlmostEqual(sum(w.values()), 1.0)
+
+    def test_etf_sleeve_does_not_leak_into_stock_sleeve(self):
+        closes = {'SPY': series(210), 'UP': series(120), 'GLD': series(210), 'SHY': [80.0] * 210}
+        state, row = ts.step({}, '2026-12-07', closes, None, {}, stock_universe={'SPY', 'UP'})
+        self.assertEqual(sorted(state['stock']['weights']), ['UP'])
+        self.assertIn('GLD', state['etf']['weights'])
+        self.assertEqual(row['etf_positions'], 2)  # SPY and GLD trend; SHY is cash
+
+
 class NavTests(unittest.TestCase):
     def test_costs_and_marking(self):
         sleeve, gross, turnover = ts._apply({}, {'A': 10.0}, {'A': 1.0}, 5.0)
@@ -145,7 +161,9 @@ class TickTests(unittest.TestCase):
         # Today's US session is complete after 22 UTC; today's crypto day is not.
         self.assertEqual(state['stock_day'], '2026-12-12')
         self.assertEqual(state['crypto_day'], '2026-12-11')
-        self.assertEqual(self.calls[0], ('stocks', ('SPY', 'UP')))
+        self.assertEqual(self.calls[0][0], 'stocks')
+        self.assertTrue({'SPY', 'UP', 'EFA', 'GLD', 'SHY'} <= set(self.calls[0][1]))
+        self.assertNotIn('bad sym', self.calls[0][1])
         again = ts.tick(self.root, epoch('2026-12-12 23:30'), paper=True, fetch=self.fetch)
         self.assertEqual(again['state'], 'NOT_DUE')
         self.assertEqual(len(self.calls), 2)
