@@ -424,6 +424,7 @@ def ai_training_scheduler():
     import json
     last_reported=None
     trend_reported=None
+    crypto_trend_reported=None
     while not STOP_EVENT.wait(15):
         try:
             cfg=trading_bot.load_cfg()
@@ -445,6 +446,24 @@ def ai_training_scheduler():
                     trend_reported=trend.get('state')
                 except Exception as exc:
                     print('TREND_SHADOW_ERROR '+type(exc).__name__,flush=True)
+                try:
+                    # Crypto trend engine, Alpaca PAPER only, owner-approved limits:
+                    # 20 % of equity in total, 7 % per coin, stop after 15 % loss.
+                    import crypto_trend_paper
+                    import trend_shadow
+                    ct_api=trading_bot.AlpacaRest(cfg)
+                    try:
+                        ct=crypto_trend_paper.tick(trading_bot.STATE_DIR,paper=cfg.paper,
+                            trading_base=cfg.trading_base,api=ct_api,
+                            fetch=trend_shadow.alpaca_daily_fetch(cfg))
+                    finally:
+                        ct_api.s.close()
+                    ct_sig=(ct.get('state'),tuple(ct.get('owned') or ()),ct.get('pending_orders'))
+                    if ct.get('orders_sent') or ct_sig!=crypto_trend_reported:
+                        print('CRYPTO_TREND_PAPER '+json.dumps(ct,sort_keys=True),flush=True)
+                    crypto_trend_reported=ct_sig
+                except Exception as exc:
+                    print('CRYPTO_TREND_PAPER_ERROR '+type(exc).__name__,flush=True)
                 event=tick(trading_bot.STATE_DIR,history_fetch=lambda feed,symbol,at,n:
                     fetch_alpaca_window(cfg,feed,symbol,at,n))
                 signature=(event.get('state'),event.get('model_id'),event.get('next_due_epoch'),

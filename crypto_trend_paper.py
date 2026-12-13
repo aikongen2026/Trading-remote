@@ -1,0 +1,253 @@
+"""Crypto trend strategy with Alpaca PAPER orders, separate from the old engine.
+
+Owner decision 13 Dec 2026: the 20-day breakout / 10-day low exit crypto
+strategy may trade with paper money, at most 20 % of PAPER equity in total
+and at most 7 % per coin, and it stops by itself after a 15 % loss on the
+part it manages. Never LIVE.
+
+Separation from the old crypto engine: a coin the trend engine owns is
+listed in this module's state file, and the old engine skips that coin
+entirely (no entries and no exits). The trend engine only claims a coin
+when the account holds no position and no open order in it, and checks
+again after a short wait so a decision already in flight in the old engine
+can land first. Orders carry the client order id prefix ``tbp-ctrend-``.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+import trend_shadow
+
+SCHEMA = 'crypto_trend_paper_v1'
+STATE_FILE = 'crypto_trend_paper.json'
+PAPER_BASE = 'https://paper-api.alpaca.markets'
+TAG = 'tbp-ctrend-'
+TOTAL_PCT = 0.20
+PER_SYMBOL_PCT = 0.07
+KILL_LOSS_PCT = 0.15
+MIN_NOTIONAL = 10.0
+DUE_MINUTE_UTC = 10       # minutes after 00:00 UTC, when the daily bar is complete
+CLAIM_WAIT_SEC = 30
+HISTORY_LIMIT = 500
+TERMINAL = {'filled', 'canceled', 'expired', 'rejected', 'done_for_day', 'replaced'}
+SYMBOLS = trend_shadow.CRYPTO
+
+_owned_cache = {'mtime': None, 'owned': frozenset()}
+
+
+def key(symbol):
+    return str(symbol or '').strip().upper().replace('/', '')
+
+
+def read_state(root):
+    try:
+        data = json.loads((Path(root) / STATE_FILE).read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) and data.get('schema') == SCHEMA else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(root, state):
+    path = Path(root) / STATE_FILE
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(state, separators=(',', ':'), sort_keys=True), encoding='utf-8')
+    os.replace(tmp, path)
+
+
+def owned_symbols(root):
+    """Coins the trend engine owns, for the old engine to skip.
+
+    Read per decision and cached by file time. If the file cannot be read
+    after it existed, the last known set is kept, so a read error never
+    hands a trend position to the old engine.
+    """
+    path = Path(root) / STATE_FILE
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        return _owned_cache['owned']
+    if mtime != _owned_cache['mtime']:
+        state = read_state(root)
+        if state:
+            _owned_cache['owned'] = frozenset(key(s) for s in state.get('owned') or [])
+            _owned_cache['mtime'] = mtime
+    return _owned_cache['owned']
+
+
+def _f(value, default=0.0):
+    try:
+        out = float(value)
+        return out if math.isfinite(out) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _positions(api):
+    return {key(p.get('symbol')): p for p in (api.positions() or []) if _f(p.get('qty')) > 0}
+
+
+def _open_order_symbols(api):
+    orders = api.get_orders(limit=200, status='open', nested=False) or []
+    return {key(o.get('symbol')) for o in orders if isinstance(o, dict)}
+
+
+def _reconcile(api, state):
+    """Account filled cash flows of our own orders exactly once."""
+    pending = 0
+    for cid, rec in (state.get('orders') or {}).items():
+        if rec.get('accounted'):
+            continue
+        order = api.get_order_by_client_order_id(cid)
+        if order is None:
+            rec['accounted'] = True
+            rec['status'] = 'not_found'
+            continue
+        status = str(order.get('status') or '')
+        rec['status'] = status
+        if status not in TERMINAL:
+            pending += 1
+            continue
+        filled = _f(order.get('filled_qty')) * _f(order.get('filled_avg_price'))
+        sign = 1.0 if rec.get('side') == 'buy' else -1.0
+        state['net_cash_out'] = _f(state.get('net_cash_out')) + sign * filled
+        rec['filled_notional'] = round(filled, 2)
+        rec['accounted'] = True
+    return pending
+
+
+def _submit(api, state, symbol, side, day, *, notional=None, qty=None):
+    cid = f'{TAG}{key(symbol).lower()}-{day.replace("-", "")}-{side[0]}'
+    if cid in (state.get('orders') or {}):
+        return None
+    state.setdefault('orders', {})[cid] = {'symbol': symbol, 'side': side, 'day': day, 'accounted': False}
+    try:
+        if side == 'buy':
+            api.submit_notional_order(symbol, 'buy', round(notional, 2), tif='gtc',
+                                      order_type='market', client_order_id=cid)
+        else:
+            api.submit_order(symbol, 'sell', qty, tif='gtc', order_type='market', client_order_id=cid)
+    except Exception as exc:  # noqa: BLE001 - reconciled by client order id next tick
+        state['orders'][cid]['submit_error'] = type(exc).__name__
+    return cid
+
+
+def _event(state, **row):
+    hist = (state.get('history') or [])[-(HISTORY_LIMIT - 1):]
+    state['history'] = hist + [dict(row, at=datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ'))]
+
+
+def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, sleep=time.sleep):
+    """Monitor every call; decide once per UTC day after 00:10 UTC."""
+    def report(status, **kw):
+        return {'schema': SCHEMA, 'state': status, 'paper_only': True, **kw}
+    if paper is not True or str(trading_base).rstrip('/') != PAPER_BASE:
+        return report('PAPER_REQUIRED')
+    if api is None:
+        return report('NO_API')
+    now = time.time() if now is None else now
+    stamp = datetime.fromtimestamp(now, UTC)
+    today = stamp.strftime('%Y-%m-%d')
+    state = read_state(root) or {'schema': SCHEMA, 'owned': [], 'orders': {}, 'net_cash_out': 0.0,
+                                 'killed': False, 'history': []}
+    pending = _reconcile(api, state)
+    positions = _positions(api)
+    owned = [s for s in state.get('owned') or []]
+    mine = {key(s): positions[key(s)] for s in owned if key(s) in positions}
+    market_value = sum(_f(p.get('market_value')) for p in mine.values())
+    pnl = market_value - _f(state.get('net_cash_out'))
+    budget = _f(state.get('budget_usd'))
+    orders_sent = []
+
+    # Hard stop: 15 % loss on the managed part, then close and stop for good.
+    if budget > 0 and not pending and not state.get('killed') and pnl < -KILL_LOSS_PCT * budget:
+        state['killed'] = True
+        _event(state, event='KILL_SWITCH', pnl=round(pnl, 2), budget=round(budget, 2))
+    if state.get('killed'):
+        for s in owned:
+            p = mine.get(key(s))
+            if p and not pending:
+                cid = _submit(api, state, s, 'sell', today, qty=p.get('qty'))
+                if cid:
+                    orders_sent.append(cid)
+
+    # Release coins we no longer hold and have no order in flight for.
+    in_flight = {key(r['symbol']) for r in (state.get('orders') or {}).values() if not r.get('accounted')}
+    keep = set(state.get('target_held') or []) if not state.get('killed') else set()
+    state['owned'] = [s for s in owned if key(s) in mine or key(s) in in_flight or s in keep]
+
+    due = (stamp.hour > 0 or stamp.minute >= DUE_MINUTE_UTC) and state.get('decided_utc_day') != today
+    if not due or state.get('killed') or pending or fetch is None:
+        write_state(root, state)
+        return report('KILLED' if state.get('killed') else 'MONITORED', pending_orders=pending,
+                      owned=state['owned'], pnl_usd=round(pnl, 2), budget_usd=round(budget, 2),
+                      orders_sent=orders_sent)
+
+    start = datetime.fromtimestamp(now - trend_shadow.LOOKBACK_DAYS * 86400, UTC).strftime('%Y-%m-%dT00:00:00Z')
+    yesterday = datetime.fromtimestamp(now - 86400, UTC).strftime('%Y-%m-%d')
+    bars = trend_shadow._completed_closes(fetch('crypto', list(SYMBOLS), start), yesterday)
+    closes = {s: [c for _, c in v] for s, v in bars.items() if v[-1][0] == yesterday}
+    if not closes:
+        write_state(root, state)
+        return report('DATA_UNAVAILABLE', owned=state['owned'])
+
+    equity = _f((api.account() or {}).get('equity'))
+    if equity <= 0:
+        write_state(root, state)
+        return report('ACCOUNT_UNAVAILABLE', owned=state['owned'])
+    if budget <= 0:
+        budget = state['budget_usd'] = round(TOTAL_PCT * equity, 2)
+
+    held_before = {s for s in state['owned'] if key(s) in mine}
+    _, held = trend_shadow.crypto_targets(closes, held_before)
+    # A coin without a fresh close keeps its current status.
+    held = set(held) | {s for s in held_before if s not in closes}
+    exits = sorted(held_before - held)
+    entries = sorted(s for s in held - held_before)
+    for s in exits:
+        cid = _submit(api, state, s, 'sell', yesterday, qty=mine[key(s)].get('qty'))
+        if cid:
+            orders_sent.append(cid)
+
+    blocked = []
+    if entries:
+        others = _open_order_symbols(api)
+        candidates = [s for s in entries if key(s) not in positions and key(s) not in others]
+        blocked = [s for s in entries if s not in candidates]
+        if candidates:
+            state['owned'] = sorted(set(state['owned']) | set(candidates))
+            write_state(root, state)  # the old engine sees the claim from here
+            sleep(CLAIM_WAIT_SEC)
+            positions_after = _positions(api)
+            others = _open_order_symbols(api)
+            lost = [s for s in candidates if key(s) in positions_after or key(s) in others]
+            blocked += lost
+            candidates = [s for s in candidates if s not in lost]
+            state['owned'] = [s for s in state['owned'] if s not in lost]
+        held_value = sum(_f(mine[key(s)].get('market_value')) for s in held_before - set(exits))
+        room = TOTAL_PCT * equity - held_value
+        per = min(PER_SYMBOL_PCT * equity, TOTAL_PCT * equity / max(1, len(held)))
+        for s in candidates:
+            notional = min(per, room)
+            if notional < MIN_NOTIONAL:
+                blocked.append(s)
+                state['owned'] = [x for x in state['owned'] if x != s]
+                continue
+            cid = _submit(api, state, s, 'buy', yesterday, notional=notional)
+            if cid:
+                orders_sent.append(cid)
+                room -= notional
+
+    state['target_held'] = sorted(held)
+    state['decided_utc_day'] = today
+    _event(state, event='DECISION', bar_day=yesterday, held=sorted(held), exits=exits,
+           entries=[s for s in entries if s not in blocked], blocked=sorted(set(blocked)),
+           equity=round(equity, 2), pnl=round(pnl, 2))
+    write_state(root, state)
+    return report('DECIDED', bar_day=yesterday, owned=state['owned'], target_held=sorted(held),
+                  exits=exits, blocked=sorted(set(blocked)), orders_sent=orders_sent,
+                  pnl_usd=round(pnl, 2), budget_usd=round(budget, 2))
