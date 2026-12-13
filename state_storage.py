@@ -147,6 +147,7 @@ class StateBackup:
             pass
         try:
             names=[]
+            skipped=[]
             stamp=now.strftime('%Y%m%dT%H%M%SZ')
             for name in FILES:
                 path=self.state/name
@@ -156,8 +157,12 @@ class StateBackup:
                 budget = disk_budget(self.state, refresh=True)
                 # Keep old verified snapshots when a new staging copy would
                 # consume the disk reserve. Do not resize or delete evidence.
+                # An oversized database (learning_v3 is covered by the
+                # encrypted evidence archive) is skipped by name so the
+                # small recovery databases are still snapshotted.
                 if path.stat().st_size > MAX_BYTES or budget['remaining_mb'] * 1024 * 1024 < path.stat().st_size + 8 * 1024 * 1024:
-                    raise ValueError('Snapshot storage budget')
+                    skipped.append(name)
+                    continue
                 with tempfile.TemporaryDirectory(dir=target_dir) as tmpdir:
                     staged=Path(tmpdir)/name
                     with closing(sqlite3.connect('file:'+path.as_posix()+'?mode=ro',uri=True,timeout=5)) as src, closing(sqlite3.connect(str(staged))) as dst:
@@ -173,8 +178,9 @@ class StateBackup:
                         shutil.copyfileobj(source, dest, length=256*1024)
                     os.replace(pending,out)
                     names.append(out.name)
+            self.status['local_snapshot_skipped']=skipped
             if not names:
-                self.status['local_snapshot_error']='no_database_files'
+                self.status['local_snapshot_error']='snapshot_storage_budget' if skipped else 'no_database_files'
             else:
                 marker_tmp=marker.with_suffix('.tmp')
                 marker_tmp.write_text(json.dumps({'timestamp':now.isoformat(),'files':names}),encoding='utf-8')
