@@ -105,6 +105,47 @@ class ConfirmedCoinFeeTests(unittest.TestCase):
         orders = [{"id": "order-b", "symbol": "BTCUSD", "asset_class": "us_equity"}]
         self.assertIsNone(self.report(rows, orders=orders)["symbols"]["BTCUSD"]["realized_gross_usd"])
 
+    def test_conflicting_duplicate_fill_provenance_never_authorizes_fee_match(self):
+        buy, sell = self.roundtrip()
+        for changed in (dict(buy, order_id="another-order"),
+                        dict(buy, asset_class="us_equity"),
+                        dict(buy, symbol="BTCUSD")):
+            for pair in ([buy, changed], [changed, buy]):
+                row = self.report(pair + [sell, self.fee()])["symbols"]["BTCUSD"]
+                self.assertEqual(row["realized_state"], "INCOMPLETE")
+                self.assertIsNone(row["realized_gross_usd"])
+
+    def test_explicit_conflicting_price_currency_is_not_usd_evidence(self):
+        for field in ("currency", "price_currency"):
+            rows = self.roundtrip()
+            rows[0] = dict(rows[0], currency="USD", price_currency="USD")
+            rows[0][field] = "EUR"
+            row = self.report(rows + [self.fee()])["symbols"]["BTCUSD"]
+            self.assertEqual(row["realized_state"], "INCOMPLETE")
+            self.assertIsNone(row["realized_gross_usd"])
+
+    def test_same_price_order_linked_fees_have_bounded_candidate_comparisons(self):
+        class CountedTime(datetime):
+            comparisons = 0
+
+            def __ge__(self, other):
+                type(self).comparisons += 1
+                return super().__ge__(other)
+
+        count = 600
+        stamp = CountedTime(2026, 1, 18, 12, 1, tzinfo=UTC)
+        rows = []
+        for i in range(count):
+            rows.append(self.fill("b"+str(i), "buy", "1", "100", 0))
+            rows.append(self.fee("f"+str(i), order_id="order-b"+str(i), created_at=stamp))
+        rows.append(self.fill("s", "sell", "598.5", "110", 5))
+        row = self.report(rows)["symbols"]["BTCUSD"]
+        self.assertEqual(row["realized_state"], "OK")
+        self.assertEqual(row["realized_gross_usd"], 5985)
+        # Count comparisons, not CI machine wall-clock time. A full rescan
+        # for each fee takes count*count comparisons; indexed lookup is linear.
+        self.assertLess(CountedTime.comparisons, count * 50)
+
     def test_earlier_fully_reconciled_trades_are_not_zero_profit(self):
         rows = self.roundtrip() + [self.fee()]
         later = self.now + timedelta(days=10)
