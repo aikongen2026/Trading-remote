@@ -278,7 +278,8 @@ class ArchiveSchedulingTests(unittest.TestCase):
                     "GITHUB_STEP_SUMMARY": str(summary)}), \
                  patch.object(runner, "handshake", return_value={"equity_session_blocked": True}), \
                  patch.object(runner, "call", return_value=response) as call, \
-                 patch.object(runner, "upload") as upload:
+                 patch.object(runner, "upload") as upload, \
+                 patch.object(runner, "offload_phase", return_value=0):
                 self.assertNotEqual(runner.main(), 0)
                 call.assert_called_once_with("POST", "start", json={})
                 upload.assert_not_called()
@@ -297,7 +298,8 @@ class ArchiveSchedulingTests(unittest.TestCase):
                     "GITHUB_STEP_SUMMARY": str(summary)}), \
                  patch.object(runner, "handshake", return_value={}), \
                  patch.object(runner, "call", return_value=response), \
-                 patch.object(runner, "upload") as upload:
+                 patch.object(runner, "upload") as upload, \
+                 patch.object(runner, "offload_phase", return_value=0):
                 self.assertEqual(runner.main(), 0)
                 upload.assert_not_called()
                 self.assertIn("NO_NEW_UPLOAD", summary.read_text())
