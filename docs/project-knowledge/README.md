@@ -25,3 +25,6 @@ Opprettet 2026-12-05. Dokumentasjonsoppdateringer endrer ikke handelsmotor, risi
 
 ## Gjenbrukbar Skill og GitHub-synkronisering
 Kilde: [Tradingbot marketplace](../../skill-marketplace/README.md). En liten Skill henter alltid oppdatert kunnskapsindeks fra denne branchen, fremfor å inneholde foreldet status. Admin kan importere den støttede GitHub-marketplace-kilden; faktisk installasjon/synk må bekreftes i ChatGPT. Kildebranchen er fortsatt aldri produksjonskode eller deploy-kilde. Endre ikke tredjeparts-Skills. Hold revisjoner av arbeidsmetoden små og gjennomgåtte.
+
+## Overlevering til Claude 2026-12-13
+Les [HANDOVER_CLAUDE.md](HANDOVER_CLAUDE.md) og [HANDOVER_CLAUDE_2.md](HANDOVER_CLAUDE_2.md). Eieren har separat HANDOVER_PRIVAT.md. Ingen produksjonsendring eller aktivert ny koordinator i handover.
