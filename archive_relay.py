@@ -17,7 +17,8 @@ IMMUTABLE_SUB='repo:aikongen2026@'+OWNER_ID+'/Trading-remote@'+REPO_ID+':ref:ref
 LEGACY_SUB='repo:'+REPO+':ref:refs/heads/main'
 PROBE_BYTES=b'Tradingbot recovery probe v1. No trading or personal data.\n'
 WORKFLOW=REPO+'/.github/workflows/automatic-onedrive-archive.yml@refs/heads/main'
-PATHS=frozenset('/api/archive-relay/'+p for p in ('start','status','download','receipt'))
+PATHS=frozenset('/api/archive-relay/'+p for p in ('start','status','download','receipt',
+                                                   'offload-next','offload-download','offload-receipt','offload-verified'))
 RECEIPT='archive_relay_receipt.json'
 ATTEMPT='archive_relay_attempt.json'
 PROFILE='encrypted'
@@ -214,3 +215,64 @@ def register(app,state_dir):
                     'state':body['state'],'job_id':job,'remote_readback_verified':False,
                     'retention_deletion_authorized':False})
         return reply({'ok':True,'remote_readback_verified':False})
+
+    # Learning-data move to OneDrive (learning_offload.py). Same OIDC guard,
+    # same encryption to the owner's recovery key, same upload link.
+    @app.get('/api/archive-relay/offload-next')
+    def offload_next():
+        blocked=guard()
+        if blocked is not None: return blocked
+        import learning_offload
+        chunk=learning_offload.next_chunk(root)
+        if chunk is None:
+            return reply({'chunk':None,'summary':learning_offload.summary(root)})
+        return reply({'chunk':{'day':chunk['day'],'rows':chunk['rows'],'plain_bytes':chunk['plain_bytes']}})
+
+    @app.get('/api/archive-relay/offload-download')
+    def offload_download():
+        blocked=guard()
+        if blocked is not None: return blocked
+        import learning_offload
+        from archive_crypto import configured_public_key
+        try: public_key=configured_public_key()
+        except (ValueError,TypeError):
+            return reply({'error':'owner_recovery_key_not_configured'},429)
+        chunk=learning_offload.next_chunk(root)
+        if chunk is None or request.args.get('day')!=chunk['day']:
+            return reply({'error':'no_chunk'},404)
+        handle=open(chunk['file'],'rb')
+        stream=encrypt_stream(handle,chunk['plain_sha256'],public_key)
+        res=Response(stream,mimetype='application/octet-stream',direct_passthrough=True)
+        res.headers['Cache-Control']='no-store, private'
+        res.headers['X-Content-Type-Options']='nosniff'
+        res.response=ClosingIterator(res.response,handle.close)
+        return res
+
+    @app.post('/api/archive-relay/offload-receipt')
+    def offload_receipt():
+        blocked=guard()
+        if blocked is not None: return blocked
+        if request.content_length is None or not 0<request.content_length<=4096:
+            return reply({'error':'receipt_size'},400)
+        body=request.get_json(silent=True)
+        if not isinstance(body,dict): return reply({'error':'receipt_invalid'},400)
+        import learning_offload
+        out=learning_offload.record_upload(root,body.get('name'),body.get('sha256'),body.get('bytes'),body.get('state'))
+        print('LEARNING_OFFLOAD_RECEIPT '+json.dumps(out,sort_keys=True,default=str),flush=True)
+        return reply(out,400 if out['state']=='RECEIPT_REJECTED' else 200)
+
+    @app.post('/api/archive-relay/offload-verified')
+    def offload_verified():
+        # Only a manual run of the main-branch workflow can confirm that the
+        # file in the owner's OneDrive matched the receipt.
+        if not authorized(request.headers.get('Authorization',''),events=('workflow_dispatch',)):
+            return reply({'error':'relay_identity_required'},401)
+        if not paper(): return reply({'error':'paper_only_required'},403)
+        if request.content_length is None or not 0<request.content_length<=4096:
+            return reply({'error':'verify_size'},400)
+        body=request.get_json(silent=True)
+        if not isinstance(body,dict): return reply({'error':'verify_invalid'},400)
+        import learning_offload
+        out=learning_offload.confirm_verified(root,body.get('name'),body.get('sha256'))
+        print('LEARNING_OFFLOAD_VERIFIED '+json.dumps(out,sort_keys=True,default=str),flush=True)
+        return reply(out,200 if out['state']=='MOVED' else 409)

@@ -501,6 +501,14 @@ def ai_training_scheduler():
                 except Exception as exc:
                     print('XLV_SHORT_FIX_ERROR '+type(exc).__name__,flush=True)
                 try:
+                    # Move old learning snapshots to OneDrive (quiet hours only).
+                    import learning_offload
+                    lo=learning_offload.prepare(trading_bot.STATE_DIR)
+                    if lo.get('state') not in ('NOT_DUE','PENDING','DEFERRED_EQUITY_SESSION'):
+                        print('LEARNING_OFFLOAD '+json.dumps(lo,sort_keys=True),flush=True)
+                except Exception as exc:
+                    print('LEARNING_OFFLOAD_ERROR '+type(exc).__name__,flush=True)
+                try:
                     # Read-only summary of what the dashboard shows, for log-based checks.
                     import status_snapshot
                     if time.monotonic()-snapshot_at>=status_snapshot.INTERVAL_SEC:

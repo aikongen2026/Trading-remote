@@ -5,6 +5,11 @@ on:
     # cooldowns still prevent overlapping or duplicate heavy exports.
     - cron: '37 1,3,5 * * *'
   workflow_dispatch:
+    inputs:
+      offload_verify:
+        description: 'Checked OneDrive copy as name:sha256 (learning-data move)'
+        required: false
+        default: ''
   push:
     branches: [main]
     paths:
@@ -33,4 +38,5 @@ jobs:
       - name: Transfer encrypted evidence only
         env:
           ONEDRIVE_REQUEST_URL: ${{ secrets.ONEDRIVE_REQUEST_URL }}
+          OFFLOAD_VERIFY: ${{ github.event.inputs.offload_verify }}
         run: python scripts/automatic_onedrive_archive.py

@@ -216,9 +216,73 @@ def handle_deferral(response):
     write_summary("DEFERRED",reason)
     return 1
 
+OFFLOAD_NAME=re.compile(r'Tradingbot_Laering_\d{4}-\d{2}-\d{2}_[a-f0-9]{12}\.trbk')
+OFFLOAD_PER_RUN=3
+
+def offload_once(link):
+    """One learning-data chunk: encrypted download, upload, receipt."""
+    r=call('GET','offload-next');safe_http_error('offload_next',r)
+    chunk=r.json().get('chunk')
+    if not chunk: return None
+    day=chunk['day'];expected=int(chunk['plain_bytes'])+454
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}',day) or expected>LIMIT: raise ValueError('offload_chunk')
+    with tempfile.TemporaryDirectory() as tmp:
+        path=Path(tmp)/'pending.trbk';digest=hashlib.sha256();size=0
+        with call('GET','offload-download?day='+day,stream=True) as d:
+            safe_http_error('offload_download',d)
+            with path.open('wb') as out:
+                for part in d.iter_content(1024*1024):
+                    if not part:continue
+                    size+=len(part)
+                    if size>expected:raise ValueError('offload_size')
+                    out.write(part);digest.update(part)
+        with path.open('rb') as src:
+            if src.read(8)!=b'TRBKENC1':raise ValueError('not_encrypted')
+        if size!=expected:raise ValueError('incomplete_envelope')
+        name='Tradingbot_Laering_'+day+'_'+digest.hexdigest()[:12]+'.trbk'
+        final=path.with_name(name);path.rename(final)
+        state=upload(final,link)
+    r=call('POST','offload-receipt',json={'name':name,'sha256':digest.hexdigest(),'bytes':size,'state':state})
+    safe_http_error('offload_receipt',r)
+    print('LEARNING_OFFLOAD '+state+' '+name+' bytes='+str(size)+' sha256='+digest.hexdigest()+' result='+str(r.json().get('state')),flush=True)
+    return state
+
+def offload_phase(link):
+    """Never fails the archive job; reports its own outcome."""
+    verify=os.getenv('OFFLOAD_VERIFY','').strip()
+    if verify and os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch':
+        name,_,sha=verify.partition(':')
+        if not OFFLOAD_NAME.fullmatch(name) or not re.fullmatch(r'[a-f0-9]{64}',sha):
+            raise ValueError('offload_verify_input')
+        r=call('POST','offload-verified',json={'name':name,'sha256':sha})
+        print('LEARNING_OFFLOAD_VERIFIED status='+str(r.status_code)+' result='+str(r.json().get('state')),flush=True)
+        return 0 if r.status_code==200 else 1
+    for _ in range(OFFLOAD_PER_RUN):
+        state=offload_once(link)
+        if state not in CONFIRMED_STATES: break
+    return 0
+
 def main():
     link=os.environ.get('ONEDRIVE_REQUEST_URL','').strip()
     if not link: raise ValueError('file_request_missing')
+    if os.getenv('GITHUB_EVENT_NAME')=='push':
+        return archive_main(link)
+    if os.getenv('OFFLOAD_VERIFY','').strip():
+        return offload_phase(link)  # a manual check run moves nothing else
+    try:
+        code=archive_main(link)
+    except Exception as e:
+        status=getattr(getattr(e,'response',None),'status_code',None)
+        print('ARCHIVE_RELAY_FAILED '+type(e).__name__+(' status='+str(status) if isinstance(status,int) else ''),flush=True)
+        code=1
+    try:
+        offload=offload_phase(link)
+    except Exception as e:
+        print('LEARNING_OFFLOAD_FAILED '+type(e).__name__,flush=True)
+        offload=1
+    return code or offload
+
+def archive_main(link):
     state=handshake()
     # Never start another large export merely because code was updated.
     if os.getenv('GITHUB_EVENT_NAME')=='push':
