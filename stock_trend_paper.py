@@ -1,0 +1,279 @@
+"""Stock and ETF trend engine with Alpaca PAPER orders. Never LIVE.
+
+Owner plan 13 Dec 2026: move the core strategy from intraday trading to
+trend following with longer holds. One engine for stocks and ETFs:
+
+* ETFs (global and multi-asset, ``ETFS``) are held while the last close is
+  above their 200-day average.
+* Other stocks from the bot's universe are held while the last close is
+  above their 100-day average, and only while SPY is above its 200-day
+  average.
+* Decisions are made once per week, on the first regular session of the
+  ISO week, at least 30 minutes after the open, from completed daily bars.
+  Names that left the trend are sold in full, new trend names are bought
+  with a fractional market order. Existing holdings are not resized.
+
+Risk rules are shared with the crypto engine (``trend_risk``): 20 % of
+PAPER equity in total, at most 2 % per name, and a hard stop after a 15 %
+loss on the managed part. A name the engine owns is listed in this
+module's state file, and the old engine skips it entirely. The engine only
+claims a name when the account holds no position and no open order in it.
+Orders carry the client order id prefix ``tbp-strend-``.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+import trend_risk
+import trend_shadow
+from crypto_trend_paper import _event, _f, _reconcile, key
+
+SCHEMA = 'stock_trend_paper_v1'
+STATE_FILE = 'stock_trend_paper.json'
+PAPER_BASE = 'https://paper-api.alpaca.markets'
+TAG = 'tbp-strend-'
+KIND = 'stocks'
+REGIME = 'SPY'
+STOCK_SMA = trend_shadow.STOCK_SMA      # 100
+ETF_SMA = 200
+REGIME_SMA = trend_shadow.REGIME_SMA    # 200
+MIN_AFTER_OPEN_MIN = 30                 # minutes to close must be at most this far from a full session
+FULL_SESSION_MIN = 390
+CLAIM_WAIT_SEC = 30
+ETFS = ('SPY', 'EFA', 'EWJ', 'EWG', 'EWU', 'EWC', 'EWA', 'EEM', 'FXI', 'INDA', 'EWZ',
+        'GLD', 'SLV', 'TLT', 'IEF', 'DBC', 'VNQ', 'USO', 'UUP')
+
+_owned_cache = {'mtime': None, 'owned': frozenset()}
+
+
+def read_state(root):
+    try:
+        data = json.loads((Path(root) / STATE_FILE).read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) and data.get('schema') == SCHEMA else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(root, state):
+    path = Path(root) / STATE_FILE
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(state, separators=(',', ':'), sort_keys=True), encoding='utf-8')
+    os.replace(tmp, path)
+
+
+def owned_symbols(root):
+    """Names the trend engine owns, for the old engine to skip.
+
+    Cached by file time. A read error after the file existed keeps the last
+    known set, so a trend position is never handed to the old engine.
+    """
+    path = Path(root) / STATE_FILE
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        return _owned_cache['owned']
+    if mtime != _owned_cache['mtime']:
+        state = read_state(root)
+        if state:
+            _owned_cache['owned'] = frozenset(key(s) for s in state.get('owned') or [])
+            _owned_cache['mtime'] = mtime
+    return _owned_cache['owned']
+
+
+def universe(root):
+    return sorted(set(trend_shadow.universe(root)) | set(ETFS))
+
+
+def targets(closes):
+    """closes: {symbol: [close, ...] oldest first}. Returns (held set, regime)."""
+    spy = closes.get(REGIME) or []
+    spy_avg = trend_shadow._sma(spy, REGIME_SMA)
+    risk_on = spy_avg is not None and spy[-1] > spy_avg
+    held = set()
+    for s, c in closes.items():
+        if s in ETFS:
+            avg = trend_shadow._sma(c, ETF_SMA)
+            if avg is not None and c[-1] > avg:
+                held.add(s)
+        elif risk_on:
+            avg = trend_shadow._sma(c, STOCK_SMA)
+            if avg is not None and c[-1] > avg:
+                held.add(s)
+    regime = 'RISK_ON' if risk_on else ('RISK_OFF' if spy_avg is not None else 'REGIME_HISTORY_SHORT')
+    return held, regime
+
+
+def _positions(api):
+    return {key(p.get('symbol')): p for p in (api.positions() or []) if _f(p.get('qty')) > 0}
+
+
+def _open_order_symbols(api):
+    orders = api.get_orders(limit=200, status='open', nested=False) or []
+    return {key(o.get('symbol')) for o in orders if isinstance(o, dict)}
+
+
+def _submit(api, state, symbol, side, week, *, notional=None, qty=None, now=None):
+    cid = f'{TAG}{key(symbol).lower()}-{week.replace("-", "")}-{side[0]}'
+    if cid in (state.get('orders') or {}):
+        return None
+    rec = {'symbol': symbol, 'side': side, 'day': week, 'accounted': False,
+           'kind': 'market', 'submitted_at': now}
+    if notional is not None:
+        notional = math.floor(notional * 100) / 100  # never round above the limit
+        rec['notional'] = notional
+    state.setdefault('orders', {})[cid] = rec
+    try:
+        if side == 'buy':
+            api.submit_notional_order(symbol, 'buy', notional, tif='day',
+                                      order_type='market', client_order_id=cid)
+        else:
+            api.submit_order(symbol, 'sell', qty, tif='day', order_type='market', client_order_id=cid)
+    except Exception as exc:  # noqa: BLE001 - reconciled by client order id next tick
+        rec['submit_error'] = type(exc).__name__
+    return cid
+
+
+def _session_ready(clock, now):
+    """Regular session open and at least MIN_AFTER_OPEN_MIN minutes old."""
+    if not isinstance(clock, dict) or clock.get('is_open') is not True:
+        return False
+    close = clock.get('next_close')
+    try:
+        close_ts = datetime.fromisoformat(str(close).replace('Z', '+00:00')).timestamp()
+    except ValueError:
+        return False
+    left_min = (close_ts - now) / 60
+    return 10 <= left_min <= FULL_SESSION_MIN - MIN_AFTER_OPEN_MIN
+
+
+def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, sleep=time.sleep):
+    """Monitor on every call; decide once per ISO week during the session."""
+    def report(status, **kw):
+        return {'schema': SCHEMA, 'state': status, 'paper_only': True, **kw}
+    if paper is not True or str(trading_base).rstrip('/') != PAPER_BASE:
+        return report('PAPER_REQUIRED')
+    if api is None:
+        return report('NO_API')
+    now = time.time() if now is None else now
+    stamp = datetime.fromtimestamp(now, UTC)
+    iso = stamp.isocalendar()
+    week = f'{iso[0]}-W{iso[1]:02d}'
+    state = read_state(root) or {'schema': SCHEMA, 'owned': [], 'orders': {}, 'net_cash_out': 0.0,
+                                 'killed': False, 'history': []}
+    _reconcile(api, state, now)
+    pending = sum(1 for r in (state.get('orders') or {}).values() if not r.get('accounted'))
+    positions = _positions(api)
+    owned = list(state.get('owned') or [])
+    mine = {key(s): positions[key(s)] for s in owned if key(s) in positions}
+    market_value = sum(_f(p.get('market_value')) for p in mine.values())
+    pnl = market_value - _f(state.get('net_cash_out'))
+    budget = _f(state.get('budget_usd'))
+    orders_sent = []
+    session_ok = None
+
+    def session():
+        nonlocal session_ok
+        if session_ok is None:
+            try:
+                session_ok = _session_ready(api.clock(), now)
+            except Exception:  # noqa: BLE001 - no session, no orders
+                session_ok = False
+        return session_ok
+
+    # Hard stop: 15 % loss on the managed part, then close and stop for good.
+    if not pending and not state.get('killed') and trend_risk.kill_hit(pnl, budget, KIND):
+        state['killed'] = True
+        _event(state, event='KILL_SWITCH', pnl=round(pnl, 2), budget=round(budget, 2))
+    if state.get('killed') and mine and not pending and session():
+        for s in owned:
+            p = mine.get(key(s))
+            if p:
+                cid = _submit(api, state, s, 'sell', stamp.strftime('%Y-%m-%d'), qty=p.get('qty'), now=now)
+                if cid:
+                    orders_sent.append(cid)
+
+    in_flight = {key(r['symbol']) for r in (state.get('orders') or {}).values() if not r.get('accounted')}
+    keep = set(state.get('target_held') or []) if not state.get('killed') else set()
+    state['owned'] = [s for s in owned if key(s) in mine or key(s) in in_flight or s in keep]
+
+    due = state.get('decided_week') != week
+    if not due or state.get('killed') or pending or fetch is None or not session():
+        write_state(root, state)
+        return report('KILLED' if state.get('killed') else 'MONITORED', pending_orders=pending,
+                      owned=state['owned'], pnl_usd=round(pnl, 2), budget_usd=round(budget, 2),
+                      orders_sent=orders_sent)
+
+    start = datetime.fromtimestamp(now - trend_shadow.LOOKBACK_DAYS * 86400, UTC).strftime('%Y-%m-%dT00:00:00Z')
+    yesterday = datetime.fromtimestamp(now - 86400, UTC).strftime('%Y-%m-%d')
+    bars = trend_shadow._completed_closes(fetch('stocks', universe(root), start), yesterday)
+    day = bars[REGIME][-1][0] if bars.get(REGIME) else None
+    closes = {s: [c for _, c in v] for s, v in bars.items() if day and v[-1][0] == day}
+    if not closes:
+        write_state(root, state)
+        return report('DATA_UNAVAILABLE', owned=state['owned'])
+
+    equity = _f((api.account() or {}).get('equity'))
+    if equity <= 0:
+        write_state(root, state)
+        return report('ACCOUNT_UNAVAILABLE', owned=state['owned'])
+    if budget <= 0:
+        budget = state['budget_usd'] = trend_risk.budget_for(equity, KIND)
+
+    held_before = {s for s in state['owned'] if key(s) in mine}
+    held, regime = targets(closes)
+    # A name without a fresh close keeps its current status.
+    held |= {s for s in held_before if s not in closes}
+    exits = sorted(held_before - held)
+    entries = sorted(held - held_before)
+    for s in exits:
+        cid = _submit(api, state, s, 'sell', week, qty=mine[key(s)].get('qty'), now=now)
+        if cid:
+            orders_sent.append(cid)
+
+    blocked = []
+    allowed = trend_risk.control_allows_entries(root)
+    if entries and not allowed:
+        blocked = list(entries)
+    elif entries:
+        others = _open_order_symbols(api)
+        candidates = [s for s in entries if key(s) not in positions and key(s) not in others]
+        blocked = [s for s in entries if s not in candidates]
+        if candidates:
+            state['owned'] = sorted(set(state['owned']) | set(candidates))
+            write_state(root, state)  # the old engine sees the claim from here
+            sleep(CLAIM_WAIT_SEC)
+            positions_after = _positions(api)
+            others = _open_order_symbols(api)
+            lost = [s for s in candidates if key(s) in positions_after or key(s) in others]
+            blocked += lost
+            candidates = [s for s in candidates if s not in lost]
+            state['owned'] = [s for s in state['owned'] if s not in lost]
+        held_value = sum(_f(mine[key(s)].get('market_value')) for s in held_before - set(exits))
+        left = trend_risk.room(equity, held_value, KIND)
+        per = trend_risk.slot_notional(equity, len(held), KIND)
+        for s in candidates:
+            notional = min(per, left)
+            if notional < trend_risk.MIN_NOTIONAL:
+                blocked.append(s)
+                state['owned'] = [x for x in state['owned'] if x != s]
+                continue
+            cid = _submit(api, state, s, 'buy', week, notional=notional, now=now)
+            if cid:
+                orders_sent.append(cid)
+                left -= notional
+
+    state['target_held'] = sorted(held)
+    state['decided_week'] = week
+    state['regime'] = regime
+    _event(state, event='DECISION', bar_day=day, week=week, regime=regime, held=sorted(held),
+           exits=exits, entries=[s for s in entries if s not in blocked], blocked=sorted(set(blocked)),
+           entries_allowed=allowed, equity=round(equity, 2), pnl=round(pnl, 2))
+    write_state(root, state)
+    return report('DECIDED', bar_day=day, week=week, regime=regime, owned=state['owned'],
+                  target_held=sorted(held), exits=exits, blocked=sorted(set(blocked)),
+                  orders_sent=orders_sent, pnl_usd=round(pnl, 2), budget_usd=round(budget, 2))

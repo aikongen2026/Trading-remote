@@ -3,6 +3,8 @@ import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 
+import json
+
 import crypto_trend_paper as ct
 
 PAPER = 'https://paper-api.alpaca.markets'
@@ -93,6 +95,10 @@ class Base(unittest.TestCase):
         self.api = FakeApi()
         self.bars = daily({'BTC/USD': [100.0] * 25 + [101.0], 'ETH/USD': [100.0] * 26})
         ct._owned_cache.update(mtime=None, owned=frozenset())
+        self.control(armed=True, paused=False, kill=False)
+
+    def control(self, **kw):
+        (self.root / 'control.json').write_text(json.dumps(kw), encoding='utf-8')
 
     def tearDown(self):
         self.dir.cleanup()
@@ -163,6 +169,24 @@ class DecisionTests(Base):
         self.assertEqual(self.api.submitted[-1][0], 'sell')
         self.tick('2026-12-15 00:20')
         self.assertEqual(ct.owned_symbols(self.root), frozenset())
+
+
+class ControlTests(Base):
+    def test_paused_or_killed_controls_block_new_buys(self):
+        for control in ({'armed': True, 'paused': True}, {'armed': True, 'kill': True}, {'armed': False}):
+            self.control(**control)
+            result = ct.tick(self.root, epoch('2026-12-14 00:15'), paper=True, trading_base=PAPER,
+                             api=self.api, fetch=self.fetch, sleep=lambda s: None)
+            self.assertEqual(result['blocked'], ['BTC/USD'])
+            self.assertEqual(self.api.submitted, [])
+            (self.root / ct.STATE_FILE).unlink()
+
+    def test_limits_come_from_shared_rules(self):
+        import trend_risk
+        self.assertEqual((ct.TOTAL_PCT, ct.PER_SYMBOL_PCT, ct.KILL_LOSS_PCT),
+                         (trend_risk.LIMITS['crypto']['total'], trend_risk.LIMITS['crypto']['per_symbol'],
+                          trend_risk.LIMITS['crypto']['kill_loss']))
+        self.assertEqual((ct.TOTAL_PCT, ct.PER_SYMBOL_PCT, ct.KILL_LOSS_PCT), (0.20, 0.07, 0.15))
 
 
 class KillSwitchTests(Base):

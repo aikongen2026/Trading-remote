@@ -142,6 +142,7 @@ def build(state_dir, now=None, memory=None):
     saxo = _read(root / 'saxo_sim_status.json')
     trend = _read(root / 'trend_shadow.json')
     crypto = _read(root / 'crypto_trend_paper.json')
+    stock_trend = _read(root / 'stock_trend_paper.json')
 
     positions = {}
     for sym, row in (st.get('symbols') or {}).items():
@@ -193,6 +194,12 @@ def build(state_dir, now=None, memory=None):
                                'target_held': crypto.get('target_held'),
                                'decided_utc_day': crypto.get('decided_utc_day'),
                                'last_event': crypto_hist[-1] if crypto_hist else None} if crypto else None,
+        'stock_trend_paper': {'killed': stock_trend.get('killed'), 'owned': stock_trend.get('owned'),
+                              'budget_usd': stock_trend.get('budget_usd'),
+                              'net_cash_out': _num(stock_trend.get('net_cash_out')),
+                              'regime': stock_trend.get('regime'),
+                              'decided_week': stock_trend.get('decided_week'),
+                              'last_event': (stock_trend.get('history') or [None])[-1]} if stock_trend else None,
         'trend_shadow': {'last': trend_hist[-1], 'days': len(trend_hist)} if trend_hist else None,
         'storage_backup': st.get('storage_backup'),
         'storage': {k: budget.get(k) for k in ('used_mb', 'remaining_mb', 'new_entries_blocked')},

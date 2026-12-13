@@ -40,6 +40,7 @@ from resource_policy import disk_budget, merge_stream_bars, stream_quotes_first,
 from quote_fallback import FlatQuoteFallback, priority_symbols
 from paper_research import persist_candles, SYMBOLS as RESEARCH_SYMBOLS
 from execution_guard import ExecutionGuard
+import trend_risk
 from adaptive_edge import AdaptiveRouter, ShadowLab, dynamic_universe, sector_confirmation
 from runtime_audit import RuntimeAudit, EntryConfirmation, supervise_stocks, epoch
 from broker_history import BrokerHistory
@@ -2330,9 +2331,15 @@ def main() -> None:
                 broker_fresh = False
             supervision = stale_broker_supervision(pos_raw)
             if broker_fresh:
+                try:
+                    from stock_trend_paper import owned_symbols as _stock_trend_owned
+                    trend_skip = _stock_trend_owned(STATE_DIR)
+                except Exception:
+                    trend_skip = frozenset()
                 supervision = supervise_stocks(api, pos_raw, orders, trade_plans, execution_guard,
                                                control, clk, runtime_audit,
-                                               open_orders=cached_open_orders.get("value") or [])
+                                               open_orders=cached_open_orders.get("value") or [],
+                                               skip=trend_skip)
                 save_trade_plans(trade_plans)
             else:
                 notes.append("Broker data stale: entries blocked; stock protection status unverified")
@@ -2461,6 +2468,17 @@ def main() -> None:
                         "error": "",
                         "debug": {},
                     }
+                    # Names owned by the stock/ETF trend engine are left entirely
+                    # to it: no entries and no exits from this loop.
+                    try:
+                        from stock_trend_paper import owned_symbols as _stock_trend_owned
+                        stock_trend_owned = symbol_key(sym) in _stock_trend_owned(STATE_DIR)
+                    except Exception:
+                        stock_trend_owned = False
+                    if stock_trend_owned:
+                        st["action"] = "TREND_ENGINE_OWNED"
+                        symbols_state[sym] = st
+                        continue
 
                     quote_is_stale_early = True
                     try:
@@ -3104,6 +3122,11 @@ def main() -> None:
                             elif qty < 1:
                                 st["action"] = "SIZE_TOO_SMALL"
                             else:
+                                if not trend_risk.legacy_entries_enabled():
+                                    # Trend is the core strategy: this engine only collects data.
+                                    st["action"] = trend_risk.LEGACY_DATA_ONLY_ACTION
+                                    symbols_state[sym] = st
+                                    continue
                                 if not entry_control_allows(safe_read_json(CONTROL_PATH, {}), "STOCK", market_mode, research_entry=profit_plan is not None and profit_plan.entry_policy != "strict"):
                                     st["action"] = "WAIT_CONTROL_CHANGED"
                                     symbols_state[sym] = st
@@ -3693,6 +3716,11 @@ def main() -> None:
                                 elif crypto_position_count >= crypto_max_positions:
                                     st["action"] = "MAX_CRYPTO_POSITIONS"
                                 else:
+                                    if not trend_risk.legacy_entries_enabled():
+                                        # Trend is the core strategy: this engine only collects data.
+                                        st["action"] = trend_risk.LEGACY_DATA_ONLY_ACTION
+                                        symbols_state[sym] = st
+                                        continue
                                     if not entry_control_allows(safe_read_json(CONTROL_PATH, {}), "CRYPTO", market_mode, research_entry=profit_plan is not None and profit_plan.entry_policy != "strict"):
                                         st["action"] = "WAIT_CONTROL_CHANGED"
                                         symbols_state[sym] = st

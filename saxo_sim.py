@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 import requests
+import trend_risk
 
 
 log = logging.getLogger(__name__)
@@ -676,6 +677,9 @@ class SaxoSimEngine:
                         action = "SIM_EXIT"
                     except Exception as exc:
                         action = f"EXIT_ERROR:{type(exc).__name__}"
+            elif signal > 0 and not trend_risk.legacy_entries_enabled():
+                # Trend is the core strategy: this intraday SIM engine only collects data.
+                action = trend_risk.LEGACY_DATA_ONLY_ACTION
             elif (
                 signal > 0 and price is not None and closes and self._oslo_open() and self._control_allows_orders()
                 and len(positions) < self.max_positions and delayed <= 15
