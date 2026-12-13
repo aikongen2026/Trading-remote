@@ -37,6 +37,25 @@ def _date(value):
     return parsed.astimezone(UTC) if parsed is not None and parsed.tzinfo is not None else None
 
 
+def reconciliation_health(meta,now):
+    """A successful refresh is not proof that all realized P/L is known."""
+    if not isinstance(meta,dict) or meta.get("status")!="OK":
+        return "STALE" if isinstance(meta,dict) and meta.get("status")=="STALE" else "UNAVAILABLE"
+    now,asof=_date(now),_date(meta.get("asof"))
+    if now is None or asof is None or asof>now:
+        return "UNAVAILABLE"
+    if (now-asof).total_seconds()>REALIZED_MAX_AGE_SEC:
+        return "STALE"
+    counts=[meta.get(k) for k in ("incomplete_rows","report_incomplete_rows","history_rows_omitted")]
+    if meta.get("reason") or meta.get("reconciliation_state")=="INCOMPLETE":
+        return "INCOMPLETE"
+    if any(type(n) is int and n>0 for n in counts):
+        return "INCOMPLETE"
+    if any(type(n) is not int or n<0 for n in counts):
+        return "UNAVAILABLE"
+    return "OK"
+
+
 def dashboard_symbol_pnl(symbols, report, positions, positions_asof, *,
                          positions_reconciled=True, crypto_symbols=(), now=None):
     """Return (display_symbols, metadata) with explicit basis, age and unknowns.
@@ -146,5 +165,18 @@ def dashboard_symbol_pnl(symbols, report, positions, positions_asof, *,
                     history_rows_omitted=max(0, len(recent)-MAX_HISTORY_ROWS),
                     realized_value_rows=sum(row["pnl"]["realized_state"] == "OK" for row in display.values()),
                     open_value_rows=sum(row["pnl"]["open_state"] == "OK" for row in display.values()),
-                    incomplete_rows=sum(row["pnl"]["realized_state"] == "INCOMPLETE" for row in display.values()))
+                    incomplete_rows=sum(row["pnl"]["realized_state"] == "INCOMPLETE" for row in display.values()),
+                    report_incomplete_rows=sum(row.get("realized_state")=="INCOMPLETE" or
+                        (row.get("realized_state")=="OK" and _number(row.get("realized_gross_usd")) is None)
+                        for row in records.values()),
+                    positions_status="OK" if position_fresh else
+                        "STALE" if quantities is not None and position_at else "UNAVAILABLE")
+    if position_fresh:
+        held={symbol for symbol,qty in quantities.items() if qty}
+        valued={canonical_symbol(name) for name,row in display.items()
+                if row["pnl"]["open_state"]=="OK"}
+        metadata.update(open_positions_count=len(held),open_unverified_rows=len(held-valued))
+    else:
+        metadata.update(open_positions_count=None,open_unverified_rows=None)
+    metadata["reconciliation_state"]=reconciliation_health(metadata,now)
     return display, metadata

@@ -569,6 +569,23 @@ def fit(rows,features,target='net_mark'):
     return out
 
 
+def fit_crypto_reference(rows,*,complete=True):
+    """Fit fixed-horizon price references separately from recorded-plan exits."""
+    from v7_plan_learning import CRYPTO_FEATURES,PLAN_FEATURES
+    fitted=fit(rows if complete else [],CRYPTO_FEATURES+PLAN_FEATURES,'net_mark')
+    if not complete:
+        fitted.update(state='PARTIAL_EVIDENCE',samples=len(rows))
+    keys=('state','target','samples','features','model','development','holdout',
+          'development_days','holdout_days','split_utc','last_sample_utc','embargoed',
+          'brier','baseline_brier','beats_baseline','high_score_count',
+          'high_score_mean_net_mark_bps','high_score_cost_stress_bps')
+    out={k:fitted[k] for k in keys if k in fitted}
+    out.update(cohort='v7_crypto_indicative_open_close_v1',
+               basis='fixed_horizon_price_reference_not_plan_exit_or_fill',
+               activation_ready=False,order_authority=False,auto_promotion=False)
+    return out
+
+
 def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_selection=None,history_fetch=None):
     from paper_research import SYMBOLS,clean_bars,RESEARCH_BARS
     now=time.time() if now is None else now
@@ -633,8 +650,10 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
     models['target_crypto']=fit(crypto,CFEATURES,'target_first')
     del crypto
     if not memory_ok(): raise RuntimeError('ai_memory_deferred')
+    reference_rows=[]
     crypto_meta=crypto_paths(root,v7['candidates'],now,history,v7['groups']['CRYPTO'],
-                            v7['coverage']['CRYPTO'],memory_ok=memory_ok,recovery=recovery)
+                            v7['coverage']['CRYPTO'],memory_ok=memory_ok,recovery=recovery,
+                            reference_rows=reference_rows)
     v7meta=v7['metadata']
     v7meta['path_recovery']=recovery.apply(v7['groups'],v7['coverage'])
     v7meta['path_reader']=PATH_READER
@@ -657,6 +676,10 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
             fitted.update(order_authority=False,auto_promotion=False,cohort=SCHEMA,
                           activation_ready=False)
             models['v7_'+kind.lower()+'_'+market.lower()]=fitted
+    if not memory_ok(): raise RuntimeError('ai_memory_deferred')
+    reference_fit=fit_crypto_reference(reference_rows,complete=not v7meta['partial'])
+    crypto_meta['indicative_reference']['entry_fit']={k:v for k,v in reference_fit.items() if k!='model'}
+    del reference_rows
     sources['v7_plan_learning']=v7meta
     del v7
     from v7_historical_replay import train_replay
@@ -705,6 +728,7 @@ def train(root,history,reports,prior,*,now=None,memory_ok=lambda:True,stock_sele
     result={'version':VERSION,'mode':'PAPER_SHADOW_ONLY','asof':iso(now),
             'independent_market_history':independent,
             'models':models,'sources':sources,'knowledge':knowledge(reports,prior),
+            'research_only_models':{'crypto_recorded_horizon_reference':reference_fit},
             'auto_promotion':False,'order_authority':False,
             'trained_models':sum(m['model'] is not None for m in models.values())}
     result['model_id']=hashlib.sha256(json.dumps(models,sort_keys=True,allow_nan=False).encode()).hexdigest()[:16]
@@ -739,7 +763,13 @@ def supervise(root,now=None):
     if (mem.get('cgroup_working_set_headroom_bytes') or 0)<128*1048576: alerts.append('LOW_OR_UNKNOWN_MEMORY')
     if not ai.get('trained_models'): alerts.append('NO_TRAINED_MODEL')
     if not any(m.get('beats_baseline') for m in ai.get('models',{}).values()): alerts.append('NO_MODEL_BEATS_BASELINE')
-    if (status.get('symbol_pnl') or {}).get('status')!='OK': alerts.append('PNL_NOT_VERIFIED')
+    from symbol_pnl_view import reconciliation_health
+    pnl_meta=status.get('symbol_pnl')
+    pnl_meta=pnl_meta if isinstance(pnl_meta,dict) else {}
+    pnl_state=reconciliation_health(pnl_meta,now)
+    if (pnl_state!='OK' or pnl_meta.get('positions_status')!='OK'
+            or pnl_meta.get('open_unverified_rows')!=0):
+        alerts.append('PNL_NOT_VERIFIED')
     fitted_at=epoch(ai.get('asof'))
     age_hours=(now-fitted_at)/3600 if fitted_at is not None and fitted_at<=now else None
     if ai.get('trained_models') and ai.get('version')!=VERSION: alerts.append('MODEL_VERSION_BEHIND')
@@ -784,6 +814,9 @@ def supervise(root,now=None):
             'fitted_model_version':ai.get('version'),'model_storage':ai.get('storage_mode'),'model_age_hours':round(age_hours,2) if age_hours is not None else None,
             'summary_storage_allowed':small_research_allowed(disk),
             'signals':signals,'predictions':predictions,'alerts':alerts,
+            'pnl_reconciliation':{'state':pnl_state,
+                **{k:pnl_meta.get(k) for k in ('asof','reason','incomplete_rows','report_incomplete_rows',
+                    'history_rows_omitted','positions_status','open_unverified_rows')}},
             'knowledge':knowledge_metadata(),'recommendations':recommendations(alerts),
             'disk_remaining_mb':disk.get('remaining_mb'),'order_authority':False,
             'working_set_headroom_mb':round(mem['cgroup_working_set_headroom_bytes']/1048576,1)

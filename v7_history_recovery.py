@@ -56,6 +56,25 @@ def checked_window(index, observed, at, n):
     return [index[at+i*60] for i in range(n)],None
 
 
+def cached_window_index(db,feed,symbol,at,n,now):
+    """Read and authenticate the immutable response; empty is distinct."""
+    key=f'{feed}:{symbol}:{at}:{n}'
+    cached=db.execute(
+        "SELECT digest,substr(payload,1,?) FROM records WHERE kind=? AND record_key=? LIMIT 2",
+        (MAX_PAYLOAD+1,KIND,key)).fetchall()
+    if not cached:
+        return None
+    if len(cached)!=1:
+        raise ValueError('history_cache_conflict')
+    digest,raw=cached[0]
+    if len(raw)>MAX_PAYLOAD or hashlib.sha256(raw).hexdigest()!=digest:
+        raise ValueError('history_cache_digest')
+    data=json.loads(raw)
+    if (data.get('feed'),data.get('symbol'),data.get('start'),data.get('minutes'))!=(feed,symbol,at,n):
+        raise ValueError('history_cache_identity')
+    return window_index(data.get('bars'),at,n,now)
+
+
 def compatible(index, observed, at, n):
     """Compare every observed minute before using an entire alternative path."""
     return checked_window(index,observed,at,n)[0]
@@ -126,19 +145,8 @@ class Recovery:
                 if path.is_symlink() or time.monotonic()>=deadline or not self.memory_ok():
                     return None
                 with closing(readonly(path,deadline)) as db:
-                    cached=db.execute(
-                        "SELECT digest,substr(payload,1,?) FROM records WHERE kind=? AND record_key=? LIMIT 2",
-                        (MAX_PAYLOAD+1,KIND,key)).fetchall()
-                    if cached:
-                        if len(cached)!=1:
-                            raise ValueError('history_cache_conflict')
-                        digest,raw=cached[0]
-                        if len(raw)>MAX_PAYLOAD or hashlib.sha256(raw).hexdigest()!=digest:
-                            raise ValueError('history_cache_digest')
-                        data=json.loads(raw)
-                        if (data.get('feed'),data.get('symbol'),data.get('start'),data.get('minutes'))!=(feed,symbol,at,n):
-                            raise ValueError('history_cache_identity')
-                        index=window_index(data.get('bars'),at,n,self.now)
+                    index=cached_window_index(db,feed,symbol,at,n,self.now)
+                    if index is not None:
                         bars,reason=checked_window(index,observed,at,n)
                         self.counts['cached_complete' if bars else 'cached_unusable']+=1
                         if reason:
@@ -184,6 +192,61 @@ class Recovery:
         if self.fetch is not None and len(self.queued[group])<MAX_PER_COHORT:
             self.queued[group].append((key,feed,symbol,candidate,dict(observed),at,n))
             self.counts['queued']+=1
+        return None
+
+    def reference_window(self,symbol,candidate,observed,deadline):
+        """Recover only a corroborated same-feed endpoint window; no network.
+
+        Both endpoints must exist in one source. All known observations must
+        agree. Missing interior minutes or zero volume are usable solely as
+        indicative endpoint marks, never as a strict plan or execution label.
+        """
+        from trading_intelligence_v6 import readonly
+        from market_learning import UNIVERSE
+        _,at,_,_,g,_,held=candidate
+        n=held['minutes'] if held else g['minutes']
+        if (symbol not in UNIVERSE or type(n) is not int or not 1<=n<=60
+                or at%60 or at+n*60>self.now
+                or (at in observed and at+(n-1)*60 in observed)):
+            return None
+        at=int(at)
+        path=self.root/NAME
+        if not path.is_file() or path.is_symlink():
+            return None
+        def conflict(index,known):
+            return any(t in index and index[t]!=b for t,b in known.items())
+        def complete(index,known):
+            return (at in index and at+(n-1)*60 in index
+                    and all(t in index and index[t]==b for t,b in known.items()))
+        try:
+            if time.monotonic()>=deadline or not self.memory_ok():
+                return None
+            with closing(readonly(path,deadline)) as db:
+                cached=cached_window_index(db,'crypto',symbol,at,n,self.now)
+                if cached is not None:
+                    if conflict(cached,observed):
+                        self.counts['reference_archive_conflict']+=1
+                        return None
+                    if complete(cached,observed):
+                        self.counts['reference_cached_complete']+=1
+                        return cached
+                    observed={**observed,**cached}
+                if time.monotonic()>=deadline or not self.memory_ok():
+                    return None
+                rows=db.execute(
+                    "SELECT t,o,h,l,c,v FROM crypto_bars WHERE source='crypto_rest_backfill' "
+                    "AND symbol=? AND t>=? AND t<? ORDER BY t LIMIT ?",
+                    (symbol,at,at+n*60,2*n+1)).fetchall()
+                index=window_index([dict(r) for r in rows],at,n,self.now)
+                if conflict(index,observed):
+                    self.counts['reference_archive_conflict']+=1
+                    return None
+                if complete(index,observed):
+                    self.counts['reference_rest_complete']+=1
+                    return index
+                self.counts['reference_archive_incomplete']+=1
+        except (sqlite3.Error,OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError):
+            self.counts['reference_archive_unusable']+=1
         return None
 
     def apply(self,groups,coverage):

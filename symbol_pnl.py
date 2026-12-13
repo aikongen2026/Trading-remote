@@ -86,6 +86,40 @@ def _cash_activity(row, kind):
     return True
 
 
+SHORT_SIDES=frozenset({"sell_short","sell_short_exempt"})
+
+
+def cash_crypto_fee(row):
+    """Recognize only a posted, explicit USD cash debit, not a coin fee.
+
+    Alpaca charges crypto fees in the received asset; USD-spot sales can
+    incur USD cash fees. A coin-quantity deduction can also carry currency
+    USD and a reference price, so currency alone never proves cash-only.
+    Gross trade P/L excludes cash fees, without allocating them to symbols.
+    https://docs.alpaca.markets/us/docs/crypto-fees
+    """
+    if (not isinstance(row,dict)
+            or str(row.get("activity_type") or row.get("type") or "").upper()!="CFEE"
+            or not row.get("id") or row.get("symbol") not in (None,"")
+            or str(row.get("currency") or "").upper()!="USD"
+            or str(row.get("status") or "").lower()!="executed"
+            or str(row.get("asset_class") or "").lower() not in ("","crypto")
+            or str(row.get("activity_sub_type") or "").strip().upper() in BASIS_EVENTS-{"CFEE"}):
+        return False
+    amount=_number(row.get("net_amount"))
+    if amount is None or amount>=ZERO:
+        return False
+    for key in ("qty","price"):
+        if row.get(key) not in (None,"") and _number(row.get(key))!=ZERO:
+            return False
+    if _date(row.get("transaction_time") or row.get("created_at")) is None:
+        try:
+            datetime.fromisoformat(str(row.get("date")))
+        except (TypeError,ValueError):
+            return False
+    return True
+
+
 def _unsupported_instrument(row, symbol):
     asset_class = str(row.get("asset_class") or "").lower()
     currency = str(row.get("currency") or row.get("price_currency") or "USD").upper()
@@ -177,7 +211,8 @@ def build_realized_report(activities, positions, *, asof, history_since,
     the same cutoff as the supplied complete activity history. A stale or racing
     snapshot must pass False. An empty, complete positions list means flat; None
     means unavailable. Fees, cash dividends and deposits are not trading gains.
-    Shorts and corporate/quantity adjustments remain explicit unknowns.
+    Documented, confirmed equity short lots can be matched; unknown short
+    cost basis and corporate/quantity adjustments remain explicit unknowns.
     An unallocated crypto fee cannot affect verified USD equity inventory,
     but may affect any crypto or unclassified instrument. Do not infer its
     amount, currency, symbol, timing or net P/L. The report is still gross.
@@ -206,9 +241,15 @@ def build_realized_report(activities, positions, *, asof, history_since,
         isinstance(row, dict)
         and str(row.get("activity_type") or row.get("type") or "").upper() == "CFEE"
         and not canonical_symbol(row.get("symbol"))
+        and not cash_crypto_fee(row)
         for row in activities
     )
-    instruments = _order_instruments(orders) if has_unscoped_crypto_fee else {}
+    short_symbols={canonical_symbol(row.get("symbol")) for row in activities
+                   if isinstance(row,dict)
+                   and str(row.get("activity_type") or row.get("type") or "").upper()=="FILL"
+                   and str(row.get("side") or "").lower() in SHORT_SIDES
+                   and canonical_symbol(row.get("symbol"))}
+    instruments = _order_instruments(orders) if has_unscoped_crypto_fee or short_symbols else {}
     confirmed_equities = set()
     uncertain_instruments = set()
     for position in positions:
@@ -226,6 +267,7 @@ def build_realized_report(activities, positions, *, asof, history_since,
     unscoped_error = False
     unscoped_counts = defaultdict(int)
     unallocated_crypto_fees = 0
+    cash_crypto_fee_ids=set()
     for row in activities:
         if not isinstance(row, dict):
             unscoped_error = True
@@ -247,6 +289,9 @@ def build_realized_report(activities, positions, *, asof, history_since,
         elif stamp is not None and not history_since <= stamp <= asof:
             continue
         if kind != "FILL":
+            if cash_crypto_fee(row):
+                cash_crypto_fee_ids.add(str(row["id"]))
+                continue
             if _cash_activity(row, kind):
                 continue
             if symbol:
@@ -287,7 +332,11 @@ def build_realized_report(activities, positions, *, asof, history_since,
                                for field in ("execution_type", "type", "event")}
             if execution_flags & {"trade_bust", "trade_correct", "bust", "correction"}:
                 reasons[symbol].add("EXECUTION_CORRECTION_UNRESOLVED")
-        if not symbol or not identity or stamp is None or side not in {"buy", "sell"} or qty is None or price is None or qty <= 0 or price <= 0:
+        # Every leg of a short inventory must have consistent equity provenance.
+        if symbol in short_symbols and not _confirmed_equity_fill(row,symbol,instruments):
+            reasons[symbol].add("SHORT_BASIS_UNSUPPORTED")
+            continue
+        if not symbol or not identity or stamp is None or side not in ({"buy","sell"}|SHORT_SIDES) or qty is None or price is None or qty <= 0 or price <= 0:
             if symbol:
                 reasons[symbol].add("INVALID_FILL")
             else:
@@ -310,7 +359,8 @@ def build_realized_report(activities, positions, *, asof, history_since,
                 'excess_symbols': len(symbols) > MAX_SYMBOLS}
 
     result = _empty(asof, history_since, "")
-    result.update(state="OK", reason=None, duplicate_fill_ids=duplicates)
+    result.update(state="OK", reason=None, duplicate_fill_ids=duplicates,
+                  cash_crypto_fee_count=len(cash_crypto_fee_ids))
     if include_sales:
         result["sales"] = {}
     if unallocated_crypto_fees:
@@ -330,11 +380,11 @@ def build_realized_report(activities, positions, *, asof, history_since,
             reasons[symbol].add("AMBIGUOUS_FILL_ORDER")
         opening = quantities.get(symbol, ZERO) - net[symbol]
         lots = deque()
-        short = ZERO
+        short_lots = deque()
         if opening > EPSILON:
             lots.append([opening, None])
         elif opening < -EPSILON:
-            short = -opening
+            short_lots.append([-opening,None])
         gross = ZERO
         missing = ZERO
         closed_count = 0
@@ -344,17 +394,36 @@ def build_realized_report(activities, positions, *, asof, history_since,
         for stamp, identity, side, qty, price in rows:
             in_window = stamp >= window_start
             if side == "buy":
-                cover = min(qty, short)
-                if cover > 0:
-                    short -= cover
-                    qty -= cover
+                covered=ZERO
+                while qty>EPSILON and short_lots:
+                    lot=short_lots[0]
+                    take=min(qty,lot[0])
+                    covered+=take
+                    qty-=take
+                    lot[0]-=take
                     if in_window:
-                        missing += cover
-                        closed_count += 1
-                        last_exit = stamp.isoformat()
-                        reasons[symbol].add("SHORT_BASIS_UNSUPPORTED")
+                        if lot[1] is None:
+                            missing+=take
+                            reasons[symbol].add("SHORT_BASIS_UNSUPPORTED")
+                        else:
+                            gross+=(lot[1]-price)*take
+                            matched_qty+=take
+                    if lot[0]<=EPSILON:
+                        short_lots.popleft()
+                if covered>EPSILON and in_window:
+                    closed_count+=1
+                    last_exit=stamp.isoformat()
                 if qty > EPSILON:
                     lots.append([qty, price])
+                continue
+            if side in SHORT_SIDES:
+                # Explicit equity short sale opens a short lot; it cannot
+                # silently liquidate a long lot. Keep inconsistent inventory
+                # unknown, and never insert covers into the long exit audit.
+                if lots:
+                    reasons[symbol].add("SHORT_BASIS_UNSUPPORTED")
+                    continue
+                short_lots.append([qty,price])
                 continue
             remain = qty
             closed = ZERO
@@ -377,7 +446,7 @@ def build_realized_report(activities, positions, *, asof, history_since,
                 closed_count += 1
                 last_exit = stamp.isoformat()
             if remain > EPSILON:
-                short += remain
+                short_lots.append([remain,None])
                 if in_window:
                     reasons[symbol].add("SHORT_BASIS_UNSUPPORTED")
             if (include_sales and in_window and closed == qty and remain <= EPSILON

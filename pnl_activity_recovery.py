@@ -8,7 +8,7 @@ field. Missing basis remains missing if the broker cannot supply it.
 from collections import Counter,defaultdict
 from datetime import datetime,timedelta,timezone
 import time
-from symbol_pnl import canonical_symbol,_date,_number
+from symbol_pnl import canonical_symbol,_date,_number,cash_crypto_fee,SHORT_SIDES
 
 PAPER_BASE='https://paper-api.alpaca.markets'
 FIELDS=('symbol','side','transaction_time','date','created_at','qty','price',
@@ -32,8 +32,8 @@ def fill_issues(row):
     if not canonical_symbol(row.get('symbol')):issues.append('MISSING_OR_INVALID_SYMBOL')
     if _date(row.get('transaction_time')) is None:issues.append('MISSING_OR_INVALID_EXECUTION_TIME')
     side=str(row.get('side') or '').lower()
-    if side not in {'buy','sell'}:
-        issues.append('DOCUMENTED_SHORT_SIDE' if side=='sell_short' else 'MISSING_OR_UNSUPPORTED_SIDE')
+    if side not in ({'buy','sell'}|SHORT_SIDES):
+        issues.append('MISSING_OR_UNSUPPORTED_SIDE')
     for k in ('qty','price'):
         value=_number(row.get(k))
         if value is None or value<=0:issues.append('INVALID_'+k.upper())
@@ -42,7 +42,7 @@ def fill_issues(row):
 
 def missing_fields(row):
     if kind(row)=='CFEE' and not canonical_symbol(row.get('symbol')):
-        return True
+        return not cash_crypto_fee(row)
     return kind(row)=='FILL' and bool(fill_issues(row))
 
 
@@ -72,21 +72,24 @@ def merge_same_activity(original,extra):
 
 def input_diagnostics(rows):
     """Counts only; never emit raw activities, identifiers or provider text."""
-    invalid=defaultdict(Counter);fees=Counter()
+    invalid=defaultdict(Counter);fees=Counter();short_sides=0
     for row in rows:
         if not isinstance(row,dict):continue
         if kind(row)=='FILL':
+            short_sides+=int(str(row.get('side') or '').lower() in SHORT_SIDES)
             issues=fill_issues(row)
             if issues:
                 symbol=canonical_symbol(row.get('symbol')) or 'UNSCOPED'
                 if symbol in invalid or len(invalid)<32:invalid[symbol].update(issues)
         elif kind(row)=='CFEE':
             fees['count']+=1
+            fees['cash_only_usd']+=int(cash_crypto_fee(row))
             for k in ('symbol','qty','price','net_amount','currency','order_id','group_id','transaction_time','date'):
                 fees['with_'+k]+=int(present(row.get(k)))
             q=_number(row.get('qty'))
             fees['negative_qty']+=int(q is not None and q<0)
-    return {'invalid_fills':{s:dict(v) for s,v in invalid.items()},'crypto_fee_field_coverage':dict(fees)}
+    return {'invalid_fills':{s:dict(v) for s,v in invalid.items()},
+            'documented_short_side_rows':short_sides,'crypto_fee_field_coverage':dict(fees)}
 
 
 class ActivityRecovery:

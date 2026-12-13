@@ -93,7 +93,7 @@
       const reasons={UNALLOCATED_CRYPTO_FEE:'Ufordelt kryptogebyr eller manglende meglerklassifisering.',
         MISSING_OPENING_COST_BASIS:'Inngangsgrunnlag mangler.',QUANTITY_OR_BASIS_ADJUSTMENT:'Beholdningsjustering må avklares.',
         EXECUTION_CORRECTION_UNRESOLVED:'Handelskorreksjon må avklares.',AMBIGUOUS_FILL_ORDER:'Rekkefølgen er uklar.',
-        INVALID_FILL:'Ugyldig utførelse.',SHORT_BASIS_UNSUPPORTED:'Short-regnskap støttes ikke.',
+        INVALID_FILL:'Ugyldig utførelse.',SHORT_BASIS_UNSUPPORTED:'Short-grunnlaget kan ikke avstemmes.',
         CONFLICTING_FILL_ID:'Motstridende utførelser.',UNSUPPORTED_INSTRUMENT_OR_CURRENCY:'Instrument eller valuta støttes ikke.'};
       const details=String(p.realized_reason||'').split(',').map(code=>Object.hasOwn(reasons,code)?reasons[code]:null).filter(Boolean);
       if(details.length)realized.detail+=' '+details.join(' ');
@@ -126,12 +126,18 @@
     const m=meta && typeof meta==='object'?meta:{}, at=timestamp(m.asof);
     let state=String(m.status||'PENDING').toUpperCase();
     if(state==='OK')state=freshness(m.asof,now,660);
-    const label=state==='OK'?'Handelshistorikk avstemt':state==='STALE'?'Handelshistorikk utdatert':state==='UNAVAILABLE'?'Handelshistorikk utilgjengelig':'Avventer avstemming av utførte handler';
+    const partial=state==='OK'&&(m.reconciliation_state==='INCOMPLETE'||Boolean(m.reason)
+      ||[m.incomplete_rows,m.report_incomplete_rows,m.history_rows_omitted].some(n=>Number.isInteger(n)&&n>0));
+    const label=state==='OK'?(partial?'Handelshistorikk hentet – regnskap ufullstendig':'Handelshistorikk avstemt'):state==='STALE'?'Handelshistorikk utdatert':state==='UNAVAILABLE'?'Handelshistorikk utilgjengelig':'Avventer avstemming av utførte handler';
     const closed=amount(m.realized_value_rows), opened=amount(m.open_value_rows), incomplete=amount(m.incomplete_rows);
     const counts=[];
     if(state==='OK' && closed!==null)counts.push(closed+' symboler med beregnet salgsresultat');
     if(opened!==null)counts.push(opened+' med åpent resultat');
-    if(state==='OK' && incomplete>0)counts.push(incomplete+' med ufullstendig grunnlag');
+    const allIncomplete=amount(m.report_incomplete_rows);
+    const missing=Math.max(incomplete??0,allIncomplete??0);
+    if(state==='OK' && missing>0)counts.push(missing+' med ufullstendig grunnlag');
+    const omitted=amount(m.history_rows_omitted);
+    if(state==='OK' && omitted>0)counts.push(omitted+' historikkrader utelatt');
     return label+(at?' · datagrunnlag '+at+' (norsk tid)':'')+(counts.length?' · '+counts.join(' · '):'')+'. Historikken oppdateres omtrent hvert femte minutt.';
   }
   const api={render,model,money,percent,amount,status,hasResult,sortedSymbols};
