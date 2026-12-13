@@ -6,7 +6,7 @@ assert.match(summary({rclone:{connected:false,destination:"AI/TR bots/Lagring"}}
 assert.match(summary({rclone:{connected:true,archive_last_success_utc:"2026-12-03"}}),/2026-12-03/);
 assert.match(summary({rclone:{connected:true}}),/Ingen ennå/);
 const h=fs.readFileSync('templates/onedrive-server-setup.html','utf8');
-assert.match(h,/rclone.exe authorize/);
+assert.match(h,/rclone authorize/);
 assert.match(h,/--onedrive-access-scopes/);
 assert.match(h,/Files.ReadWrite offline_access/);
 assert.match(h,/--onedrive-disable-site-permission/);

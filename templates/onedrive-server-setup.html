@@ -12,22 +12,22 @@ button:disabled{opacity:.5;cursor:wait}p,li{max-width:75ch}code{background:#0615
 </style></head><body><main>
 <p><a href="/">← Tilbake til Trading Bot Remote</a></p>
 <h1>OneDrive-backup direkte fra Render</h1>
-<p><strong>rclone med begrenset tilgang – uten egen Entra-app.</strong> Oppsettet er uten Entra-registrering, men organisasjonen kan likevel kreve IT-godkjenning. Den tidligere kommandoen ba om svært omfattende Microsoft-rettigheter. Denne versjonen ber kun om <code>Files.ReadWrite</code> for din egen OneDrive og <code>offline_access</code>, ikke tilgang til alle SharePoint-områder. Etter en godkjent tilkobling trengs ikke Windows-PC-en til backup.</p>
+<p><strong>rclone med begrenset tilgang – uten egen Entra-app.</strong> Oppsettet er uten Entra-registrering, men organisasjonen kan likevel kreve IT-godkjenning. Den tidligere kommandoen ba om svært omfattende Microsoft-rettigheter. Denne versjonen ber kun om <code>Files.ReadWrite</code> for din egen OneDrive og <code>offline_access</code>, ikke tilgang til alle SharePoint-områder. En godkjent tilkobling verifiseres med en liten testfil. Den eksisterende krypterte arkivjobben beholdes separat.</p>
 <p><strong>Viktig:</strong> Hvis organisasjonen sperrer samtykke til alle tredjepartsapper, kan Microsoft fortsatt kreve administratorens godkjenning. Dette oppsettet respekterer bedriftens sikkerhetsregler – det kan ikke omgå dem.</p>
 <section class="box"><h2>Direkte tilkobling og sikkerhetskopi</h2>
 <div id="serverStatus" class="status" role="status" aria-live="polite">Sjekker …</div>
 <button id="refreshStatus" type="button">Oppdater status</button>
-<p class="small">Tilkoblet betyr at Render har tilgang til OneDrive. En sikkerhetskopi regnes ikke som ferdig før opplastingen er kontrollert.</p>
+<p class="small">Registrert tilkobling og tidspunktet for siste verifiserte lese-/skrivetest vises separat. En slik test beviser ikke full arkivgjenoppretting eller aktiv læringsimport.</p>
 </section>
 <section class="box"><h2>Godkjenn rclone én gang</h2>
-<p>Du har allerede <code>rclone.exe</code> i <code>OneDrive - Straye AS / AI / TR bots / Lagring / rclone-v1.76.0-windows-amd64</code>. Den behøves kun til første godkjenning, ikke til den senere automatiske overføringen.</p>
+<p>Bruk et godkjent arbeidsmiljø med rclone og en nettleser. Ingen ny Entra-app eller lokal Windows-installasjon er nødvendig dersom et slikt skymiljø er tilgjengelig.</p>
 <ol>
 <li>Avbryt den gamle Microsoft-forespørselen, som ba om for store rettigheter.</li>
-<li>Åpne PowerShell én gang i mappen med <code>rclone.exe</code> og kjør denne kommandoen:
-<pre><code>.\rclone.exe authorize "onedrive" --onedrive-access-scopes "Files.ReadWrite offline_access" --onedrive-disable-site-permission</code></pre></li>
+<li>Kjør denne kommandoen der rclone og nettleseren kan fullføre den samme OAuth-flyten:
+<pre><code>rclone authorize "onedrive" --onedrive-access-scopes "Files.ReadWrite offline_access" --onedrive-disable-site-permission</code></pre></li>
 <li>Kontroller at Microsoft nå kun ber om tilgang til filer i din egen OneDrive og om å opprettholde tilgangen. Godkjenn dersom Strayes sikkerhetsregler tillater det. <strong>Hvis du fortsatt får «Godkjenning er nødvendig», avbryt; flere forsøk vil ikke hjelpe uten godkjenning fra bedriftens IT.</strong></li>
 <li>Kopier bare JSON-objektet som vises mellom «Paste the following» og «End paste» til feltet under. Ikke send det i chatten eller lagre det i OneDrive.</li>
-<li>Legg inn Tradingbot-passordet og velg <strong>Koble rclone til Render</strong>. Serveren kontrollerer riktig OneDrive-mappe og lagrer fornyelsestilgangen privat.</li>
+<li>Legg inn Tradingbot-passordet og velg <strong>Koble rclone til Render</strong>. Serveren kontrollerer riktig mappe, skriver en unik liten testfil i Render-test, leser den tilbake og lagrer først deretter fornyelsestilgangen privat.</li>
 </ol>
 <form id="oneDrivePairForm" autocomplete="off">
 <label for="oneDriveToken">Engangsautorisasjon fra rclone (hemmelig JSON)</label>
@@ -40,7 +40,7 @@ button:disabled{opacity:.5;cursor:wait}p,li{max-width:75ch}code{background:#0615
 <p class="small">Token er en hemmelig tilgangsnøkkel. Lim den kun inn på Tradingbot-nettsiden over HTTPS – aldri i ChatGPT, e-post eller GitHub. Én innlogging kan være nødvendig for samtykket; Windows er ikke involvert i senere sikkerhetskopiering. Tilgangen gjelder din OneDrive, ikke bare den angitte mappen.</p>
 </section>
 <section class="box"><h2>Lavest mulig Render-belastning</h2>
-<p>Serveren arkiverer ferdige data i mindre deler og frigjør bare lokale arkivkopier etter verifisert opplasting. Aktive databaser, kjøp/salg, PAPER/SIM og risikoinnstillinger beholdes på Render.</p>
-<p class="small">Kopiering begrenses av tilgjengelig minne, disk og Render-båndbredde. Ingen fil slettes før verifisering, og tilkobling alene reduserer ikke databaseplassen.</p>
+<p>Tilkoblingen starter ikke en ekstra arkivjobb eller flytting av historikk. Den eksisterende krypterte arkivjobben, aktive databaser, PAPER/SIM og risikoinnstillinger beholdes. Læringsimport krever en egen verifisert datapakke.</p>
+<p class="small">Testen bruker eksisterende båndbreddevern. Ingen historikk slettes, og tilkobling alene reduserer ikke databaseplassen.</p>
 </section>
 </main><script src="/static/onedrive-setup.js" defer></script></body></html>

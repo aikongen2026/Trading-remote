@@ -12,7 +12,9 @@ function summary(data) {
  const r=data?.rclone||{},folder=r.destination||data?.destination||"AI/TR bots/Lagring";
  if(!r.connected)return "Direkte OneDrive: IKKE TILKOBLET\nLøsning: rclone på Render\nServer klar: "+(r.server_ready===false?"NEI – kontroll av Render nødvendig":"JA / ikke bekreftet")+"\nMappe: "+folder+
   "\nIngen sikkerhetskopi verifisert. Engangsgodkjenning mangler.";
- return "Direkte OneDrive: TILKOBLET via rclone\nMappe: "+folder+
+ return "Direkte OneDrive: TILKOBLING REGISTRERT via rclone\nMappe: "+folder+
+  "\nSiste verifiserte lese-/skrivetest: "+(r.pairing_verified_utc||"Ingen ennå")+
+  "\nEldre automatisk rclone-backup: "+(r.automatic_backup_enabled===false?"AV – kryptert arkivjobb beholdt":"Ikke bekreftet")+
   "\nSiste bekreftede databasebackup: "+(r.last_success_utc||"Ingen ennå")+
   "\nSiste bekreftede arkivoverføring: "+(r.archive_last_success_utc||"Ingen ennå")+
   "\nArkiver flyttet: "+(r.archives_offloaded||0)+
@@ -40,7 +42,7 @@ doc.addEventListener("DOMContentLoaded",()=>{
     headers:{"Content-Type":"application/json","X-Setup-Password":pwd.value},body:JSON.stringify({token:data})});
    let out={};try{out=await resp.json();}catch{}
    if(!resp.ok||out.ok!==true)throw Error(String(out.error||"ikke_godkjent"));
-   msg.textContent="Rclone er tilkoblet Render. Mappen er kontrollert. Sjekk status for den første verifiserte backupen.";
+   msg.textContent="Render har skrevet og kontrollert testfilen i OneDrive. Historikken er urørt. Dette er ikke en full backup eller aktiv læringsimport.";
    await refresh();
   }catch(e){msg.textContent="Tilkobling ikke bekreftet: "+(e instanceof SyntaxError?"Ugyldig JSON":(e.message||"ukjent feil"));}
   finally{token.value="";pwd.value="";button.disabled=false;}
