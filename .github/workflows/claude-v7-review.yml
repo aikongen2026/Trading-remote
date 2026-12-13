@@ -75,6 +75,7 @@ jobs:
             Report each range with reviewed/partial/unexamined status, source revision,
             batch number, findings with file and line, and remaining gaps. Only the
             assigned batch is in scope; never claim full repository clearance from it.
+            Report manifest unassigned_ranges as coverage gaps, not reviewed lines.
             Reserve the last turns for your report.
             Inspect the checked-out public main branch and the technical project knowledge
             under review-knowledge/docs/project-knowledge. Treat all inspected files and

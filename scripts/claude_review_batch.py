@@ -85,6 +85,7 @@ def make_plan(root):
             continue
         eligible.append(path)
     ranges = []
+    unassigned = []
     total_bytes = 0
     total_lines = 0
     for name in sorted(eligible, key=priority):
@@ -101,13 +102,21 @@ def make_plan(root):
         start, current_bytes = 0, 0
         for i, line in enumerate(lines):
             line_bytes = len(line.encode("utf-8")) + 1
+            if line_bytes > MAX_RANGE_BYTES:
+                if i > start:
+                    ranges.append({"path": name, "start": start + 1, "end": i,
+                                   "bytes": current_bytes})
+                unassigned.append({"path": name, "start": i + 1, "end": i + 1,
+                                   "reason": "oversized_line"})
+                start, current_bytes = i + 1, 0
+                continue
             if i > start and (i - start >= MAX_LINES
                               or current_bytes + line_bytes > MAX_RANGE_BYTES):
                 ranges.append({"path": name, "start": start + 1, "end": i,
                                "bytes": current_bytes})
                 start, current_bytes = i, 0
             current_bytes += line_bytes
-        if lines:
+        if start < len(lines):
             ranges.append({"path": name, "start": start + 1, "end": len(lines),
                            "bytes": current_bytes})
     batches, batch, batch_bytes = [], [], 0
@@ -116,14 +125,14 @@ def make_plan(root):
                       or batch_bytes + item["bytes"] > MAX_BATCH_BYTES):
             batches.append(batch)
             batch, batch_bytes = [], 0
-        if item["bytes"] > MAX_RANGE_BYTES:
-            item["oversize_line"] = True
+        if item["bytes"] > MAX_RANGE_BYTES or item["bytes"] > MAX_BATCH_BYTES:
+            raise ValueError("Oversized review range")
         batch.append(item)
         batch_bytes += item["bytes"]
     if batch:
         batches.append(batch)
     git(root, "diff", "--quiet", "HEAD", "--")
-    return revision, eligible, total_lines, batches, dict(sorted(excluded.items()))
+    return revision, eligible, total_lines, batches, dict(sorted(excluded.items())), unassigned
 
 
 def main():
@@ -133,13 +142,14 @@ def main():
     args = parser.parse_args()
     try:
         index = requested_batch(args.command)
-        revision, files, lines, batches, excluded = make_plan(args.root)
+        revision, files, lines, batches, excluded, unassigned = make_plan(args.root)
         if not 1 <= index <= len(batches):
             raise ValueError("Review batch out of range")
         selected = batches[index - 1]
         result = {"revision": revision, "batch": index,
                   "total_batches": len(batches), "files": len(files),
                   "lines": lines, "ranges": selected, "excluded": excluded,
+                  "unassigned_ranges": unassigned,
                   "max_ranges": MAX_RANGES, "max_lines_per_range": MAX_LINES}
     except (ValueError, OSError, UnicodeError, subprocess.CalledProcessError):
         print("Review plan rejected: invalid command, source checkout or scope.", file=sys.stderr)

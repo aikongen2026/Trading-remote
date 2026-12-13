@@ -91,6 +91,7 @@ class ClaudeReviewBatchTests(unittest.TestCase):
         result = self.invoke("@claude review-v7")
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads(result.stdout)
+        self.assertIn("unassigned_ranges", manifest)
         self.assertEqual(manifest["unassigned_ranges"],
                          [{"path": "oversized.js", "start": 1, "end": 1,
                            "reason": "oversized_line"}])
