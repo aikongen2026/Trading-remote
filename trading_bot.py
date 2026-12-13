@@ -3318,6 +3318,17 @@ def main() -> None:
                             "quote_time": None, "signal": None, "pos_qty": 0, "avg_entry": None,
                             "action": "NONE", "error": "", "debug": {"session": "24/7"},
                         }
+                        # Coins owned by the separate crypto trend engine are left
+                        # entirely to it: no entries and no exits from this loop.
+                        try:
+                            from crypto_trend_paper import owned_symbols as _trend_owned
+                            trend_owned = symbol_key(sym) in _trend_owned(STATE_DIR)
+                        except Exception:
+                            trend_owned = False
+                        if trend_owned:
+                            st["action"] = "TREND_ENGINE_OWNED"
+                            symbols_state[sym] = st
+                            continue
                         # Per-symbol initialization also covers exceptions before quote parsing.
                         quote_is_stale = True
                         try:
