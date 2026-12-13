@@ -18,6 +18,8 @@ OPTIONAL={'market_discovery.sqlite','research_archive.sqlite'}
 SUPPLEMENTAL={'trading_ai_models_v6.json','trading_ai_prospective.json',
               'trading_ai_supervisor.json','paper_research_results.json'}
 MAX_DB=2*1024**3
+# Same narrow raw-member contract as the extended encrypted exporter.
+MAX_EXTENDED_LEARNING_DB_BYTES=3*1024**3
 MAX_SUPPLEMENTAL=128*1024**2
 MAX_MANIFEST=1024**2
 
@@ -68,7 +70,10 @@ def verify_evidence_zip(path):
                     not isinstance(digest,str) or not re.fullmatch('[a-f0-9]{64}',digest)):
                     raise ValueError('manifest_entry')
                 if is_db:
-                    if name not in REQUIRED|OPTIONAL or size>MAX_DB:raise ValueError('database_allowlist')
+                    db_limit = (MAX_EXTENDED_LEARNING_DB_BYTES
+                                if manifest['format']=='tradingbot-paper-evidence-v2' and name=='learning_v3.sqlite'
+                                else MAX_DB)
+                    if name not in REQUIRED|OPTIONAL or size>db_limit:raise ValueError('database_allowlist')
                     if name=='research_archive.sqlite' and manifest['format'].endswith('v1'):
                         raise ValueError('archive_profile')
                     db_names.add(name)
