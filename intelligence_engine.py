@@ -770,6 +770,7 @@ class IntelligenceEngine:
             row.pop("provider_code", None)
             row.pop("error_code",None)
             self.news_source_last_success[source] = now.isoformat()
+            self.__dict__.setdefault("_source_fail_streak", {}).pop(source, None)
             if not cached:
                 rows = list(rows or [])
                 dates = [parse_ts(x.get("ts")) for x in rows]
@@ -788,6 +789,20 @@ class IntelligenceEngine:
                 row["state"] = "UNCHANGED"
                 if source in self._source_publication_times:
                     row.update(self._sample_age_counts(row, self._source_publication_times[source], now))
+
+    TRANSIENT_GRACE_SEC = 3600
+
+    def _transient_retry(self, source: str, exc) -> bool:
+        """One timeout or dropped connection right after a recent success is a
+        blip, not a fault: show RETRYING instead of DEGRADED. A second failure
+        in a row, or no success in the last hour, is still DEGRADED."""
+        streaks = self.__dict__.setdefault("_source_fail_streak", {})
+        streaks[source] = streaks.get(source, 0) + 1
+        name = type(exc).__name__
+        if streaks[source] != 1 or not ("Timeout" in name or "Connection" in name):
+            return False
+        last = parse_ts(self.news_source_last_success.get(source))
+        return last is not None and 0 <= (utc_now() - last).total_seconds() <= self.TRANSIENT_GRACE_SEC
 
     def _source_failure(self, source: str, exc, retry_at=None,
                         state: str = "DEGRADED") -> None:
@@ -1479,10 +1494,11 @@ class IntelligenceEngine:
         except Exception as exc:
             delay=self._provider_backoff(exc,1800)
             self.external_retry_after["gdelt"] = time.time() + delay
-            self._source_failure("gdelt", exc, self.external_retry_after["gdelt"])
+            state = "RETRYING" if self._transient_retry("gdelt", exc) else "DEGRADED"
+            self._source_failure("gdelt", exc, self.external_retry_after["gdelt"], state=state)
             status = getattr(getattr(exc, "response", None), "status_code", None)
             detail = f":{status}" if status is not None else ""
-            self.source_health["gdelt"] = f"DEGRADED:{type(exc).__name__}{detail}:BACKOFF_{math.ceil(delay/60)}M"
+            self.source_health["gdelt"] = f"{state}:{type(exc).__name__}{detail}:BACKOFF_{math.ceil(delay/60)}M"
 
     # -------------------- official sources --------------------
     def _crypto_context_symbols(self):
@@ -1643,8 +1659,9 @@ class IntelligenceEngine:
             except Exception as exc:
                 self.world_retry[key] = time.time() + self._provider_backoff(exc,1800)
                 status = getattr(getattr(exc, "response", None), "status_code", None)
-                self.source_health[key] = "DEGRADED:" + type(exc).__name__ + (":"+str(status) if status else "")
-                self._source_failure(key, exc, self.world_retry[key])
+                state = "RETRYING" if self._transient_retry(key, exc) else "DEGRADED"
+                self.source_health[key] = state + ":" + type(exc).__name__ + (":"+str(status) if status else "")
+                self._source_failure(key, exc, self.world_retry[key], state=state)
         self._refresh_market_display_context()
         self._recompute_news_scores()
         from world_market_context import display_context,upcoming_calendar

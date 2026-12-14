@@ -65,6 +65,9 @@
     let level='unknown', label='Venter på kontroll';
     if (/CONTACT_REQUIRED|CONFIG_REQUIRED|CONFIGURATION_REQUIRED/.test(status+' '+state)) {
       level='warn'; label='Mangler kontaktoppsett – må konfigureres';
+    } else if (/^RETRYING/.test(status) || state==='RETRYING') {
+      // One timeout right after a recent success: a blip, retried automatically.
+      level='neutral'; label='Ett tidsavbrudd – nytt forsøk planlagt (siste innhenting lyktes nylig)';
     } else if (/DEGRADED|ERR|FAILED|UNAVAILABLE/.test(status+' '+state)) {
       level='warn';
       const coverage=status.match(/QUOTE_COVERAGE:(\d+)\/(\d+)/);
