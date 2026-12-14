@@ -251,7 +251,11 @@ def record_upload(root, name, sha256, size, upload_state, *, mode=None, sleep=ti
             or size != pending.get('plain_bytes', -1) + ENVELOPE_OVERHEAD
             or upload_state not in UPLOAD_STATES or pending.get('status') not in ('READY', 'UPLOAD_UNCERTAIN')):
         return {'state': 'RECEIPT_REJECTED'}
-    pending.update(remote_name=name, cipher_sha256=sha256, cipher_bytes=size, upload_state=upload_state,
+    # Every attempt encrypts the same chunk afresh, so any attempt that did
+    # land in OneDrive is a valid copy. Remember them all for the PC check.
+    attempts = (pending.get('attempts') or [])[-19:]
+    attempts.append({'name': name, 'sha256': sha256, 'state': upload_state})
+    pending.update(attempts=attempts, remote_name=name, cipher_sha256=sha256, cipher_bytes=size, upload_state=upload_state,
                    uploaded_at=_now_iso(),
                    status='UPLOADED' if upload_state in CONFIRMED else 'UPLOAD_UNCERTAIN')
     state['pending'] = pending
@@ -274,9 +278,13 @@ def confirm_verified(root, name, sha256, *, mode=None, sleep=time.sleep):
     pending = state.get('pending') or {}
     if mode != 'PC_VERIFIED':
         return {'state': 'MODE_NOT_PC_VERIFIED'}
-    if (pending.get('status') != 'UPLOADED' or name != pending.get('remote_name')
-            or sha256 != pending.get('cipher_sha256')):
+    attempts = pending.get('attempts') or [{'name': pending.get('remote_name'), 'sha256': pending.get('cipher_sha256')}]
+    if (pending.get('status') not in ('UPLOADED', 'UPLOAD_UNCERTAIN')
+            or not any(a.get('name') == name and a.get('sha256') == sha256 for a in attempts)):
         return {'state': 'VERIFY_REJECTED'}
+    # The PC hash of the file in OneDrive is the proof; an uncertain upload
+    # page does not matter once the exact file is found there.
+    pending.update(remote_name=name, cipher_sha256=sha256)
     pending['verified_by'] = 'PC_ONEDRIVE_SHA256'
     return {'state': 'MOVED', **_finalize(root, state, remove=True, sleep=sleep)}
 
