@@ -217,9 +217,125 @@ def parse_treasury_listing(body,now=None,limit=20):
     return _parse_listing(body,now,limit,release_url=_release_url,source_name="US Treasury")
 
 
+class _UsgsTeaserParser(HTMLParser):
+    """USGS listing teasers: the release link comes BEFORE its date.
+
+    Each teaser container holds one canonical release link, one <time> whose
+    visible English date must agree with its datetime attribute (New York
+    calendar day), and one title heading. Anything ambiguous is dropped.
+    """
+    def __init__(self, today):
+        super().__init__(convert_charrefs=True)
+        self.today = today
+        self.depth = 0
+        self.teaser = None
+        self.capture = None
+        self.rows = {}
+        self.conflicts = set()
+        self.candidates = 0
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.casefold()
+        attributes = dict(attrs)
+        classes = str(attributes.get("class") or "").split()
+        if tag in _VOID:
+            return
+        self.depth += 1
+        if self.depth > 200:
+            raise ValueError("TREASURY_MARKUP_DEPTH_BUDGET")
+        if self.teaser is None:
+            if tag == "div" and "c-usgs-teaser" in classes:
+                self.teaser = {"depth": self.depth, "urls": set(), "times": [], "titles": []}
+            return
+        if tag == "a":
+            url = _usgs_release_url(attributes.get("href", ""))
+            if url:
+                self.teaser["urls"].add(url)
+        elif tag == "time":
+            self.capture = {"kind": "time", "depth": self.depth, "text": "",
+                            "datetime": str(attributes.get("datetime") or "")}
+        elif tag in {"h2", "h3", "h4"} and "d-title" in classes:
+            self.capture = {"kind": "title", "depth": self.depth, "text": ""}
+
+    def handle_data(self, data):
+        if self.capture is not None:
+            self.capture["text"] = (self.capture["text"] + " " + data)[:600]
+
+    def handle_endtag(self, tag):
+        tag = tag.casefold()
+        if tag in _VOID or self.depth == 0:
+            return
+        if self.capture is not None and self.capture["depth"] == self.depth:
+            capture, self.capture = self.capture, None
+            if self.teaser is not None:
+                key = "times" if capture["kind"] == "time" else "titles"
+                self.teaser[key].append(capture)
+        if self.teaser is not None and self.teaser["depth"] == self.depth:
+            teaser, self.teaser = self.teaser, None
+            self._finish(teaser)
+        self.depth -= 1
+
+    def _finish(self, teaser):
+        if len(teaser["urls"]) != 1 or len(teaser["times"]) != 1 or len(teaser["titles"]) != 1:
+            return
+        stamp = teaser["times"][0]
+        match = _DATE.fullmatch(_plain(stamp["text"]))
+        if not match:
+            return
+        try:
+            shown = date(int(match[3]), _MONTHS[match[1].casefold()], int(match[2]))
+            at = datetime.fromisoformat(stamp["datetime"].replace("Z", "+00:00"))
+        except (ValueError, KeyError):
+            return
+        if at.tzinfo is None or at.astimezone(ZoneInfo("America/New_York")).date() != shown:
+            return
+        if shown > self.today:
+            return
+        title = _plain(teaser["titles"][0]["text"])
+        if not title or len(title) > 300 or _DATE.fullmatch(title):
+            return
+        url = next(iter(teaser["urls"]))
+        row = {"title": title, "url": url, "published_at": shown.isoformat(),
+               "publication_precision": "DATE", "source": "USGS", "role": "CONTEXT_ONLY"}
+        self.candidates += 1
+        if self.candidates > 200:
+            raise ValueError("TREASURY_RECORD_BUDGET")
+        if url in self.conflicts:
+            return
+        previous = self.rows.get(url)
+        if previous and previous != row:
+            self.conflicts.add(url)
+            self.rows.pop(url)
+            return
+        self.rows[url] = row
+
+
 def parse_usgs_listing(body,now=None,limit=20):
-    """Official USGS listing metadata only. No synthesized publication time."""
-    return _parse_listing(body,now,limit,release_url=_usgs_release_url,source_name="USGS")
+    """Official USGS listing metadata only. No synthesized publication time.
+
+    The current USGS layout puts each release link BEFORE its date inside a
+    teaser, so teasers are read first: the generic date-then-link reader could
+    pair one teaser's date with the next teaser's link. The generic reader is
+    only a fallback for an older layout without teasers.
+    """
+    if isinstance(body, bytes):
+        if len(body) > MAX_HTML_BYTES:
+            raise ValueError("TREASURY_RESPONSE_BUDGET")
+        body = body.decode("utf-8-sig")
+    if not isinstance(body, str) or len(body.encode("utf-8")) > MAX_HTML_BYTES:
+        raise ValueError("TREASURY_RESPONSE_BUDGET")
+    if "c-usgs-teaser" not in body:
+        return _parse_listing(body,now,limit,release_url=_usgs_release_url,source_name="USGS")
+    now = now or datetime.now(UTC)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=UTC)
+    parser = _UsgsTeaserParser(now.astimezone(ZoneInfo("America/New_York")).date())
+    parser.feed(body)
+    parser.close()
+    rows = sorted(parser.rows.values(), key=lambda row: (row["published_at"], row["url"]), reverse=True)
+    if not rows:
+        raise ValueError("TREASURY_LISTING_UNVERIFIED")
+    return rows[:max(1, min(MAX_RECORDS, int(limit)))]
 
 
 def parse_usgs_feed(body,now=None,limit=20):
