@@ -223,6 +223,10 @@ def register(app,state_dir):
         blocked=guard()
         if blocked is not None: return blocked
         import learning_offload
+        from evidence_backup_jobs import _backup_conflicts_with_us_stock_session
+        if _backup_conflicts_with_us_stock_session():
+            # Keep the trading session free of transfers, like the evidence archive.
+            return reply({'chunk':None,'deferred':'equity_session','summary':learning_offload.summary(root)})
         chunk=learning_offload.next_chunk(root)
         if chunk is None:
             return reply({'chunk':None,'summary':learning_offload.summary(root)})
