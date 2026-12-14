@@ -8,6 +8,9 @@ from ai_strategy_comparison import stats_for
 EXTRA_BPS=25.0
 P_MIN=.60
 MAX_Z=4.0
+MAX_DIRECT_ROWS=4096
+MAX_DIRECT_FEATURES=16
+DIRECT_L2=.04
 
 def support_indices(model,x):
     # Preserve the fixed 4-standard-deviation diagnostic; no test-time
@@ -47,6 +50,72 @@ def development_policy(dev):
             'extra_cost_bps':EXTRA_BPS,'probability_threshold':threshold,
             'max_standardized_feature_deviation':MAX_Z}
 
+def direct_payoff(dev,hold,p,model,policy):
+    """Fit expected net bps on the same earlier samples, not the holdout.
+
+    Fixed L2 regression of payoff magnitude complements the existing binary
+    classifier. The bounded covariance matrix avoids storing an extra design
+    matrix or introducing a new dependency. No change to order admission.
+    """
+    result={'order_authority':False,'auto_promotion':False}
+    if max(len(dev),len(hold))>MAX_DIRECT_ROWS:
+        return {**result,'state':'BUDGET_LIMIT'}
+    d=len(model['means'])
+    if not 1<=d<=MAX_DIRECT_FEATURES or len(model['scales'])!=d:
+        return {**result,'state':'BUDGET_LIMIT'}
+    if len(p)!=len(hold) or not dev or not hold:
+        return {**result,'state':'INVALID_INPUT'}
+    def finite(v):
+        return type(v) in (float,int) and math.isfinite(v)
+    if (not all(finite(m) and finite(s) and s>0 for m,s in zip(model['means'],model['scales']))
+            or not all(finite(v) and 0<=v<=1 for v in p)):
+        return {**result,'state':'INVALID_INPUT'}
+    def normalize(x):
+        return [max(-5.,min(5.,(v-m)/s)) for v,m,s in zip(x,model['means'],model['scales'])]
+    n=len(dev);sx=[0.]*d;sy=0.;sxy=[0.]*d
+    xx=[[0.]*d for _ in range(d)]
+    for r in dev:
+        x,y=r[1],r[2]
+        if len(x)!=d or not all(finite(v) for v in x) or not finite(y) or abs(y)>100000:
+            return {**result,'state':'INVALID_INPUT'}
+        z=normalize(x);sy+=y
+        for i,v in enumerate(z):
+            sx[i]+=v;sxy[i]+=v*y
+            for j in range(i+1): xx[i][j]+=v*z[j]
+    mx=[v/n for v in sx];my=sy/n
+    a=[[xx[max(i,j)][min(i,j)]/n-mx[i]*mx[j]+(DIRECT_L2 if i==j else 0.)
+        for j in range(d)] for i in range(d)]
+    b=[sxy[i]/n-mx[i]*my for i in range(d)]
+    # Solve the small positive definite ridge system with pivoting.
+    for i in range(d):
+        k=max(range(i,d),key=lambda j:abs(a[j][i]))
+        if abs(a[k][i])<1e-12:return {**result,'state':'NUMERICAL_FAILURE'}
+        a[i],a[k]=a[k],a[i];b[i],b[k]=b[k],b[i]
+        pivot=a[i][i]
+        a[i]=[v/pivot for v in a[i]];b[i]/=pivot
+        for j in range(d):
+            if j==i:continue
+            scale=a[j][i]
+            a[j]=[v-scale*w for v,w in zip(a[j],a[i])];b[j]-=scale*b[i]
+    bias=my-sum(v*w for v,w in zip(mx,b))
+    if not all(finite(v) for v in [bias,*b]):return {**result,'state':'NUMERICAL_FAILURE'}
+    gain=policy['gain_bps'];loss=policy['loss_bps'];rows=[];sd=sc=sb=0.
+    for r,prob in zip(hold,p):
+        x,y=r[1],r[2]
+        if len(x)!=d or not all(finite(v) for v in x) or not finite(y) or abs(y)>100000:
+            return {**result,'state':'INVALID_INPUT'}
+        pred=bias+sum(v*w for v,w in zip(normalize(x),b))
+        conditional=prob*gain-(1-prob)*loss
+        sd+=(pred-y)**2;sc+=(conditional-y)**2;sb+=(my-y)**2
+        rows.append({'t':r[0],'net':y,'direct':prob>=P_MIN and pred>EXTRA_BPS and not outside_support(model,x)})
+    return {**result,'state':'EXPLORATORY_HOLDOUT','common_labeled':len(rows),
+            'model':{'bias':bias,'weights':b,'l2':DIRECT_L2},
+            'rmse_bps':round(math.sqrt(sd/len(rows)),3),
+            'conditional_rmse_bps':round(math.sqrt(sc/len(rows)),3),
+            'baseline_rmse_bps':round(math.sqrt(sb/len(rows)),3),
+            'policy':stats_for(rows,'direct'),
+            'note':'Same earlier features and later labels; expected net regression retains the probability, support and cost-stress checks. Not execution evidence.'}
+
 def evaluate(dev,hold,p,model):
     policy=development_policy(dev)
     if policy is None or not hold:return {'state':'INSUFFICIENT_EVIDENCE','order_authority':False}
@@ -68,5 +137,6 @@ def evaluate(dev,hold,p,model):
                          'mean_net_mark_bps':round(statistics.mean(r['net'] for r in rows),3)})
     return {'state':'EXPLORATORY_HOLDOUT','development_policy':policy,'common_labeled':len(paired),
             'outside_support_count':sum(r['ood'] for r in paired),'policies':policies,'calibration_bins':bins,
+            'direct_payoff':direct_payoff(dev,hold,p,model,policy),
             'order_authority':False,'auto_promotion':False,
             'note':'Conditional mean payoff estimated on development only; probabilities uncalibrated. Same held-out 60m marks, no fills. No automatic promotion. Support warning is marginal, not a guarantee.'}
