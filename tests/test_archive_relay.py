@@ -202,6 +202,24 @@ class UploadConfirmationTests(unittest.TestCase):
                     request(status=200,payload=b'{"error":"failed"}'),request(payload=b'{"nextExpectedRanges":["0-"]}')):
             self.assertFalse(matching_write_response(req,host,name,size))
 
+    def test_final_upload_session_reply_without_name_is_confirmation(self):
+        from scripts.automatic_onedrive_archive import matching_write_response
+        from types import SimpleNamespace
+        host='fixture.sharepoint.com';name='fixture.trbk';size=513
+        def request(payload,status=201,method='PUT',
+                    url='https://fixture.sharepoint.com/_api/v2.0/drives/d/items/i/uploadSession/x'):
+            url=url.replace('/uploadSession/x','/uploadSession')
+            response=SimpleNamespace(status=status,url=url,headers={'content-type':'application/json'},
+                                     body=lambda:json.dumps(payload).encode())
+            return SimpleNamespace(method=method,resource_type='xhr',response=lambda:response,url=url)
+        good={'@odata.context':'x','id':'item-id','size':size}
+        self.assertTrue(matching_write_response(request(good),host,name,size))
+        for req in (request({**good,'size':size+1}),request({**good,'id':''}),request(good,status=200),
+                    request(good,method='POST'),request({**good,'nextExpectedRanges':['0-']}),
+                    request(good,url='https://fixture.sharepoint.com/_api/v2.0/drives/d/other'),
+                    request(good,url='https://other.sharepoint.com/_api/v2.0/drives/d/items/i/uploadSession/x')):
+            self.assertFalse(matching_write_response(req,host,name,size))
+
     def test_visible_or_response_or_uncertain(self):
         from scripts.automatic_onedrive_archive import wait_for_completion
         from unittest.mock import MagicMock

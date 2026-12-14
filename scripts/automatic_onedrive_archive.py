@@ -48,6 +48,22 @@ def completed_item(payload,name,size):
                 and (type(length) is int or isinstance(length,str) and length.isascii() and length.isdecimal())
                 and str(length)==str(size))
 
+def upload_session_finished(request,url,payload,size):
+    """Final PUT of a Graph upload session: 201 with the new item's id and the
+    exact byte size. This reply carries no file name, so completed_item() can
+    never match it. Observed on the live page; still needs the same tenant
+    host, a PUT to .../items/.../uploadSession, an id, no continuation fields
+    and a size equal to the file we sent."""
+    if request.method!='PUT' or request.response().status!=201 or not isinstance(payload,dict):
+        return False
+    segments=[seg.split('(')[0].split(':')[0].lower() for seg in url.path.split('/') if seg]
+    if 'items' not in segments or segments[-1]!='uploadsession':
+        return False
+    if any(k in payload for k in ('error','odata.error','nextExpectedRanges','uploadUrl')):
+        return False
+    return (isinstance(payload.get('id'),str) and bool(payload['id'])
+            and type(payload.get('size')) is int and payload['size']==size and size>0)
+
 def matching_write_response(request,hostname,name,size):
     """Inspect only a completed HTTPS write to the approved tenant."""
     try:
@@ -65,7 +81,12 @@ def matching_write_response(request,hostname,name,size):
         if int(headers.get('content-length','0'))>65536:
             return False
         body=response.body()
-        return len(body)<=65536 and completed_item(json.loads(body),name,size)
+        if len(body)>65536:
+            return False
+        payload=json.loads(body)
+        if completed_item(payload,name,size):
+            return True
+        return upload_session_finished(request,url,payload,size)
     except Exception:
         # Never emit the response, URL, headers or capability links.
         return False
