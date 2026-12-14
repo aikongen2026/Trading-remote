@@ -214,11 +214,28 @@ def prepare(root, now=None, *, session_blocked=None, out_dir=None):
         HEAVY_WORK_LOCK.release()
 
 
-def next_chunk(root):
-    """The chunk the relay may upload: prepared, or an uncertain earlier upload."""
+RETRY_UNCERTAIN_SEC = 36 * 3600
+
+
+def next_chunk(root, now=None):
+    """The chunk the relay may upload: prepared, or an uncertain upload not yet found.
+
+    The OneDrive page often reports uncertain although the file arrived, so an
+    uncertain upload waits for the PC check before it is sent again.
+    """
+    now = time.time() if now is None else now
     pending = read_state(root).get('pending') or {}
-    if pending.get('status') in ('READY', 'UPLOAD_UNCERTAIN') and Path(pending.get('file', '')).is_file():
+    if not Path(pending.get('file', '')).is_file():
+        return None
+    if pending.get('status') == 'READY':
         return pending
+    if pending.get('status') == 'UPLOAD_UNCERTAIN':
+        try:
+            sent = datetime.strptime(pending.get('uploaded_at', ''), '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=UTC).timestamp()
+        except ValueError:
+            return pending
+        if now - sent >= RETRY_UNCERTAIN_SEC:
+            return pending
     return None
 
 

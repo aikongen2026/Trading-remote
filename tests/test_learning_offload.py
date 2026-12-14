@@ -2,6 +2,7 @@ import gzip
 import hashlib
 import sqlite3
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from datetime import UTC, datetime
@@ -108,7 +109,8 @@ class OffloadTests(unittest.TestCase):
         self.prepare()
         _, _, res = self.upload('UPLOAD_RECEIPT', state='UPLOAD_UI_UNCERTAIN')
         self.assertEqual(res['state'], 'UPLOAD_UNCERTAIN')
-        self.assertIsNotNone(lo.next_chunk(self.root))
+        self.assertIsNone(lo.next_chunk(self.root))  # wait for the PC check first
+        self.assertIsNotNone(lo.next_chunk(self.root, now=time.time() + lo.RETRY_UNCERTAIN_SEC + 60))
         self.assertEqual(counts(self.db)['SNAPSHOT'], 25)
 
     def test_pc_check_can_confirm_any_earlier_uncertain_attempt(self):
@@ -174,7 +176,11 @@ class RelayOffloadTests(unittest.TestCase):
             client = app.test_client()
             self.assertEqual(client.get('/api/archive-relay/offload-next').status_code, 401)
             self.assertEqual(client.post('/api/archive-relay/offload-verified', json={}).status_code, 401)
-            with patch('archive_relay.authorized', return_value=True):
+            with patch('archive_relay.authorized', return_value=True), \
+                    patch('evidence_backup_jobs._backup_conflicts_with_us_stock_session', return_value=True):
+                self.assertEqual(client.get('/api/archive-relay/offload-next').get_json()['deferred'], 'equity_session')
+            with patch('archive_relay.authorized', return_value=True), \
+                    patch('evidence_backup_jobs._backup_conflicts_with_us_stock_session', return_value=False):
                 body = client.get('/api/archive-relay/offload-next').get_json()
                 self.assertIsNone(body['chunk'])
                 self.assertEqual(body['summary']['mode'], 'PC_VERIFIED')
