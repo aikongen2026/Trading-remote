@@ -278,6 +278,11 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                             clean = scrub_learning_copy(temp_db, lambda: pulse('credential_check', name))
                             if clean['redacted_values']:
                                 redaction_summary[name] = clean
+                        elif name == 'alpaca_edge_v49.sqlite':
+                            from history_archive_safety import scrub_news_copy
+                            clean = scrub_news_copy(temp_db, lambda: pulse('credential_check', name))
+                            if clean['redacted_values']:
+                                redaction_summary[name] = clean
                         # The scrub runs with secure_delete, so replaced values
                         # are overwritten in place. If the complete raw file now
                         # passes the same credential scan, a full disposable
