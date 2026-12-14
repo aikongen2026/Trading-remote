@@ -293,7 +293,7 @@ def archive_main(link):
     if r.status_code==429:
         return handle_deferral(r)
     safe_http_error('start',r);status=r.json();job=status['id']
-    deadline=time.monotonic()+900
+    deadline=time.monotonic()+1500  # Render build budget is 20 min
     while status['phase']=='building' and time.monotonic()<deadline:
         time.sleep(12)
         r=call('GET','status');safe_http_error('poll',r);status=r.json()

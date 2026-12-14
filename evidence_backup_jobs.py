@@ -24,7 +24,7 @@ from local_backup_export import EVIDENCE_FILES, OPTIONAL_EVIDENCE_FILES, EXTENDE
 RESERVE_BYTES = 750_000_000
 MAX_METER_AGE_SEC = 3600
 READY_LIFETIME_SEC = 1800
-MAX_BUILD_SECONDS = 13 * 60
+MAX_BUILD_SECONDS = 20 * 60  # multi-GB learning copy on 0.5 CPU; relay waits 25 min
 
 
 def _backup_conflicts_with_us_stock_session(now_utc=None):
