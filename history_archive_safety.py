@@ -5,6 +5,7 @@ to the existing fail-closed raw scanner. Redacted archives are not exact
 restores and cannot authorize retention deletion.
 """
 import json
+import re
 import sqlite3
 from contextlib import closing
 from archive_safety import PATTERN, candidate_match
@@ -66,5 +67,41 @@ def scrub_learning_copy(path,pulse=lambda:None):
                     db.execute(f'UPDATE {table} SET {column}=? WHERE rowid=?',(raw,rid))
                     report['redacted_rows']+=1;report['redacted_values']+=n
                     k=table+'.'+column;report['fields'][k]=report['fields'].get(k,0)+n
+                db.commit()
+    return report
+
+
+# Public news text (headlines, article URLs and payloads) can contain
+# credential-SHAPED words such as the URL slug "sk-hynix-...". In the
+# disposable copy only, each matching substring is replaced by MARKER. The
+# raw credential scan after compaction stays the authority: anything left
+# still blocks the export. Nothing is allowlisted and nothing live changes.
+NEWS_COLUMNS=('headline','payload','source','symbols')
+
+def scrub_news_copy(path,pulse=lambda:None):
+    report={'redacted_values':0,'redacted_rows':0,'fields':{}}
+    pattern=re.compile(PATTERN.pattern.decode('ascii'))
+    with closing(sqlite3.connect(path,timeout=5)) as db:
+        db.execute('PRAGMA cache_size=-4096')
+        db.execute('PRAGMA mmap_size=0')
+        db.execute('PRAGMA secure_delete=ON')
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='news'").fetchone():
+            return report
+        present={r[1] for r in db.execute('PRAGMA table_info(news)')}
+        for column in (c for c in NEWS_COLUMNS if c in present):
+            last=-(1<<63)
+            while True:
+                pulse()
+                rows=db.execute(f'SELECT rowid,{column} FROM news WHERE rowid>? ORDER BY rowid LIMIT 256',(last,)).fetchall()
+                if not rows: break
+                for rid,value in rows:
+                    last=rid
+                    if not isinstance(value,str) or len(value)>MAX_FIELD: continue
+                    if candidate_match(value.encode()) is None: continue
+                    clean,n=pattern.subn(MARKER,value)
+                    if not n: continue
+                    db.execute(f'UPDATE news SET {column}=? WHERE rowid=?',(clean,rid))
+                    report['redacted_rows']+=1;report['redacted_values']+=n
+                    k='news.'+column;report['fields'][k]=report['fields'].get(k,0)+n
                 db.commit()
     return report
