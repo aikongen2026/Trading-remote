@@ -68,7 +68,13 @@
     } else if (/DEGRADED|ERR|FAILED|UNAVAILABLE/.test(status+' '+state)) {
       level='warn';
       const coverage=status.match(/QUOTE_COVERAGE:(\d+)\/(\d+)/);
-      if (coverage) label='Ferske kurser: '+coverage[1]+' av '+coverage[2]+' – delvis dekning';
+      const quiet=Array.isArray(d.stale_symbols)&&d.stale_symbols.length?' ('+d.stale_symbols.join(', ')+')':'';
+      if (coverage&&Number(coverage[2])-Number(coverage[1])===1) {
+        // Alpaca sends a crypto quote only when the price changes, so one
+        // quiet coin often has no quote in the last 30 s. Normal, not a fault.
+        level='neutral'; label='Ferske kurser: '+coverage[1]+' av '+coverage[2]+' – én rolig mynt uten ny kurs siste 30 sek'+quiet+' (normalt)';
+      }
+      else if (coverage) label='Ferske kurser: '+coverage[1]+' av '+coverage[2]+' – delvis dekning'+quiet;
       else if (Number(d.http_status)===403 || /(?:^|:)403(?:$|:)/.test(status)) label='Tilgang avvist (403)';
       else if (Number(d.http_status)===429 || /(?:^|:)429(?:$|:)/.test(status)) label='Kvotegrense (429) – venter';
       else if (/Timeout/.test(status+' '+d.error)) label='Kilden svarte ikke i tide';
@@ -101,6 +107,9 @@
     if (Number.isInteger(total)&&total>0&&rows.length>0&&rows.length<=total&&
         /^(OK|DEGRADED:(QUOTE|BAR)_COVERAGE:\d+\/\d+)$/.test(String(health.crypto_analysis||''))) {
       const fresh=rows.filter(row=>cryptoQuoteFresh(row,now)).length;
+      const names=Object.entries(crypto.market||{}).filter(([,row])=>!cryptoQuoteFresh(row,now))
+        .map(([sym])=>String(sym).replace(/\/?USD$/,'')).slice(0,7);
+      diagnostics.crypto_analysis={...(diagnostics.crypto_analysis||{}),stale_symbols:names};
       const complete=rows.filter(row=>cryptoReturnFresh(row,now)).length;
       health.crypto_analysis=fresh!==total?'DEGRADED:QUOTE_COVERAGE:'+fresh+'/'+total:
         complete!==total?'DEGRADED:BAR_COVERAGE:'+complete+'/'+total:'OK';
@@ -179,8 +188,9 @@
       const windowLabel=numeric(d.fresh_window_days)?d.fresh_window_days+' kalenderdager':(d.fresh_window_hours??48)+' t';
       let counts=d.kind==='CALENDAR'?(d.calendar_events??'?')+' kalenderhendelser':
         d.kind==='MARKET_CONTEXT'?(d.covered_symbols??'?')+' av '+(d.requested_symbols??'?')+' fond med målte perioder':
+        d.kind==='LIVE_DATA'?(d.covered_symbols??'?')+' av '+(d.requested_symbols??'?')+' symboler med data':
         numeric(d.fetched_items)?d.fetched_items+' lest / '+(d.fresh_items??'?')+' innen '+windowLabel+' / '+(d.accepted_items??0)+' nye':'Antall ikke rapportert';
-      return '<div class="worldSource"><div><strong>'+esc(s.name)+'</strong><span class="worldSourceState '+(s.level==='warn'?'worldNegative':'')+'">'+esc(s.label)+'</span></div><div>'+esc(counts)+'<br><small>Sist lyktes: '+esc(localTime(d.last_success_at))+(d.kind==='CALENDAR'?' · neste hendelse: '+esc(localTime(d.next_event_at)):d.kind==='MARKET_CONTEXT'?'':' · nyeste sak: '+esc(localTime(d.latest_published_at)))+'</small>'+(d.next_retry_at?'<br><small>Neste forsøk tidligst '+esc(localTime(d.next_retry_at))+'</small>':'')+'<details class="worldRaw"><summary>Teknisk status</summary>'+esc(s.raw)+(d.error_code?' · '+esc(d.error_code):'')+(d.transport?' · '+esc(d.transport):'')+'</details></div></div>';
+      return '<div class="worldSource"><div><strong>'+esc(s.name)+'</strong><span class="worldSourceState '+(s.level==='warn'?'worldNegative':'')+'">'+esc(s.label)+'</span></div><div>'+esc(counts)+'<br><small>Sist lyktes: '+esc(localTime(d.last_success_at))+(d.kind==='CALENDAR'?' · neste hendelse: '+esc(localTime(d.next_event_at)):d.kind==='MARKET_CONTEXT'||d.kind==='LIVE_DATA'?'':' · nyeste sak: '+esc(localTime(d.latest_published_at)))+'</small>'+(d.next_retry_at?'<br><small>Neste forsøk tidligst '+esc(localTime(d.next_retry_at))+'</small>':'')+'<details class="worldRaw"><summary>Teknisk status</summary>'+esc(s.raw)+(d.error_code?' · '+esc(d.error_code):'')+(d.transport?' · '+esc(d.transport):'')+'</details></div></div>';
     }).join(''),true);
     set('worldSourceSummary','Kildestatus · '+m.sources.length+' datakilder · '+m.issues.length+' trenger oppfølging');
     set('worldProxies',Object.entries(w.proxies||{}).map(([symbol,p])=>{

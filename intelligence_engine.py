@@ -748,6 +748,11 @@ class IntelligenceEngine:
             self._recompute_news_scores()
         return True
 
+    def _mark_live_source(self, source: str, **extra) -> None:
+        """Record a successful read for a non-news source (display only)."""
+        row = self.source_diagnostics.setdefault(source, {})
+        row.update(kind="LIVE_DATA", last_success_at=utc_now().isoformat(), error=None, **extra)
+
     def _source_attempt(self, source: str) -> None:
         with self.lock:
             row = self.source_diagnostics.setdefault(source, {})
@@ -1293,6 +1298,7 @@ class IntelligenceEngine:
                 ws = websocket.create_connection(url, timeout=20)
                 accepted_count = self._crypto_stream_handshake(ws, symbols)
                 self.source_health["crypto_stream"] = f"CONNECTED:{accepted_count}/{len(symbols)}"
+                stream_marked = 0.0
                 ws.settimeout(30)
                 while not self._stop.is_set():
                     try:
@@ -1307,6 +1313,10 @@ class IntelligenceEngine:
                         if message.get("T") == "error":
                             raise RuntimeError("Crypto stream server rejected request")
                         self._consume_stream_message(message, "CRYPTO", feed="crypto")
+                        if time.monotonic() - stream_marked >= 15:
+                            stream_marked = time.monotonic()
+                            self._mark_live_source("crypto_stream", covered_symbols=accepted_count,
+                                                   requested_symbols=len(symbols))
                 self.source_health["crypto_stream"] = "RECONNECTING"
             except Exception as exc:
                 # Only error categories: never put credentials or server responses in status.
@@ -1541,6 +1551,8 @@ class IntelligenceEngine:
         else:
             state="OK"
         self.source_health["crypto_analysis"]=state
+        if fresh:
+            self._mark_live_source("crypto_analysis",covered_symbols=fresh,requested_symbols=count)
 
     def refresh_crypto_context(self, bar_reader, *, quotes=None):
         """Reuse existing engine bars/quotes, no API calls or order authority."""
@@ -2156,6 +2168,8 @@ class IntelligenceEngine:
                     "spy_vol20_ann": round(vol20,4), "active": crash,
                 }
             self.source_health["daily_factors"] = f"OK:{len(scores)}"
+            self._mark_live_source("daily_factors", covered_symbols=len(scores),
+                                   requested_symbols=len(scores))
         except Exception as exc:
             self.source_health["daily_factors"] = f"ERR:{type(exc).__name__}"
 
@@ -2240,6 +2254,10 @@ class IntelligenceEngine:
                     self.context_news[key]=rows[:5]
                     self.news_source_last_success[key]=utc_now().isoformat()
                     self.source_health[key]="OK_CONTEXT:"+str(len(rows))
+                    d=self.source_diagnostics.setdefault(key,{})
+                    d.update(last_success_at=utc_now().isoformat(),fetched_items=len(rows),
+                             fresh_items=len(rows),fresh_window_days=7,error=None,
+                             latest_published_at=max((r["published_at"] for r in rows),default=None))
             except Exception as exc:
                 self.source_health[key]="DEGRADED:"+type(exc).__name__
 
