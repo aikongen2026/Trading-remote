@@ -111,6 +111,23 @@ class OffloadTests(unittest.TestCase):
         self.assertIsNotNone(lo.next_chunk(self.root))
         self.assertEqual(counts(self.db)['SNAPSHOT'], 25)
 
+    def test_pc_check_can_confirm_any_earlier_uncertain_attempt(self):
+        self.prepare()
+        pending = lo.read_state(self.root)['pending']
+        size = pending['plain_bytes'] + lo.ENVELOPE_OVERHEAD
+        sent = []
+        for blob in (b'first', b'second'):
+            sha = hashlib.sha256(blob).hexdigest()
+            name = f"Tradingbot_Laering_{pending['day']}_{sha[:12]}.trbk"
+            res = lo.record_upload(self.root, name, sha, size, 'UPLOAD_UI_UNCERTAIN', mode='PC_VERIFIED')
+            self.assertEqual(res['state'], 'UPLOAD_UNCERTAIN')
+            sent.append((name, sha))
+        self.assertEqual(counts(self.db)['SNAPSHOT'], 25)
+        self.assertEqual(lo.confirm_verified(self.root, sent[0][0], sent[1][1], mode='PC_VERIFIED')['state'],
+                         'VERIFY_REJECTED')
+        res = lo.confirm_verified(self.root, *sent[0], mode='PC_VERIFIED', sleep=lambda _: None)
+        self.assertEqual((res['state'], res['removed_rows'], res['remote_name']), ('MOVED', 15, sent[0][0]))
+
     def test_copy_only_never_removes(self):
         self.prepare()
         _, _, res = self.upload('COPY_ONLY')
