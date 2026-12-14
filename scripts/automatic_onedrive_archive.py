@@ -70,6 +70,64 @@ def matching_write_response(request,hostname,name,size):
         # Never emit the response, URL, headers or capability links.
         return False
 
+_API_VERBS=frozenset(('uploadsession','createuploadsession','startupload','continueupload',
+    'finishupload','content','add','files','items','children','getfolderbyserverrelativeurl',
+    'getfolderbyserverrelativepath','driveitem','root','upload','fileupload','batch','$batch',
+    'addusingpath','checkin','listitemallfields','validateupdatelistitem','sharepointipcache'))
+_SAFE_KEYS=frozenset(('id','name','size','file','error','uploadUrl','nextExpectedRanges','d',
+    '@odata.type','@odata.context','UniqueId','Name','Length','value','status','odata.error',
+    'expirationDateTime','parentReference','webUrl','eTag','cTag'))
+_SAFE_WORDS=frozenset('''a all and archive been by can close done error failed file files for
+from has have here is it more n not now of ok one or please received request requested select
+sent send success successful successfully thank thanks the this to tradingbot try again upload
+uploaded uploading uploads was were with you your you've youve
+fil filen filene filer er ble lastet opp opplasting opplastingen opplastet sendt takk fullført
+vellykket velg last din dine alle mer'''.split())
+
+def write_diagnostic(request,hostname,name,size):
+    """Fixed-shape facts about one write request. No URL, query, token,
+    header value, body text or person name is ever included."""
+    out={'method':str(getattr(request,'method','?'))[:6]}
+    try:
+        url=urlsplit(request.url)
+        host=url.hostname or ''
+        out['host']='same' if host==hostname else ('sharepoint' if host.endswith('.sharepoint.com') else 'other')
+        verbs=[seg.split('(')[0].lower() for seg in url.path.split('/') if seg]
+        out['path']=[v if v in _API_VERBS else '_' for v in verbs][-4:]
+        out['type']=str(getattr(request,'resource_type','?'))[:10]
+        response=request.response()
+        if response is None:
+            out['status']=None;return out
+        out['status']=int(response.status)
+        ctype=response.headers.get('content-type','').lower()
+        out['json']='json' in ctype
+        if out['json'] and int(response.headers.get('content-length','0') or 0)<=65536:
+            payload=json.loads(response.body())
+            item=payload.get('d',payload) if isinstance(payload,dict) else None
+            if isinstance(item,dict):
+                out['keys']=sorted(k for k in item if k in _SAFE_KEYS)[:12]
+                out['name_match']=item.get('name') in (name,'Tradingbot_Archive_'+name) or item.get('Name') in (name,'Tradingbot_Archive_'+name)
+                out['size_match']=str(item.get('size',item.get('Length')))==str(size)
+    except Exception as exc:  # noqa: BLE001 - diagnostics never fail the upload
+        out['diag_error']=type(exc).__name__
+    return out
+
+def masked_text(text):
+    """Short visible UI line with every word outside a fixed UI vocabulary
+    replaced by '*', so names, tenants and file names never reach the log."""
+    words=re.findall(r"[A-Za-zÆØÅæøå']+|\d+|[.!?:]",text)[:16]
+    return ' '.join(w if w.lower() in _SAFE_WORDS else ('N' if w.isdigit() else (w if w in '.!?:' else '*')) for w in words)
+
+def page_diagnostic(page):
+    try:
+        texts=page.evaluate("""()=>{const out=[];for(const el of document.querySelectorAll('body *')){
+            if(out.length>=40)break;if(el.children.length)continue;const t=(el.innerText||'').trim();
+            if(!t||t.length>120)continue;const r=el.getBoundingClientRect();if(!r.width||!r.height)continue;
+            if(/upload|opplast|lastet|sent|sendt|thank|takk|done|error|feil|fail/i.test(t))out.push(t);}return out;}""")
+        return [masked_text(str(t)) for t in texts[:40]]
+    except Exception as exc:  # noqa: BLE001
+        return ['diag_error:'+type(exc).__name__]
+
 def wait_for_completion(page,response_confirmed,timeout_ms):
     """A hidden duplicate, intermediate progress or timeout is not success."""
     deadline=time.monotonic()+timeout_ms/1000
@@ -119,18 +177,32 @@ def upload(path,link,timeout_ms=600000):
             # upload click is allowed; a timeout must never submit again.
             if page.get_by_text(SUCCESS_TEXT).filter(visible=True).count():
                 raise ValueError('unexpected_preexisting_success')
-            confirmed=False
             size=path.stat().st_size
+            writes=[];checked=[0];confirmed=[False]
             def finished(request):
-                nonlocal confirmed
-                if not confirmed:
-                    confirmed=matching_write_response(request,u.hostname,path.name,size)
+                # Only remember the request here; reading the body inside a
+                # Playwright event callback can fail silently.
+                if request.method in ('POST','PUT','PATCH') and len(writes)<200:
+                    writes.append(request)
+            def response_confirmed():
+                while not confirmed[0] and checked[0]<len(writes):
+                    confirmed[0]=matching_write_response(writes[checked[0]],u.hostname,path.name,size)
+                    checked[0]+=1
+                return confirmed[0]
             page.on('requestfinished',finished)
+            step='click'
             try:
                 page.get_by_role('button',name=re.compile(r'^(Upload|Last opp)$',re.I)).first.click(timeout=15000)
-                return wait_for_completion(page,lambda:confirmed,timeout_ms)
-            except Exception:
-                return 'UPLOAD_RESPONSE_CONFIRMED' if confirmed else 'UPLOAD_UI_UNCERTAIN'
+                step='wait'
+                state=wait_for_completion(page,response_confirmed,timeout_ms)
+            except Exception as exc:  # noqa: BLE001
+                step=step+':'+type(exc).__name__
+                state='UPLOAD_RESPONSE_CONFIRMED' if response_confirmed() else 'UPLOAD_UI_UNCERTAIN'
+            if state not in CONFIRMED_STATES:
+                print('ARCHIVE_UPLOAD_DIAG '+json.dumps({
+                    'step':step,'writes':[write_diagnostic(r,u.hostname,path.name,size) for r in writes[:12]],
+                    'write_count':len(writes),'page':page_diagnostic(page)},sort_keys=True,ensure_ascii=False),flush=True)
+            return state
         finally:browser.close()
 
 def safe_http_error(stage,response):
