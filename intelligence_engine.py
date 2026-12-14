@@ -1711,8 +1711,14 @@ class IntelligenceEngine:
                     if str(exc) not in {'TREASURY_LISTING_UNVERIFIED','TREASURY_MARKUP_DEPTH_BUDGET',
                                         'TREASURY_RECORD_BUDGET','TREASURY_RESPONSE_BUDGET'}:
                         raise
-            result=self._poll_dated_context('usgs',USGS_FEED_URL,parse_usgs_feed,
-                                             cache_key='usgs_rss',transport='OFFICIAL_RSS')
+            try:
+                result=self._poll_dated_context('usgs',USGS_FEED_URL,parse_usgs_feed,
+                                                 cache_key='usgs_rss',transport='OFFICIAL_RSS')
+            except Exception:
+                # The feed now redirects to a blocked address; never stick to a
+                # failing fallback, so the next poll tries the listing again.
+                self._usgs_context_transport=None
+                raise
             self._usgs_context_transport='OFFICIAL_RSS'
             return result
         cache = self.world_http_cache
