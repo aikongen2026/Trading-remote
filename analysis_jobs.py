@@ -18,7 +18,22 @@ from datetime import datetime, timezone
 from memory_runtime import HEAVY_WORK_LOCK, export_memory_status, memory_snapshot
 
 READY_SECONDS = 900
-MAX_BUILD_SECONDS = 13 * 60
+MAX_BUILD_SECONDS = 13 * 60  # established short-report budget
+LONG_REPORT_LIMIT_SECONDS = 30 * 60
+EXTRA_SECONDS_PER_DAY = 45
+
+
+def report_build_budget(days):
+    """One finite, server-selected budget for the entire report, including SHA.
+    
+    Preserve the proven short-period limit. Longer exports have more source
+    rows and encoding work; they must not fail merely for using the short
+    report budget. The existing resource checks and single-job lock stay on.
+    """
+    if type(days) is not int or not 1 <= days <= 30:
+        raise ValueError("days_must_be_1_to_30")
+    return min(LONG_REPORT_LIMIT_SECONDS,
+               MAX_BUILD_SECONDS + EXTRA_SECONDS_PER_DAY * max(0, days - 7))
 
 
 class AnalysisJobs:
@@ -44,7 +59,8 @@ class AnalysisJobs:
         job = self.job
         result = {key: job.get(key) for key in (
             'id', 'days', 'phase', 'started_utc', 'filename', 'size_bytes',
-            'sha256', 'error', 'memory_before', 'memory_after','stage','rows_processed')}
+            'sha256', 'error', 'memory_before', 'memory_after','stage','rows_processed',
+            'build_budget_seconds')}
         end = job.get('finished', time.monotonic())
         result['elapsed_seconds'] = max(0, int(end - job.get('started_monotonic', end)))
         return result
@@ -84,16 +100,18 @@ class AnalysisJobs:
                 self._discard()
                 stamp = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
                 job_id = secrets.token_urlsafe(20)
+                budget = report_build_budget(days)
                 self.job = {
                     'id': job_id, 'days': days, 'phase': 'building',
                     'started_utc': datetime.now(timezone.utc).isoformat(),
                     'started_monotonic': time.monotonic(),
+                    'build_budget_seconds': budget,
                     'filename': f'TradingBot_AI_ANALYSE_{days}d_{stamp}UTC.zip',
                     'memory_before': memory_snapshot(), 'error': '',
                     'stage':'PREPARING','rows_processed':0,
                 }
                 worker = threading.Thread(target=self._build,
-                    args=(job_id, days, state_dir, version), name='analysis-export', daemon=True)
+                    args=(job_id, days, state_dir, version, budget), name='analysis-export', daemon=True)
                 worker.start()
                 return self._status(), 202
             except Exception:
@@ -110,14 +128,14 @@ class AnalysisJobs:
         if changed:
             print('ANALYSIS_EXPORT_PROGRESS '+json.dumps({'stage':stage,'rows_processed':rows}),flush=True)
 
-    def _build(self, job_id, days, state_dir, version):
+    def _build(self, job_id, days, state_dir, version, budget):
         handle = None
         started = time.monotonic()
         try:
-            print('ANALYSIS_EXPORT_START ' + json.dumps({'days': days, 'memory': memory_snapshot()}), flush=True)
+            print('ANALYSIS_EXPORT_START ' + json.dumps({'days': days, 'build_budget_seconds': budget, 'memory': memory_snapshot()}), flush=True)
             from trade_export import build_ai_analysis_export_file
             from report_streaming import progress_reporting, report_deadline, check_report_deadline
-            with report_deadline(started + MAX_BUILD_SECONDS), progress_reporting(lambda stage,rows:self._progress(job_id,stage,rows)):
+            with report_deadline(started + budget), progress_reporting(lambda stage,rows:self._progress(job_id,stage,rows)):
                 handle, manifest = build_ai_analysis_export_file(days, state_dir, version)
                 check_report_deadline()
                 with self.lock:
