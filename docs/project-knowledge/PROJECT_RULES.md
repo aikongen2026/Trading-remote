@@ -14,3 +14,11 @@
 - Kontinuerlig læring: behold den eksisterende integrerte AI-ens løpende innsamling av ferske, tidsriktige observasjoner, utfallsmerking og forskningsdata fra både gjennomførte og avviste muligheter. Gjenbruk eksisterende ressursbeskyttede treningsplan også utenfor ordinær aksjesesjon; verifiser faktisk gjeldende intervall (ved innføring ca. fem minutters kontroll og seks timers modellfornyelse, med ny kontroll ved utsettelse). Ved begge ordinære kontroller bekreft siste COMPLETED/CURRENT, modellalder, faktisk kildedekning og eventuelle gjentatte utsettelser. Ikke behandle aktivert PAPER-læring som bevis på fullført modelltrening. Diagnostiser dokumenterte blokkeringer uten å omgå ressursvern eller validering, starte unødvendige fit-jobber eller endre ordreautoritet. Bevar tidligere modeller og den låste prospektive valideringsperioden.
 
 - Fast kontroll av resultatavstemming: Ved begge ordinære morgen-/kveldskontroller, også når transportstatus er OK, les ferske SYMBOL_PNL_REFRESH, SYMBOL_PNL_STATUS, PNL_INPUT_AUDIT og den eksisterende AI-supervisoren. Kontroller regnskapets dekningsgrad, avstemmingsalder, ufullstendige/utelatte symboler, ukjent åpent resultat, ufordelte gebyrer, ugyldige utførelser og årsakskoder. OK på innhenting betyr ikke komplett regnskap; ukjente eller uavklarte beløp skal minst gi GUL. Verifiser at den sammenleggbare resultatoversikten viser status også lukket, og skiller avstemt delsum fra komplett bruttoresultat og faktisk nettoresultat. Merk UI UKJENT ved manglende autentisert nettlesertilgang. Dokumenterte kontantgebyrer i USD skal ikke forveksles med kryptogebyr som reduserer beholdning. Ikke gjett gebyrfordeling, kostbasis eller short-regnskap; bruk dokumenterte meglerfelt og eksakt identitet. Kun skrivebeskyttet regnskap, ingen ordreautoritet, endring av risiko, ny scheduler, sletting eller ekstra kostnad.
+
+## Tradingbot
+
+- Gjenbruk eksisterende V7-kunnskap og overleveringsdokumenter.
+- Unngå gjentatt gjennomgang av hele kodebasen.
+- La Codex avlaste Claude med kodearbeid og uavhengig kontroll.
+- Bruk Opus ved kritiske problemer med handelslogikk, læring og sikkerhet.
+- Behold PAPER/SIM, risikogrenser, historikk og valideringskrav.
