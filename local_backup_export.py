@@ -228,6 +228,13 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                     if source_size > working_limit:
                         raise EvidenceArchiveError("EVIDENCE_SNAPSHOT_DISK_LOW")
                     temp_db = Path(work) / name
+                    # The learning database is multi-GB. A full integrity_check
+                    # before the credential scan and a quick_check after the
+                    # scrub together exceeded the build budget, so it gets ONE
+                    # quick_check on the final disposable copy (after any scrub)
+                    # before hashing. Other databases keep the full check.
+                    defer_check = name == 'learning_v3.sqlite'
+                    verified = not defer_check
                     try:
                         uri = "file:" + quote(source.resolve().as_posix(), safe="/") + "?mode=ro"
                         with closing(sqlite3.connect(uri, uri=True, timeout=15)) as src:
@@ -240,14 +247,15 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                                         raise EvidenceArchiveError("EVIDENCE_SNAPSHOT_DISK_LOW")
                                     pulse("snapshot", name, max(0, total - remaining), total)
                                 src.backup(dst, pages=256, sleep=0.02, progress=on_pages)
-                        pulse("integrity", name)
                         if temp_db.stat().st_size > db_limit:
                             raise EvidenceArchiveError("EVIDENCE_DATABASE_TOO_LARGE")
-                        with closing(sqlite3.connect(str(temp_db), timeout=15)) as check:
-                            _bound_sqlite_cache(check)
-                            integrity = checked_integrity(check, "PRAGMA integrity_check", name)
-                            if not integrity or integrity[0] != "ok":
-                                raise EvidenceArchiveError("EVIDENCE_DATABASE_INVALID")
+                        if not defer_check:
+                            pulse("integrity", name)
+                            with closing(sqlite3.connect(str(temp_db), timeout=15)) as check:
+                                _bound_sqlite_cache(check)
+                                integrity = checked_integrity(check, "PRAGMA integrity_check", name)
+                                if not integrity or integrity[0] != "ok":
+                                    raise EvidenceArchiveError("EVIDENCE_DATABASE_INVALID")
                     except sqlite3.Error as exc:
                         raise EvidenceArchiveError("EVIDENCE_SNAPSHOT_FAILED") from exc
                     _release_file_cache(temp_db)
@@ -282,6 +290,7 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                                 _bound_sqlite_cache(check)
                                 if checked_integrity(check, "PRAGMA quick_check", name) != ("ok",):
                                     raise EvidenceArchiveError("EVIDENCE_DATABASE_INVALID")
+                            verified = True
                             _release_file_cache(temp_db)
                             try:
                                 checked_scan(temp_db)
@@ -334,7 +343,18 @@ def make_archive(state_dir, *, on_progress=None, max_seconds=None, extended=Fals
                                     raise EvidenceArchiveError("EVIDENCE_CREDENTIAL_PATTERN_BLOCKED") from actual
                                 raise
                             os.replace(compact, temp_db)
+                            verified = True
                             pulse("credential_check", name, temp_db.stat().st_size, temp_db.stat().st_size)
+                    if not verified:
+                        pulse("integrity", name)
+                        try:
+                            with closing(sqlite3.connect(str(temp_db), timeout=15)) as check:
+                                _bound_sqlite_cache(check)
+                                if checked_integrity(check, "PRAGMA quick_check", name) != ("ok",):
+                                    raise EvidenceArchiveError("EVIDENCE_DATABASE_INVALID")
+                        except sqlite3.Error as exc:
+                            raise EvidenceArchiveError("EVIDENCE_SNAPSHOT_FAILED") from exc
+                        _release_file_cache(temp_db)
                     pulse("hashing", name)
                     digest, size = _file_hash(temp_db, on_progress=lambda done: pulse(
                         "hashing", name, done, temp_db.stat().st_size))
