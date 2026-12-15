@@ -64,6 +64,22 @@ def upload_session_finished(request,url,payload,size):
     return (isinstance(payload.get('id'),str) and bool(payload['id'])
             and type(payload.get('size')) is int and payload['size']==size and size>0)
 
+def upload_session_last_chunk(request,url,size):
+    """Final chunk of a Graph upload session when the reply body is unreadable:
+    PUT .../items/.../uploadSession, HTTP 201 (202 means more chunks are due),
+    and Content-Range 'bytes a-b/total' with b == size-1 and total == size."""
+    if request.method!='PUT' or request.response().status!=201 or size<=0:
+        return False
+    segments=[seg.split('(')[0].split(':')[0].lower() for seg in url.path.split('/') if seg]
+    if 'items' not in segments or segments[-1]!='uploadsession':
+        return False
+    try:
+        headers=request.all_headers()
+    except Exception:
+        headers=getattr(request,'headers',None) or {}
+    match=re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)',str(headers.get('content-range','')).strip())
+    return bool(match and int(match[2])==size-1 and int(match[3])==size and int(match[1])<=size-1)
+
 def matching_write_response(request,hostname,name,size):
     """Inspect only a completed HTTPS write to the approved tenant."""
     try:
@@ -80,7 +96,13 @@ def matching_write_response(request,hostname,name,size):
             return False
         if int(headers.get('content-length','0'))>65536:
             return False
-        body=response.body()
+        try:
+            body=response.body()
+        except Exception:
+            # A large chunked upload's final reply body can be unavailable to the
+            # browser. Fall back to the request itself: the last chunk's
+            # Content-Range must end exactly at the file size.
+            return upload_session_last_chunk(request,url,size)
         if len(body)>65536:
             return False
         payload=json.loads(body)

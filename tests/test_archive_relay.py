@@ -220,6 +220,25 @@ class UploadConfirmationTests(unittest.TestCase):
                     request(good,url='https://other.sharepoint.com/_api/v2.0/drives/d/items/i/uploadSession/x')):
             self.assertFalse(matching_write_response(req,host,name,size))
 
+    def test_last_chunk_is_confirmation_when_reply_body_is_unreadable(self):
+        from scripts.automatic_onedrive_archive import matching_write_response
+        from types import SimpleNamespace
+        host='fixture.sharepoint.com';name='fixture.trbk';size=390151063
+        url='https://fixture.sharepoint.com/_api/v2.0/drives/d/items/i/uploadSession'
+        def unreadable():
+            raise RuntimeError('body unavailable')
+        def request(rng,status=201,method='PUT',target=url):
+            response=SimpleNamespace(status=status,url=target,headers={'content-type':'application/json'},body=unreadable)
+            return SimpleNamespace(method=method,resource_type='xhr',response=lambda:response,url=target,
+                                   all_headers=lambda:{'content-range':rng})
+        last='bytes 385875968-390151062/390151063'
+        self.assertTrue(matching_write_response(request(last),host,name,size))
+        for req in (request(last,status=202),request('bytes 0-327679/390151063'),
+                    request('bytes 385875968-390151062/390151064'),request('garbage'),
+                    request(last,method='POST'),request(last,target=url.replace('items','other')),
+                    request(last,target=url.replace('fixture','other'))):
+            self.assertFalse(matching_write_response(req,host,name,size))
+
     def test_visible_or_response_or_uncertain(self):
         from scripts.automatic_onedrive_archive import wait_for_completion
         from unittest.mock import MagicMock
