@@ -679,6 +679,12 @@ class SaxoSimEngine:
             self._probe_markets_once()
         except Exception:
             log.warning("SAXO_PROBE failed")
+        self.poll_phase = "FX_SHADOW"
+        try:
+            from saxo_fx_shadow import FxShadow
+            FxShadow(self.state_dir, self._request).run_once_per_day()
+        except Exception:
+            log.warning("SAXO_FX_SHADOW failed")
         self.poll_phase = "POSITIONS"
         positions = self._load_positions()
         self.poll_phase = "PRICES"
