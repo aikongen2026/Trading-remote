@@ -38,7 +38,8 @@ ETFS = ('SPY', 'EFA', 'EWJ', 'EWG', 'EWU', 'EWC', 'EWA', 'EEM', 'FXI', 'INDA', '
         'GLD', 'SLV', 'TLT', 'IEF', 'DBC', 'VNQ', 'USO', 'UUP')
 CASH_ETF = 'SHY'
 ETF_SMA = 200
-CRYPTO = ('BTC/USD', 'ETH/USD', 'SOL/USD', 'XRP/USD', 'DOGE/USD', 'LINK/USD', 'AVAX/USD')
+CRYPTO = ('BTC/USD', 'ETH/USD', 'SOL/USD', 'XRP/USD', 'DOGE/USD', 'LINK/USD', 'AVAX/USD',
+          'LTC/USD', 'BCH/USD', 'DOT/USD', 'UNI/USD', 'AAVE/USD')
 _SYMBOL = re.compile(r'[A-Z0-9./_-]{1,30}')
 
 
