@@ -139,7 +139,7 @@ class StabilityTests(unittest.TestCase):
     def test_saxo_success_read_only(self):
         self.sx.symbols = ['EQNR']
         self.sx.instrument_cache = {'EQNR': {'uic': 1}}
-        with patch.object(self.sx, '_request', side_effect=[{'Data': [{'AccountKey': 'sim', 'Active': True}]}, {'Data': []}]), patch.object(self.sx, '_discover_instruments'), patch.object(self.sx, '_oslo_open', return_value=False), patch.object(self.sx, '_place_market') as order:
+        with patch.object(self.sx, '_request', side_effect=[{'Data': [{'AccountKey': 'sim', 'Active': True}]}, {'Data': []}]), patch.object(self.sx, '_discover_instruments'), patch.object(self.sx, '_probe_markets_once'), patch.object(self.sx, '_oslo_open', return_value=False), patch.object(self.sx, '_place_market') as order:
             status = self.sx.refresh_once()
         self.assertEqual(status['state'], 'RUNNING_SIM')
         self.assertTrue(status['account_connected'])
