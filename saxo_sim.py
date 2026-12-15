@@ -601,6 +601,51 @@ class SaxoSimEngine:
         base.update(extra)
         return base
 
+    PROBE_TARGETS = (
+        ("AAPL", "Stock"), ("MSFT", "Stock"), ("NVDA", "Stock"),
+        ("ERIC B", "Stock"), ("Volvo", "Stock"), ("Novo Nordisk", "Stock"),
+        ("EURUSD", "FxSpot"),
+    )
+
+    def _probe_markets_once(self) -> None:
+        """One-time READ-ONLY survey of what the SIM account can see (no orders)."""
+        marker = self.state_dir / "saxo_market_probe.json"
+        if marker.exists():
+            return
+        result: Dict[str, Any] = {
+            "ts": _now_iso(),
+            "oslo_unresolved": [s for s in self.symbols if s not in self.instrument_cache],
+            "found": {},
+        }
+        for keyword, asset_type in self.PROBE_TARGETS:
+            entry: Dict[str, Any] = {"asset_type": asset_type}
+            try:
+                data = self._request("GET", "/ref/v1/instruments", params={
+                    "$top": 5, "AssetTypes": asset_type, "Keywords": keyword,
+                    "IncludeNonTradable": "false"})
+                rows = [r for r in (data.get("Data") or []) if r.get("Identifier") is not None]
+                if not rows:
+                    entry["status"] = "NOT_FOUND"
+                else:
+                    row = rows[0]
+                    entry.update(status="FOUND", symbol=row.get("Symbol"), exchange=row.get("ExchangeId"),
+                                 currency=row.get("CurrencyCode"))
+                    q = self._request("GET", "/trade/v1/infoprices", params={
+                        "AssetType": asset_type, "Uic": int(row["Identifier"]),
+                        "FieldGroups": "Quote,PriceInfo"})
+                    quote = q.get("Quote") or {}
+                    entry.update(
+                        market_state=quote.get("MarketState"),
+                        price_type_bid=quote.get("PriceTypeBid"),
+                        delayed_minutes=quote.get("DelayedByMinutes"),
+                        has_bid_ask=quote.get("Bid") is not None and quote.get("Ask") is not None,
+                    )
+            except Exception as exc:
+                entry["status"] = "ERROR_" + (str(getattr(exc, "status", "")) or type(exc).__name__)
+            result["found"][keyword] = entry
+        _write_json(marker, result)
+        log.warning("SAXO_PROBE %s", json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+
     def refresh_once(self) -> Dict[str, Any]:
         self._budget_rollover()
         if not self.enabled:
@@ -629,6 +674,11 @@ class SaxoSimEngine:
         self._discover_account()
         self.poll_phase = "INSTRUMENTS"
         self._discover_instruments()
+        self.poll_phase = "PROBE"
+        try:
+            self._probe_markets_once()
+        except Exception:
+            log.warning("SAXO_PROBE failed")
         self.poll_phase = "POSITIONS"
         positions = self._load_positions()
         self.poll_phase = "PRICES"
