@@ -1,0 +1,14 @@
+.perfPanel{padding:4px 2px}
+.perfSummary{cursor:pointer;font-weight:700;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.perfStatus{font-weight:400;font-size:12px;opacity:.8}
+.perfExplain{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin:10px 0;font-size:13px}
+.perfExplain>div{border:1px solid rgba(51,185,255,.25);border-radius:8px;padding:8px 10px;background:rgba(0,40,70,.25)}
+.perfExplain b{display:block;margin-bottom:2px}
+.perfTabs{display:flex;gap:6px;margin:6px 0}
+.perfTabs button{border:1px solid rgba(51,185,255,.35);background:transparent;color:inherit;border-radius:8px;padding:4px 14px;cursor:pointer}
+.perfTabs button[aria-pressed=true]{background:rgba(31,143,255,.35)}
+.perfH{margin:12px 0 4px;font-size:13px;opacity:.9}
+.perfChart svg{width:100%;height:auto;max-height:240px}
+.perfChart .empty{opacity:.7;font-size:13px;padding:8px 0}
+.perfLegend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;margin:4px 0}
+.perfLegend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}

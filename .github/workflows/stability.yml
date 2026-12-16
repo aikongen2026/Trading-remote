@@ -30,6 +30,7 @@ jobs:
       - run: python -m unittest onedrive_backup_test -v
       - run: python -m unittest tests.test_onedrive_rclone -v
       - run: python -m unittest v414_test -v
+      - run: python -m unittest tests.test_performance_view -v
       - run: python -m unittest export_memory_test -v
       - run: python v442_test.py
       - run: python safety_test.py
