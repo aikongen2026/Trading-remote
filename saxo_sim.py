@@ -41,6 +41,12 @@ DEFAULT_SYMBOLS = [
     "EQNR", "DNB", "KOG", "AKRBP", "NHY", "MOWI",
     "YAR", "TEL", "ORK", "TOM", "SALM", "SUBC",
 ]
+# Oslo-tickere der Saxo bruker annet symbol eller navn enn Oslo Børs-tickeren.
+# Gjelder kun oppslag i referansedata i SIM; ingen ordre eller risiko påvirkes.
+SYMBOL_ALIASES: Dict[str, List[str]] = {
+    "AKRBP": ["AKERBP", "AKER BP"],
+    "SUBC": ["SUBSEA 7", "SUBSEA7"],
+}
 
 
 def _bool_env(name: str, default: bool = False) -> bool:
@@ -403,7 +409,11 @@ class SaxoSimEngine:
         country = str(row.get("ExchangeCountry") or "").upper()
         exch = (str(row.get("ExchangeName") or "") + " " + str(row.get("ExchangeId") or "")).upper()
         wanted = wanted.upper()
-        symbol_match = symbol == wanted or symbol.startswith(wanted + ":") or symbol.startswith(wanted + " ")
+        names = [wanted] + SYMBOL_ALIASES.get(wanted, [])
+        symbol_match = any(symbol == n or symbol.startswith(n + ":") or symbol.startswith(n + " ") for n in names)
+        if not symbol_match and wanted in SYMBOL_ALIASES:
+            desc = str(row.get("Description") or "").upper()
+            symbol_match = any(desc.startswith(n) for n in SYMBOL_ALIASES[wanted])
         norway = currency == "NOK" and (country in {"NO", "NORWAY"} or "OSLO" in exch or "XOSL" in symbol)
         return symbol_match and norway and row.get("Identifier") is not None
 
@@ -415,12 +425,16 @@ class SaxoSimEngine:
             }
         missing = [s for s in self.symbols if s not in self.instrument_cache]
         for sym in missing:
-            data = self._request(
-                "GET", "/ref/v1/instruments",
-                params={"$top": 20, "AssetTypes": "Stock", "Keywords": sym, "IncludeNonTradable": "false"},
-            )
-            rows = data.get("Data") if isinstance(data, dict) else None
-            selected = next((r for r in (rows or []) if self._is_norway_stock(r, sym)), None)
+            selected = None
+            for keyword in [sym] + SYMBOL_ALIASES.get(sym, []):
+                data = self._request(
+                    "GET", "/ref/v1/instruments",
+                    params={"$top": 20, "AssetTypes": "Stock", "Keywords": keyword, "IncludeNonTradable": "false"},
+                )
+                rows = data.get("Data") if isinstance(data, dict) else None
+                selected = next((r for r in (rows or []) if self._is_norway_stock(r, sym)), None)
+                if selected:
+                    break
             if selected:
                 self.instrument_cache[sym] = {
                     "symbol": sym,
