@@ -1,0 +1,24 @@
+<section class="card tableCard sectionSpace" id="perfCard" aria-label="Uke- og månedsresultat og trend mot SPY">
+  <link rel="stylesheet" href="/static/performance-view.css?v={{ build_id }}">
+  <details class="perfPanel" id="perfPanel" open>
+    <summary class="perfSummary"><span>📈 Uke- og månedsresultat · Trend mot SPY</span><span id="perfStatus" class="perfStatus" role="status">Henter …</span></summary>
+    <div class="perfExplain" id="perfExplain">
+      <div><b>Realisert</b><span id="perfExRealized">Penger du har låst inn: posisjonen er solgt.</span></div>
+      <div><b>Urealisert</b><span id="perfExUnreal">Papirgevinst/-tap på åpne posisjoner. Endrer seg med prisen.</span></div>
+      <div><b>Akkurat nå</b><span id="perfUnrealNow">-</span></div>
+    </div>
+    <div class="perfTabs" role="group" aria-label="Periode">
+      <button type="button" id="perfWeek" aria-pressed="true">Uke</button>
+      <button type="button" id="perfMonth" aria-pressed="false">Måned</button>
+    </div>
+    <h4 class="perfH">Kontoens resultat per periode (realisert + urealisert, USD)</h4>
+    <div id="perfAccountChart" class="perfChart" aria-label="Søylediagram kontoresultat"></div>
+    <h4 class="perfH">Trendstrategi mot å bare eie SPY (skygge, indeks 100)</h4>
+    <div id="perfTrendChart" class="perfChart" aria-label="Linjediagram trend mot SPY"></div>
+    <div id="perfLegend" class="perfLegend"></div>
+    <div id="perfTrendTable" class="tableWrap"></div>
+    <p id="perfStudy" class="muted"></p>
+    <p class="muted">Kun PAPER. Visningen er skrivebeskyttet og endrer ingen handler eller risiko. Skyggetall er virtuelle og har få datapunkter ennå.</p>
+  </details>
+</section>
+<script src="/static/performance-view.js?v={{ build_id }}" defer></script>

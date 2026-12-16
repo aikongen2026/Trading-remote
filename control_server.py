@@ -36,6 +36,7 @@ CONTROL_PATH = STATE_DIR / "control.json"
 STATUS_PATH = STATE_DIR / "status.json"
 VERSION_PATH = HERE / "VERSION.txt"
 MARKET_TERMINAL_HTML = (HERE / "templates" / "market-terminal.html").read_text(encoding="utf-8")
+PERFORMANCE_VIEW_HTML = (HERE / "templates" / "performance-view.html").read_text(encoding="utf-8")
 from app_version import runtime_version
 BOT_VERSION = runtime_version()
 BUILD_ID = os.getenv("RENDER_GIT_COMMIT", "local")[:12]
@@ -3053,7 +3054,9 @@ def home():
     # Dashboard HTML contains modern JavaScript/CSS braces. Serving it directly
     # avoids Jinja interpreting client-side syntax while still substituting the
     # two server values the page needs. Login remains a normal Jinja template.
-    page = HTML.replace("</body>", MARKET_TERMINAL_HTML + "</body>").replace("{{ bot_version }}", str(BOT_VERSION)).replace("{{ build_id }}", str(BUILD_ID))
+    _marker = '<section class="card tableCard sectionSpace" aria-label="Enkel resultatoversikt">'
+    page = HTML.replace(_marker, PERFORMANCE_VIEW_HTML + _marker, 1) if _marker in HTML else HTML.replace("</body>", PERFORMANCE_VIEW_HTML + "</body>", 1)
+    page = page.replace("</body>", MARKET_TERMINAL_HTML + "</body>").replace("{{ bot_version }}", str(BOT_VERSION)).replace("{{ build_id }}", str(BUILD_ID))
     if g.get("read_only_viewer"):
         page = page.replace("</body>", VIEWER_HTML + "</body>", 1)
     resp = Response(page, mimetype="text/html")
@@ -3245,6 +3248,22 @@ def api_status():
         usage["new_entries_blocked"] = True
     defaults["performance_note"] = "Kontoendring inkluderer åpne og manuelle posisjoner; den er ikke netto fra avsluttede bot-handler."
     return jsonify(compact_status(defaults) if request.args.get("compact") == "1" else defaults)
+
+
+@app.get("/api/performance")
+def api_performance():
+    """Read-only week/month results and trend-vs-SPY comparison. No orders."""
+    import performance_view
+
+    def fetch():
+        import trading_bot
+        cfg = trading_bot.load_cfg()
+        return trading_bot.AlpacaRest(cfg).portfolio_history("1A", "1D", continuous=False)
+
+    try:
+        return jsonify(performance_view.build(STATE_DIR, fetch))
+    except Exception as exc:
+        return jsonify({"ok": False, "error": "performance_failed", "detail": str(exc)[:300]}), 500
 
 
 @app.get("/api/profit_trades")
