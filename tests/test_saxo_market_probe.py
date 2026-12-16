@@ -45,3 +45,30 @@ class SaxoMarketProbeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SaxoAliasTests(unittest.TestCase):
+    def test_aker_bp_and_subsea7_resolve_via_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = SaxoSimEngine(tmp)
+            eng.symbols = ["AKRBP", "SUBC"]
+            seen = []
+
+            def fake(method, path, **kw):
+                kw_word = kw["params"]["Keywords"]
+                seen.append(kw_word)
+                rows = {
+                    "AKER BP": {"Identifier": 11, "Symbol": "AKERBP:xosl", "Description": "Aker BP ASA"},
+                    "SUBSEA 7": {"Identifier": 22, "Symbol": "SUBC:xosl", "Description": "Subsea 7 SA"},
+                }
+                row = rows.get(kw_word)
+                if not row:
+                    return {"Data": []}
+                row.update(AssetType="Stock", CurrencyCode="NOK", ExchangeId="OSLO", ExchangeCountry="NO")
+                return {"Data": [row]}
+
+            eng._request = fake
+            eng._discover_instruments()
+            self.assertEqual(eng.instrument_cache["AKRBP"]["uic"], 11)
+            self.assertEqual(eng.instrument_cache["SUBC"]["uic"], 22)
+            self.assertTrue(all(isinstance(k, str) for k in seen))

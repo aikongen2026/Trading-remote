@@ -2708,6 +2708,11 @@ HTML = r"""\n<!doctype html>
       </details>
     </section>
 
+    <section class="card tableCard sectionSpace" id="dailySummary" aria-label="Dagssammendrag">
+      <div class="simpleResultsHeading"><div><h2>📝 Dagssammendrag</h2><p>Kort status på enkelt norsk · PAPER, ikke ekte penger</p></div></div>
+      <div id="dailySummaryBody" aria-live="polite"><p>Henter sammendrag …</p></div>
+    </section>
+
     <section class="card tableCard sectionSpace" aria-label="Enkel resultatoversikt">
     <details class="simpleResultsPanel" id="simpleResultsPanel">
       <summary class="simpleResultsSummary"><span>💰 Slik går det med aksjene og krypto</span><span id="simpleResultsStatus" class="simpleResultsStatus" role="status" data-state="UNAVAILABLE">Avventer avstemming</span></summary>

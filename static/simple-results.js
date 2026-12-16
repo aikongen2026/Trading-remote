@@ -50,7 +50,29 @@ function collect(symbols,meta,now=Date.now()){
  return {entries,closed,incomplete,knownRealized,open,knownOpen,openMissing,status,metaOk,
    knownCount,missing,omitted,coverageState,openComplete};
 }
+// Dagssammendrag på enkelt norsk. Bygger kun på avstemte tall fra collect().
+function summarize(a){
+ const lines=[];
+ const known=a.metaOk?a.entries.filter(x=>x.realized!==null):[];
+ if(!a.metaOk){lines.push('Resultatene er ikke bekreftet akkurat nå. Venter på ferske tall fra Alpaca.');}
+ else if(!known.length){lines.push('Ingen avsluttede handler med bekreftet resultat de siste 7 dagene.');}
+ else{
+   const sum=a.knownRealized;
+   lines.push('Resultat siste 7 dager: '+cash(sum)+(sum>0?' (i pluss).':sum<0?' (i minus).':' (omtrent null).')+(a.coverageState==='OK'?'':' Delsum – ikke alt er avstemt ennå.'));
+   const best=[...known].sort((x,y)=>y.realized-x.realized)[0];
+   const worst=[...known].sort((x,y)=>x.realized-y.realized)[0];
+   if(best&&best.realized>0)lines.push('Best: '+best.symbol+' ('+cash(best.realized)+').');
+   if(worst&&worst.realized<0)lines.push('Svakest: '+worst.symbol+' ('+cash(worst.realized)+').');
+ }
+ if(a.openComplete){
+   lines.push(a.open>0?'Åpne posisjoner: '+a.open+(a.knownOpen!==null?' med løpende '+cash(a.knownOpen)+'.':'.'):'Ingen åpne posisjoner nå.');
+ }else{lines.push('Åpne posisjoner er ikke avstemt ennå.');}
+ lines.push('Hva skjedde: '+(known.length?known.length+' symboler har avsluttede handler'+(a.missing?', '+a.missing+' mangler fullt grunnlag':'')+'.':'boten venter på gode nok signaler og tar ikke handler uten dem.'));
+ return lines;
+}
 function update(symbols,meta,now=Date.now()){
+ const daily=root.document?.getElementById('dailySummaryBody');
+ if(daily){try{daily.innerHTML=summarize(collect(symbols,meta,now)).map(l=>'<p>'+escapeHtml(l)+'</p>').join('');}catch(e){}}
  const totals=root.document?.getElementById('simpleTotals');
  const bars=root.document?.getElementById('simpleBars');
  const foot=root.document?.getElementById('simpleResultsFoot');
@@ -89,7 +111,7 @@ function update(symbols,meta,now=Date.now()){
  +'Grønn/rød graf er realisert P/L på Alpaca PAPER-kontoen (inkl. eventuelle manuelle handler), ikke bare botens egne handler. '
  +'Åpne posisjoner og ufullstendige beregninger holdes utenfor stolpene. Visningen viser de 12 største kjente utslagene. Beløpene er før gebyrer.';
 }
-const api={collect,update,cash};
+const api={collect,update,cash,summarize};
 if(typeof module!=='undefined'&&module.exports)module.exports=api;
 else root.TradingSimpleResults=api;
 })(typeof window!=='undefined'?window:globalThis);

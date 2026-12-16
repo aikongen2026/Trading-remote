@@ -58,3 +58,9 @@ assert.match(nodes.simpleTotals.innerHTML,/Realisert bruttoresultat/);
 const {report_incomplete_rows,...legacy}=baseMeta;
 view.update(complete,legacy,now);
 assert.equal(nodes.simpleResultsStatus.dataset.state,'INCOMPLETE');
+
+// Dagssammendrag
+{const a=view.collect({ABC:fixture(5),DEF:fixture(-2)},baseMeta,now);const t=view.summarize(a).join(' ');
+assert.match(t,/Resultat siste 7 dager/);assert.match(t,/Best: ABC/);assert.match(t,/Svakest: DEF/);
+const b=view.summarize(view.collect({},{status:'PENDING'},now)).join(' ');assert.match(b,/ikke bekreftet/);}
+console.log('daily summary tests passed');
