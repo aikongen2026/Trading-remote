@@ -34,6 +34,11 @@ class SourceStatusTests(unittest.TestCase):
         self.assertNotIn("SECRET", str(out))
         self.assertNotIn("secret-order", str(out))
 
+    def test_ok_variants_are_ok(self):
+        health = {"a": "OK:50", "b": "OK_METADATA:6", "c": "CONNECTED:7/7", "d": "OK_CONTEXT_DATE_ONLY:4"}
+        out = build_source_status({"intelligence": {"source_health": health}})
+        self.assertEqual({s["level"] for s in out["sources"]}, {"ok"})
+
     def test_empty_status(self):
         self.assertEqual(build_source_status({})["sources"], [])
 
