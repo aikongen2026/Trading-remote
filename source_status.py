@@ -31,7 +31,7 @@ def _clean(value: Any, limit: int = 80) -> str:
 
 def _level(raw: str, diag: Dict[str, Any]) -> str:
     text = f"{raw} {diag.get('state', '')}"
-    if raw == "OK":
+    if re.match(r"(OK|CONNECTED|STREAMING)(?![A-Za-z0-9])", raw) and "DEGRADED" not in text:
         return "ok"
     if re.search(r"CONFIG|CONTACT_REQUIRED|ERROR|FAIL|DEGRADED|UNAVAILABLE|\b(403|429)\b|Timeout", text, re.I):
         return "warn"
