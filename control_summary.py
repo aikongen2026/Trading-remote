@@ -46,9 +46,39 @@ def _engine(block: Any) -> Dict[str, Any]:
             "last_event": {k: ev[k] for k in keep if k in ev}}
 
 
+def _is_crypto(o: Dict[str, Any]) -> bool:
+    return str(o.get("asset_class") or "").lower() == "crypto" or "/" in str(o.get("symbol") or "")
+
+
+def trade_counts(orders: List[Dict[str, Any]], now: datetime | None = None) -> Dict[str, Any]:
+    """Count executed (filled) orders per asset class: today (UTC), last 7 days and total."""
+    now = now or datetime.now(timezone.utc)
+    today = now.strftime("%Y-%m-%d")
+    week_ago = (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out: Dict[str, Any] = {k: {"today": 0, "week": 0, "total": 0, "buys": 0, "sells": 0} for k in ("stocks", "crypto")}
+    first = None
+    for o in orders:
+        if not isinstance(o, dict) or o.get("status") != "filled":
+            continue
+        b = out["crypto" if _is_crypto(o) else "stocks"]
+        when = str(o.get("filled_at") or o.get("submitted_at") or "")
+        b["total"] += 1
+        if o.get("side") in ("buy", "sell"):
+            b["buys" if o["side"] == "buy" else "sells"] += 1
+        if when[:10] == today:
+            b["today"] += 1
+        if when >= week_ago:
+            b["week"] += 1
+        if when and (first is None or when < first):
+            first = when
+    out["first_fill"] = first[:10] if first else None
+    return out
+
+
 def build_control_summary(status: Dict[str, Any], fetch_orders: Callable[[str], List[Dict[str, Any]]] | None = None,
                           fetch_positions: Callable[[], List[Dict[str, Any]]] | None = None,
-                          now: datetime | None = None) -> Dict[str, Any]:
+                          now: datetime | None = None,
+                          fetch_all_orders: Callable[[], List[Dict[str, Any]]] | None = None) -> Dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     shadow = status.get("trend_shadow") if isinstance(status.get("trend_shadow"), dict) else {}
     out: Dict[str, Any] = {
@@ -68,8 +98,16 @@ def build_control_summary(status: Dict[str, Any], fetch_orders: Callable[[str], 
             "filled": [o for o in orders if o.get("status") == "filled"],
             "other_count": sum(1 for o in orders if o.get("status") in {"canceled", "expired", "replaced", "done_for_day"}),
         }
-        out["positions"] = [_pos(p) for p in (fetch_positions() if fetch_positions else []) if isinstance(p, dict)]
+        positions = [p for p in (fetch_positions() if fetch_positions else []) if isinstance(p, dict)]
+        out["positions"] = [_pos(p) for p in positions]
+        n_crypto = sum(1 for p in positions if _is_crypto(p))
+        out["open_positions"] = {"stocks": len(positions) - n_crypto, "crypto": n_crypto, "total": len(positions)}
         out["alpaca_ok"] = True
+        if fetch_all_orders is not None:
+            try:  # totals are best effort: never fail the whole summary
+                out["trades"] = trade_counts(fetch_all_orders(), now)
+            except Exception as exc:
+                out["trades_error"] = type(exc).__name__
     except Exception as exc:  # error class only: never echo URLs or headers
         out["alpaca_ok"] = False
         out["alpaca_error"] = type(exc).__name__
@@ -77,6 +115,26 @@ def build_control_summary(status: Dict[str, Any], fetch_orders: Callable[[str], 
 
 
 _CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
+_ALL_PAGES = 20  # 20 x 500 orders is far above what the paper account has traded
+
+
+def fetch_all_orders(req: Callable[[Dict[str, Any]], List[Dict[str, Any]]], pages: int = _ALL_PAGES) -> List[Dict[str, Any]]:
+    """Page through all Alpaca orders (newest first) with the `until` cursor. Read only."""
+    out: List[Dict[str, Any]] = []
+    until = None
+    for _ in range(pages):
+        params: Dict[str, Any] = {"status": "all", "limit": 500, "direction": "desc"}
+        if until:
+            params["until"] = until
+        batch = [o for o in req(params) if isinstance(o, dict)]
+        out.extend(batch)
+        if len(batch) < 500:
+            break
+        nxt = str(batch[-1].get("submitted_at") or "")
+        if not nxt or nxt == until:
+            break
+        until = nxt
+    return out
 
 
 def cached_summary(status: Dict[str, Any], make_api: Callable[[], Any], ttl: float = 60.0) -> Dict[str, Any]:
@@ -95,8 +153,12 @@ def cached_summary(status: Dict[str, Any], make_api: Callable[[], Any], ttl: flo
         return a._req("GET", f"{a.cfg.trading_base}/v2/orders",
                       params={"status": "all", "limit": 200, "direction": "desc", "after": since})
 
+    def all_orders():
+        a = get_api()
+        return fetch_all_orders(lambda params: a._req("GET", f"{a.cfg.trading_base}/v2/orders", params=params))
+
     try:
-        data = build_control_summary(status, orders, lambda: get_api().positions())
+        data = build_control_summary(status, orders, lambda: get_api().positions(), fetch_all_orders=all_orders)
     finally:
         if api is not None:
             try:

@@ -26,6 +26,30 @@ class ControlSummaryTests(unittest.TestCase):
         for bad in ("SECRET", "secret-order", "api_key"):
             self.assertNotIn(bad, text)
 
+    def test_trade_counts_split_and_totals(self):
+        now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+        allo = [{"symbol": "BTC/USD", "side": "buy", "status": "filled", "filled_at": "2026-12-18T01:00:00Z"},
+                {"symbol": "ETHUSD", "asset_class": "crypto", "side": "sell", "status": "filled", "filled_at": "2026-12-15T01:00:00Z"},
+                {"symbol": "IEF", "side": "buy", "status": "filled", "filled_at": "2026-12-14T15:01:00Z"},
+                {"symbol": "AEP", "side": "buy", "status": "filled", "filled_at": "2026-11-01T15:01:00Z"},
+                {"symbol": "AEP", "status": "rejected", "submitted_at": "2026-12-18T01:00:00Z"}]
+        out = cu.build_control_summary(STATUS, lambda since: [], lambda: [{"symbol": "IEF"}, {"symbol": "BTC/USD"}], now,
+                                       fetch_all_orders=lambda: allo)
+        self.assertEqual(out["trades"]["crypto"], {"today": 1, "week": 2, "total": 2, "buys": 1, "sells": 1})
+        self.assertEqual(out["trades"]["stocks"]["total"], 2)
+        self.assertEqual(out["trades"]["stocks"]["week"], 1)
+        self.assertEqual(out["open_positions"], {"stocks": 1, "crypto": 1, "total": 2})
+
+    def test_fetch_all_orders_pages(self):
+        calls = []
+        def req(params):
+            calls.append(dict(params))
+            if "until" not in params:
+                return [{"submitted_at": "2026-12-%02dT00:00:00Z" % (1 + i % 28)} for i in range(500)]
+            return [{"submitted_at": "2026-01-01T00:00:00Z"}]
+        self.assertEqual(len(cu.fetch_all_orders(req)), 501)
+        self.assertEqual(len(calls), 2)
+
     def test_alpaca_failure_hides_detail(self):
         def boom(since):
             raise RuntimeError("https://x?key=SECRET")
