@@ -28,6 +28,10 @@ LIMITS = {
 }
 MIN_NOTIONAL = 10.0
 
+# Backtest 2017-2026 (docs/TREND_VOLATILITET_AKSJER_2026-12-18.md): only makes new stock/ETF
+# entries smaller, never larger than the approved caps above.
+STOCK_VOL_REF = 0.20      # annualised SPY 20-day volatility above this shrinks new entries
+
 # The old intraday stock and crypto engines only collect data.
 LEGACY_ENTRIES_ENABLED = False
 LEGACY_DATA_ONLY_ACTION = 'DATA_ONLY_TREND_CORE'
@@ -76,3 +80,18 @@ def slot_notional(equity, held_count, kind):
 
 def room(equity, held_value, kind):
     return LIMITS[kind]['total'] * _f(equity) - _f(held_value)
+
+
+def vol_scale(closes, ref=STOCK_VOL_REF, window=20, periods=252):
+    """Size factor in (0, 1]: ref / realised volatility when that is above ref, else 1.
+    Never above 1 and never above the approved caps. Missing or odd data gives 1."""
+    c = [_f(x) for x in (closes or [])[-(window + 1):]]
+    if len(c) < window + 1 or min(c) <= 0:
+        return 1.0
+    rets = [c[i] / c[i - 1] - 1.0 for i in range(1, len(c))]
+    mean = sum(rets) / len(rets)
+    var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
+    vol = math.sqrt(var) * math.sqrt(periods)
+    if not math.isfinite(vol) or vol <= ref or ref <= 0:
+        return 1.0
+    return max(0.0, min(1.0, ref / vol))

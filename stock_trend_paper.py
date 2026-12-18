@@ -263,7 +263,7 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
             state['owned'] = [s for s in state['owned'] if s not in lost]
         held_value = sum(_f(mine[key(s)].get('market_value')) for s in held_before - set(exits))
         left = trend_risk.room(equity, held_value, KIND)
-        per = trend_risk.slot_notional(equity, len(held), KIND)
+        per = trend_risk.slot_notional(equity, len(held), KIND) * trend_risk.vol_scale(closes.get(REGIME))
         for s in candidates:
             notional = min(per, left)
             if notional < trend_risk.MIN_NOTIONAL:
