@@ -3273,7 +3273,12 @@ def api_kontroll():
         import trading_bot
         return trading_bot.AlpacaRest(trading_bot.load_cfg())
 
-    resp = jsonify(control_summary.cached_summary(safe_read_json(STATUS_PATH, {}), make_api))
+    import status_snapshot
+    try:
+        snap = status_snapshot.build(STATE_DIR)
+    except Exception:
+        snap = {}
+    resp = jsonify(control_summary.cached_summary(snap, make_api))
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
