@@ -27,6 +27,7 @@ import math
 import os
 import time
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 import trend_risk
@@ -42,8 +43,9 @@ REGIME = 'SPY'
 STOCK_SMA = trend_shadow.STOCK_SMA      # 100
 ETF_SMA = 200
 REGIME_SMA = trend_shadow.REGIME_SMA    # 200
-MIN_AFTER_OPEN_MIN = 30                 # minutes to close must be at most this far from a full session
+MIN_AFTER_OPEN_MIN = 30                 # minimum minutes since the 09:30 New York open
 FULL_SESSION_MIN = 390
+NY = ZoneInfo('America/New_York')
 CLAIM_WAIT_SEC = 30
 ETFS = ('SPY', 'EFA', 'EWJ', 'EWG', 'EWU', 'EWC', 'EWA', 'EEM', 'FXI', 'INDA', 'EWZ',
         'GLD', 'SLV', 'TLT', 'IEF', 'DBC', 'VNQ', 'USO', 'UUP')
@@ -148,7 +150,13 @@ def _session_ready(clock, now):
     except ValueError:
         return False
     left_min = (close_ts - now) / 60
-    return 10 <= left_min <= FULL_SESSION_MIN - MIN_AFTER_OPEN_MIN
+    if left_min < 10:
+        return False
+    # The regular session always opens 09:30 New York time, also on short
+    # days, so the age is measured from the open and not from the close.
+    ny = datetime.fromtimestamp(now, UTC).astimezone(NY)
+    open_ts = ny.replace(hour=9, minute=30, second=0, microsecond=0).timestamp()
+    return (now - open_ts) / 60 >= MIN_AFTER_OPEN_MIN
 
 
 def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, sleep=time.sleep):

@@ -210,7 +210,7 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
             continue
         rec['fallback_sent'] = True
         s = rec['symbol']
-        if rec['side'] == 'buy' and not state.get('killed'):
+        if rec['side'] == 'buy' and not state.get('killed') and trend_risk.control_allows_entries(root):
             rest = _f(rec.get('notional')) - _f(rec.get('filled_notional'))
             if rest >= MIN_NOTIONAL:
                 sent = _submit(api, state, s, 'buy', rec['day'], notional=rest, now=now, suffix='m')

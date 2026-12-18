@@ -236,6 +236,42 @@ class LimitOrderTests(Base):
         self.assertEqual(ct.read_state(self.root)['orders'][cid]['kind'], 'market')
 
 
+class FallbackControlTests(Base):
+    def _pending_fallback(self):
+        self.api.fill_limits = False
+        self.tick('2026-12-14 00:15')
+        self.tick('2026-12-14 01:20')  # cancel the resting limit
+        return 'tbp-ctrend-btcusd-20261213-b'
+
+    def test_market_fallback_buy_blocked_by_every_control_state(self):
+        for name, ctl in (('paused', dict(armed=True, paused=True, kill=False)),
+                          ('disabled', dict(armed=False, paused=False, kill=False)),
+                          ('global_kill', dict(armed=True, paused=False, kill=True))):
+            with self.subTest(name):
+                self.setUp()
+                cid = self._pending_fallback()
+                self.control(**ctl)
+                self.tick('2026-12-14 01:25')
+                self.assertNotIn(cid + 'm', [x[3] for x in self.api.submitted])
+                self.tearDown()
+
+    def test_market_fallback_buy_still_sent_when_armed(self):
+        cid = self._pending_fallback()
+        self.tick('2026-12-14 01:25')
+        self.assertIn(cid + 'm', [x[3] for x in self.api.submitted])
+
+    def test_market_fallback_sell_not_blocked_by_pause(self):
+        self.tick('2026-12-14 00:15')
+        state = ct.read_state(self.root)
+        state['orders']['tbp-ctrend-btcusd-20261213-s'] = {
+            'symbol': 'BTC/USD', 'side': 'sell', 'day': '2026-12-13', 'accounted': False,
+            'kind': 'limit', 'fallback_due': True}
+        ct.write_state(self.root, state)
+        self.control(armed=True, paused=True, kill=True)
+        self.tick('2026-12-14 01:25')
+        self.assertIn('tbp-ctrend-btcusd-20261213-sm', [x[3] for x in self.api.submitted])
+
+
 class OwnedReadTests(Base):
     def test_unreadable_file_keeps_last_known_set(self):
         self.tick('2026-12-14 00:15')
