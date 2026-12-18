@@ -93,7 +93,7 @@ class Base(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.root = Path(self.dir.name)
         self.api = FakeApi()
-        self.bars = daily({'BTC/USD': [100.0] * 25 + [101.0], 'ETH/USD': [100.0] * 26})
+        self.bars = daily({'BTC/USD': [100.0] * 225 + [101.0], 'ETH/USD': [100.0] * 226})
         ct._owned_cache.update(mtime=None, owned=frozenset())
         self.control(armed=True, paused=False, kill=False)
 
@@ -141,7 +141,7 @@ class DecisionTests(Base):
         self.assertEqual(len(self.api.submitted), 1)
 
     def test_total_limit_is_twenty_percent(self):
-        coins = {s: [100.0] * 25 + [101.0] for s in ct.SYMBOLS}
+        coins = {s: [100.0] * 225 + [101.0] for s in ct.SYMBOLS}
         self.bars = daily(coins)
         self.tick('2026-12-14 00:15')
         total = sum(n for side, _, n, _ in self.api.submitted if side == 'buy')
@@ -162,7 +162,7 @@ class DecisionTests(Base):
 
     def test_exit_on_ten_day_low_sells_full_quantity_and_releases(self):
         self.tick('2026-12-14 00:15')
-        self.bars = daily({'BTC/USD': [100.0] * 25 + [101.0, 90.0], 'ETH/USD': [100.0] * 27},
+        self.bars = daily({'BTC/USD': [100.0] * 225 + [101.0, 90.0], 'ETH/USD': [100.0] * 227},
                           last_day='2026-12-14')
         result = self.tick('2026-12-15 00:15')
         self.assertEqual(result['exits'], ['BTC/USD'])
@@ -203,7 +203,7 @@ class KillSwitchTests(Base):
         state = ct.read_state(self.root)
         self.assertTrue(state['killed'])
         # No new entries afterwards, even on a new breakout day.
-        self.bars = daily({'BTC/USD': [100.0] * 26 + [130.0]}, last_day='2026-12-14')
+        self.bars = daily({'BTC/USD': [100.0] * 226 + [130.0]}, last_day='2026-12-14')
         count = len(self.api.submitted)
         self.assertEqual(self.tick('2026-12-15 00:15')['state'], 'KILLED')
         self.assertEqual(len(self.api.submitted), count)
@@ -234,6 +234,42 @@ class LimitOrderTests(Base):
         self.tick('2026-12-14 00:15')
         cid = 'tbp-ctrend-btcusd-20261213-b'
         self.assertEqual(ct.read_state(self.root)['orders'][cid]['kind'], 'market')
+
+
+class FallbackControlTests(Base):
+    def _pending_fallback(self):
+        self.api.fill_limits = False
+        self.tick('2026-12-14 00:15')
+        self.tick('2026-12-14 01:20')  # cancel the resting limit
+        return 'tbp-ctrend-btcusd-20261213-b'
+
+    def test_market_fallback_buy_blocked_by_every_control_state(self):
+        for name, ctl in (('paused', dict(armed=True, paused=True, kill=False)),
+                          ('disabled', dict(armed=False, paused=False, kill=False)),
+                          ('global_kill', dict(armed=True, paused=False, kill=True))):
+            with self.subTest(name):
+                self.setUp()
+                cid = self._pending_fallback()
+                self.control(**ctl)
+                self.tick('2026-12-14 01:25')
+                self.assertNotIn(cid + 'm', [x[3] for x in self.api.submitted])
+                self.tearDown()
+
+    def test_market_fallback_buy_still_sent_when_armed(self):
+        cid = self._pending_fallback()
+        self.tick('2026-12-14 01:25')
+        self.assertIn(cid + 'm', [x[3] for x in self.api.submitted])
+
+    def test_market_fallback_sell_not_blocked_by_pause(self):
+        self.tick('2026-12-14 00:15')
+        state = ct.read_state(self.root)
+        state['orders']['tbp-ctrend-btcusd-20261213-s'] = {
+            'symbol': 'BTC/USD', 'side': 'sell', 'day': '2026-12-13', 'accounted': False,
+            'kind': 'limit', 'fallback_due': True}
+        ct.write_state(self.root, state)
+        self.control(armed=True, paused=True, kill=True)
+        self.tick('2026-12-14 01:25')
+        self.assertIn('tbp-ctrend-btcusd-20261213-sm', [x[3] for x in self.api.submitted])
 
 
 class OwnedReadTests(Base):

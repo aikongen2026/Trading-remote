@@ -26,6 +26,12 @@ STOCK_SMA = 100
 REGIME_SMA = 200
 BREAKOUT_IN = 20
 BREAKOUT_OUT = 10
+# Entry filter (owner approved 18 Dec 2026): a coin may only be bought while
+# its close is above its own 200-day average and BTC is above its 200-day
+# average. Exits are unchanged. Backtest 2021-2026 on the 12 coins: 2.9 %
+# -> 10.3 % a year, worst fall -44 % -> -26 %. It only removes buys.
+CRYPTO_TREND_SMA = 200
+CRYPTO_REGIME = 'BTC/USD'
 STOCK_SIDE_BP = 5.0
 CRYPTO_SIDE_BP = 25.0
 HISTORY_LIMIT = 1000
@@ -73,6 +79,17 @@ def etf_targets(closes):
     return weights
 
 
+def crypto_entry_allowed(closes, symbol):
+    """New crypto buys need the coin and BTC above their 200-day averages.
+    Too little history blocks the buy."""
+    for s in (symbol, CRYPTO_REGIME):
+        c = closes.get(s) or []
+        avg = _sma(c, CRYPTO_TREND_SMA)
+        if avg is None or not c[-1] > avg:
+            return False
+    return True
+
+
 def crypto_targets(closes, previous):
     """Breakout state machine on completed daily closes; previous is a set."""
     held = set()
@@ -84,7 +101,7 @@ def crypto_targets(closes, previous):
         if s in previous:
             if c[-1] >= lo:
                 held.add(s)
-        elif c[-1] > hi:
+        elif c[-1] > hi and crypto_entry_allowed(closes, s):
             held.add(s)
     return ({s: 1.0 / len(held) for s in sorted(held)} if held else {}), sorted(held)
 
@@ -322,6 +339,11 @@ def tick(root, now=None, *, paper=False, fetch=None):
     state, row = step(state, day, sc, cday, cc, stock_universe)
     state['evaluated_utc_day'] = today
     write_state(root, state)
+    try:  # read-only learning log; never allowed to disturb the shadow
+        import rejected_tracker
+        rejected_tracker.observe(root, stocks, crypto)
+    except Exception:  # noqa: BLE001
+        pass
     return report('EVALUATED' if row else 'SESSION_ALREADY_RECORDED', **summary(state))
 
 

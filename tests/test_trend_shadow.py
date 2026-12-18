@@ -68,7 +68,7 @@ class TargetTests(unittest.TestCase):
                          ({}, 'REGIME_HISTORY_SHORT'))
 
     def test_breakout_enters_on_new_high_and_exits_on_low(self):
-        flat = [100.0] * 25
+        flat = [100.0] * 225
         weights, held = ts.crypto_targets({'BTC/USD': flat + [101.0]}, set())
         self.assertEqual(held, ['BTC/USD'])
         self.assertEqual(weights, {'BTC/USD': 1.0})
@@ -79,6 +79,28 @@ class TargetTests(unittest.TestCase):
         # Close below the 10-day low exits.
         self.assertEqual(ts.crypto_targets({'BTC/USD': flat + [99.0]}, {'BTC/USD'})[1], [])
 
+
+    def test_entry_needs_coin_above_its_200_day_average(self):
+        # Breakout above the 20-day high but still below the 200-day average.
+        falling = [200.0] * 200 + [100.0] * 25 + [101.0]
+        self.assertEqual(ts.crypto_targets({'BTC/USD': falling}, set())[1], [])
+
+    def test_altcoin_entry_needs_btc_above_its_200_day_average(self):
+        coin = [100.0] * 225 + [101.0]
+        btc_down = [200.0] * 200 + [100.0] * 26
+        self.assertEqual(ts.crypto_targets({'ETH/USD': coin, 'BTC/USD': btc_down}, set())[1], [])
+        btc_up = [100.0] * 225 + [101.0]
+        self.assertIn('ETH/USD', ts.crypto_targets({'ETH/USD': coin, 'BTC/USD': btc_up}, set())[1])
+        # No BTC data at all blocks the buy.
+        self.assertEqual(ts.crypto_targets({'ETH/USD': coin}, set())[1], [])
+
+    def test_short_history_blocks_entry(self):
+        self.assertEqual(ts.crypto_targets({'BTC/USD': [100.0] * 25 + [101.0]}, set())[1], [])
+
+    def test_filter_never_forces_an_exit(self):
+        # Held coin below its 200-day average but above its 10-day low stays held.
+        held = [200.0] * 200 + [100.0] * 26
+        self.assertEqual(ts.crypto_targets({'BTC/USD': held}, {'BTC/USD'})[1], ['BTC/USD'])
 
 class EtfTests(unittest.TestCase):
     def test_trending_etfs_held_rest_in_cash_etf(self):
@@ -119,7 +141,7 @@ class NavTests(unittest.TestCase):
 class StepTests(unittest.TestCase):
     def setUp(self):
         self.stocks = {'SPY': series(210), 'UP': series(120)}
-        self.crypto = {'BTC/USD': [100.0] * 25 + [101.0]}
+        self.crypto = {'BTC/USD': [100.0] * 225 + [101.0]}
 
     def test_step_is_idempotent_per_day_and_has_no_authority(self):
         state, row = ts.step({}, '2026-12-11', self.stocks, '2026-12-12', self.crypto)

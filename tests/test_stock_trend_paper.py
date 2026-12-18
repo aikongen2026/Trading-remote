@@ -122,6 +122,23 @@ class RuleTests(unittest.TestCase):
         self.assertFalse(trend_risk.legacy_entries_enabled())
 
 
+class ShortSessionTests(unittest.TestCase):
+    def test_short_day_waits_thirty_minutes_after_the_open(self):
+        close = '2026-11-27T18:00:00Z'  # 13:00 ET early close
+        clock = {'is_open': True, 'next_close': close}
+        self.assertFalse(stp._session_ready(clock, epoch('2026-11-27 14:35')))  # 09:35 ET
+        self.assertFalse(stp._session_ready(clock, epoch('2026-11-27 14:59')))
+        self.assertTrue(stp._session_ready(clock, epoch('2026-11-27 15:00')))   # 10:00 ET
+        self.assertFalse(stp._session_ready(clock, epoch('2026-11-27 17:55')))  # < 10 min left
+
+    def test_full_day_unchanged(self):
+        clock = {'is_open': True, 'next_close': '2026-12-14T21:00:00Z'}
+        self.assertFalse(stp._session_ready(clock, epoch('2026-12-14 14:35')))
+        self.assertTrue(stp._session_ready(clock, epoch('2026-12-14 15:00')))
+        self.assertFalse(stp._session_ready({'is_open': False, 'next_close': '2026-12-14T21:00:00Z'},
+                                            epoch('2026-12-14 16:00')))
+
+
 class GuardTests(Base):
     def test_live_is_refused(self):
         self.assertEqual(stp.tick(self.root, paper=False, trading_base=PAPER, api=self.api)['state'],
@@ -194,6 +211,36 @@ class DecisionTests(Base):
         self.assertEqual(sorted(s[1] for s in sells), ['AAPL', 'SPY'])
         self.tick('2026-12-21 15:45')
         self.assertEqual(stp.owned_symbols(self.root), frozenset({'GLD'}))
+
+
+class VolatilityScaleTests(Base):
+    def test_vol_scale_only_shrinks_and_handles_bad_data(self):
+        calm = [100.0 * (1.0005 ** i) for i in range(30)]
+        wild = [100.0 * (1.03 if i % 2 else 0.97) ** 1 for i in range(30)]
+        wild = [100.0]
+        for i in range(29):
+            wild.append(wild[-1] * (1.03 if i % 2 else 0.97))
+        self.assertEqual(trend_risk.vol_scale(calm), 1.0)
+        shrunk = trend_risk.vol_scale(wild)
+        self.assertTrue(0.0 < shrunk < 0.5)
+        self.assertEqual(trend_risk.vol_scale(None), 1.0)
+        self.assertEqual(trend_risk.vol_scale([100.0] * 5), 1.0)
+        self.assertEqual(trend_risk.vol_scale([100.0] * 20 + [-1.0]), 1.0)
+        self.assertLessEqual(shrunk, 1.0)
+
+    def test_high_market_volatility_gives_smaller_buys_never_larger(self):
+        calm = self.tick()
+        base = sorted(b[2] for b in self.api.submitted if b[0] == 'buy')
+        self.setUp()
+        spy = up(200)
+        for i in range(10):
+            spy.append(spy[-1] * (1.03 if i % 2 else 0.97))
+        self.bars = daily({'SPY': spy, 'AAPL': up(210), 'MSFT': down(), 'GLD': up(), 'TLT': down()})
+        self.tick()
+        wild = sorted(b[2] for b in self.api.submitted if b[0] == 'buy')
+        self.assertEqual(len(wild), len(base))
+        self.assertTrue(all(w < b for w, b in zip(wild, base)))
+        self.assertTrue(all(w <= 2000.0 + 1e-6 for w in wild))
 
 
 class KillSwitchTests(Base):
