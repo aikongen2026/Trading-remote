@@ -176,6 +176,15 @@ class DecisionTests(Base):
         self.assertEqual(self.tick('2026-12-15 15:30')['state'], 'MONITORED')
         self.assertEqual(len(self.api.submitted), 3)
 
+    def test_strongest_names_are_bought_first(self):
+        self.bars = daily({'SPY': [100.0 + i for i in range(210)],
+                           'AAPL': [100.0 + 0.05 * i for i in range(210)],
+                           'GLD': [100.0 + 3.0 * i for i in range(210)]})
+        self.control(armed=True, symbols=['AAPL', 'SPY'])
+        self.tick()
+        buys = [x[1] for x in self.api.submitted if x[0] == 'buy']
+        self.assertEqual(buys, ['GLD', 'SPY', 'AAPL'])  # not alphabetical
+
     def test_total_never_above_twenty_percent(self):
         names = {f'S{i}': up() for i in range(60)}
         names['SPY'] = up()

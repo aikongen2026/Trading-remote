@@ -44,6 +44,9 @@ ETFS = ('SPY', 'EFA', 'EWJ', 'EWG', 'EWU', 'EWC', 'EWA', 'EEM', 'FXI', 'INDA', '
         'GLD', 'SLV', 'TLT', 'IEF', 'DBC', 'VNQ', 'USO', 'UUP')
 CASH_ETF = 'SHY'
 ETF_SMA = 200
+PAPER_TOTAL = 0.20      # same caps as trend_risk 'stocks'
+PAPER_PER_NAME = 0.02
+PAPER_MIN_WEIGHT = 0.0005
 CRYPTO = ('BTC/USD', 'ETH/USD', 'SOL/USD', 'XRP/USD', 'DOGE/USD', 'LINK/USD', 'AVAX/USD',
           'LTC/USD', 'BCH/USD', 'DOT/USD', 'UNI/USD', 'AAVE/USD')
 _SYMBOL = re.compile(r'[A-Z0-9./_-]{1,30}')
@@ -103,6 +106,49 @@ def crypto_targets(closes, previous):
     return ({s: 1.0 / len(held) for s in sorted(held)} if held else {}), sorted(held)
 
 
+def _drift(sleeve, prices):
+    """Weights after marking the sleeve's holdings to today's closes."""
+    weights = sleeve.get('weights', {})
+    last = sleeve.get('prices', {})
+    ratio = {s: (prices[s] / last[s] if s in prices and s in last and last[s] > 0 else 1.0) for s in weights}
+    total = 1.0 + sum(w * (ratio[s] - 1.0) for s, w in weights.items())
+    return {s: (w * ratio[s] / total if total > 0 else 0.0) for s, w in weights.items()}
+
+
+def paper_like_targets(closes, drifted):
+    """Mirror of the PAPER stock/ETF engine (stock_trend_paper), for a fair
+    comparison: ETFs held above their 200-day average, other names above
+    their 100-day average while SPY is above its 200-day average. Names
+    already held keep their drifted weight (PAPER never resizes); new names
+    are added strongest first at min(2 %, 20 % / held count) while the 20 %
+    total has room. The rest is cash (no return). Returns (weights, regime).
+    """
+    import trend_rank
+    spy = closes.get('SPY') or []
+    spy_avg = _sma(spy, REGIME_SMA)
+    on = spy_avg is not None and spy[-1] > spy_avg
+    trending = set()
+    for s, c in closes.items():
+        if s == CASH_ETF:
+            continue
+        avg = _sma(c, ETF_SMA if s in ETFS else STOCK_SMA)
+        if avg is not None and c[-1] > avg and (s in ETFS or on):
+            trending.add(s)
+    regime = 'RISK_ON' if on else ('RISK_OFF' if spy_avg is not None else 'REGIME_HISTORY_SHORT')
+    keep = {s: w for s, w in drifted.items() if s in trending or s not in closes}
+    new = trend_rank.rank(sorted(trending - set(keep)), closes)
+    per = min(PAPER_PER_NAME, PAPER_TOTAL / max(1, len(trending)))
+    room = PAPER_TOTAL - sum(keep.values())
+    out = dict(keep)
+    for s in new:
+        w = min(per, room)
+        if w < PAPER_MIN_WEIGHT:
+            break
+        out[s] = w
+        room -= w
+    return out, regime
+
+
 def _apply(sleeve, prices, targets, side_bp):
     """Mark the previous weights to today's closes, then rebalance with costs."""
     nav = sleeve.get('nav', 1.0)
@@ -141,7 +187,7 @@ def step(state, stock_day, stock_closes, crypto_day, crypto_closes, stock_univer
     new_crypto = bool(crypto_day) and bool(crypto_closes) and state.get('crypto_day') != crypto_day
     if not (new_stock or new_crypto):
         return state, None
-    s_turn = c_turn = e_turn = 0.0
+    s_turn = c_turn = e_turn = p_turn = 0.0
     rebalance = False
     if new_stock:
         prices = {s: c[-1] for s, c in stock_closes.items() if c}
@@ -162,7 +208,14 @@ def step(state, stock_day, stock_closes, crypto_day, crypto_closes, stock_univer
         ref = state.get('spy_reference') or ({'nav': 1.0, 'price': spy} if spy else None)
         if ref and spy and ref.get('price'):
             ref = {'nav': ref['nav'] * spy / ref['price'], 'price': spy}
-        state.update(stock=stock, spy_reference=ref, stock_day=stock_day)
+        # Fair comparison: the same rules and sizing as the PAPER engine.
+        paper_sleeve = state.get('paper_like', {})
+        ptargets = None
+        if rebalance:
+            ptargets, pregime = paper_like_targets(stock_closes, _drift(paper_sleeve, prices))
+            state['paper_like_regime'] = pregime
+        paper_like, _, p_turn = _apply(paper_sleeve, prices, ptargets, STOCK_SIDE_BP)
+        state.update(stock=stock, spy_reference=ref, stock_day=stock_day, paper_like=paper_like)
     if new_crypto:
         cprices = {s: c[-1] for s, c in crypto_closes.items() if c}
         held_before = set(state.get('crypto', {}).get('weights', {}))
@@ -178,6 +231,8 @@ def step(state, stock_day, stock_closes, crypto_day, crypto_closes, stock_univer
            'etf_nav': round(state.get('etf', {}).get('nav', 1.0), 6),
            'etf_positions': len([w for w in state.get('etf', {}).get('weights', {}) if w != CASH_ETF]),
            'etf_turnover': round(e_turn, 4),
+           'paper_like_nav': round(state.get('paper_like', {}).get('nav', 1.0), 6),
+           'paper_like_positions': len(state.get('paper_like', {}).get('weights', {})),
            'stock_positions': len(stock.get('weights', {})),
            'crypto_positions': len(crypto.get('weights', {})),
            'stock_regime': state.get('stock_regime'), 'stock_rebalanced': rebalance,
@@ -230,6 +285,8 @@ def summary(state):
             'crypto_return_pct': round((last['crypto_nav'] - 1) * 100, 3),
             'etf_return_pct': round((last.get('etf_nav', 1.0) - 1) * 100, 3),
             'etf_positions': last.get('etf_positions'),
+            'paper_like_return_pct': round((last.get('paper_like_nav', 1.0) - 1) * 100, 3),
+            'paper_like_positions': last.get('paper_like_positions'),
             'spy_hold_return_pct': round((last['spy_hold_nav'] - 1) * 100, 3) if last.get('spy_hold_nav') else None,
             'stock_positions': last['stock_positions'], 'crypto_positions': last['crypto_positions'],
             'stock_regime': last.get('stock_regime')}

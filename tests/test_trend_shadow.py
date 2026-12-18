@@ -15,6 +15,43 @@ def series(n, start=100.0, step=1.0):
     return [start + i * step for i in range(n)]
 
 
+class PaperLikeTests(unittest.TestCase):
+    def test_sizes_like_paper_engine_and_ranks_strongest_first(self):
+        closes = {'SPY': series(260), 'WEAK': series(260, step=0.05), 'STRONG': series(260, step=3.0)}
+        w, regime = ts.paper_like_targets(closes, {})
+        self.assertEqual(regime, 'RISK_ON')
+        self.assertEqual(sorted(w), ['SPY', 'STRONG', 'WEAK'])
+        self.assertTrue(all(abs(v - 0.02) < 1e-9 for v in w.values()))
+        self.assertLessEqual(sum(w.values()), 0.20 + 1e-9)
+
+    def test_total_capped_and_limited_room_goes_to_strongest(self):
+        closes = {'SPY': series(260)}
+        for i in range(30):
+            closes[f'N{i:02d}'] = series(260, step=0.1 + i * 0.01)
+        w, _ = ts.paper_like_targets(closes, {})
+        self.assertLessEqual(sum(w.values()), 0.20 + 1e-9)
+        # held names keep their weight; new ones only fill the room, best first
+        held = {'N00': 0.19}
+        w2, _ = ts.paper_like_targets(closes, held)
+        self.assertEqual(w2['N00'], 0.19)
+        self.assertEqual([s for s in w2 if s != 'N00'][:1], ['SPY'])
+        self.assertLessEqual(sum(w2.values()), 0.20 + 1e-9)
+
+    def test_risk_off_keeps_only_trending_etfs_and_drops_stocks(self):
+        closes = {'SPY': series(260, start=500, step=-1.0), 'AAA': series(260), 'GLD': series(260)}
+        w, regime = ts.paper_like_targets(closes, {'AAA': 0.02})
+        self.assertEqual(regime, 'RISK_OFF')
+        self.assertNotIn('AAA', w)
+        self.assertIn('GLD', w)
+
+    def test_step_tracks_paper_like_sleeve_with_cash(self):
+        closes = {'SPY': series(260), 'AAA': series(260)}
+        state, row = ts.step({}, '2026-12-14', closes, None, None, {'SPY', 'AAA'})
+        self.assertEqual(row['paper_like_positions'], 2)
+        self.assertLessEqual(sum(state['paper_like']['weights'].values()), 0.20 + 1e-9)
+        self.assertLess(row['paper_like_nav'], 1.0)  # costs only; most of it is cash
+
+
 class TargetTests(unittest.TestCase):
     def test_risk_on_picks_names_above_average(self):
         closes = {'SPY': series(210), 'UP': series(120), 'DOWN': series(120, 300, -1)}
