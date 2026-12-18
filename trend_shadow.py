@@ -282,6 +282,11 @@ def tick(root, now=None, *, paper=False, fetch=None):
     state, row = step(state, day, sc, cday, cc, stock_universe)
     state['evaluated_utc_day'] = today
     write_state(root, state)
+    try:  # read-only learning log; never allowed to disturb the shadow
+        import rejected_tracker
+        rejected_tracker.observe(root, stocks, crypto)
+    except Exception:  # noqa: BLE001
+        pass
     return report('EVALUATED' if row else 'SESSION_ALREADY_RECORDED', **summary(state))
 
 
