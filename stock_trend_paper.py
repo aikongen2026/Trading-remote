@@ -10,8 +10,8 @@ trend following with longer holds. One engine for stocks and ETFs:
   average.
 * Decisions are made once per week, on the first regular session of the
   ISO week, at least 30 minutes after the open, from completed daily bars.
-  Names that left the trend are sold in full, new trend names are bought
-  with a fractional market order. Existing holdings are not resized.
+  Names that left the trend are sold in full, new trend names are bought,
+  strongest first (``trend_rank``), with a fractional market order. Existing holdings are not resized.
 
 Risk rules are shared with the crypto engine (``trend_risk``): 20 % of
 PAPER equity in total, at most 2 % per name, and a hard stop after a 15 %
@@ -29,6 +29,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+import trend_rank
 import trend_risk
 import trend_shadow
 from crypto_trend_paper import _event, _f, _reconcile, key
@@ -229,7 +230,9 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
     # A name without a fresh close keeps its current status.
     held |= {s for s in held_before if s not in closes}
     exits = sorted(held_before - held)
-    entries = sorted(held - held_before)
+    # Strongest first (3/6/12 month return), so limited room goes to the best
+    # names instead of the first in the alphabet.
+    entries = trend_rank.rank(sorted(held - held_before), closes)
     for s in exits:
         cid = _submit(api, state, s, 'sell', week, qty=mine[key(s)].get('qty'), now=now)
         if cid:
