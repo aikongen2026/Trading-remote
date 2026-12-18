@@ -122,6 +122,23 @@ class RuleTests(unittest.TestCase):
         self.assertFalse(trend_risk.legacy_entries_enabled())
 
 
+class ShortSessionTests(unittest.TestCase):
+    def test_short_day_waits_thirty_minutes_after_the_open(self):
+        close = '2026-11-27T18:00:00Z'  # 13:00 ET early close
+        clock = {'is_open': True, 'next_close': close}
+        self.assertFalse(stp._session_ready(clock, epoch('2026-11-27 14:35')))  # 09:35 ET
+        self.assertFalse(stp._session_ready(clock, epoch('2026-11-27 14:59')))
+        self.assertTrue(stp._session_ready(clock, epoch('2026-11-27 15:00')))   # 10:00 ET
+        self.assertFalse(stp._session_ready(clock, epoch('2026-11-27 17:55')))  # < 10 min left
+
+    def test_full_day_unchanged(self):
+        clock = {'is_open': True, 'next_close': '2026-12-14T21:00:00Z'}
+        self.assertFalse(stp._session_ready(clock, epoch('2026-12-14 14:35')))
+        self.assertTrue(stp._session_ready(clock, epoch('2026-12-14 15:00')))
+        self.assertFalse(stp._session_ready({'is_open': False, 'next_close': '2026-12-14T21:00:00Z'},
+                                            epoch('2026-12-14 16:00')))
+
+
 class GuardTests(Base):
     def test_live_is_refused(self):
         self.assertEqual(stp.tick(self.root, paper=False, trading_base=PAPER, api=self.api)['state'],
