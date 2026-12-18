@@ -204,6 +204,36 @@ class DecisionTests(Base):
         self.assertEqual(stp.owned_symbols(self.root), frozenset({'GLD'}))
 
 
+class VolatilityScaleTests(Base):
+    def test_vol_scale_only_shrinks_and_handles_bad_data(self):
+        calm = [100.0 * (1.0005 ** i) for i in range(30)]
+        wild = [100.0 * (1.03 if i % 2 else 0.97) ** 1 for i in range(30)]
+        wild = [100.0]
+        for i in range(29):
+            wild.append(wild[-1] * (1.03 if i % 2 else 0.97))
+        self.assertEqual(trend_risk.vol_scale(calm), 1.0)
+        shrunk = trend_risk.vol_scale(wild)
+        self.assertTrue(0.0 < shrunk < 0.5)
+        self.assertEqual(trend_risk.vol_scale(None), 1.0)
+        self.assertEqual(trend_risk.vol_scale([100.0] * 5), 1.0)
+        self.assertEqual(trend_risk.vol_scale([100.0] * 20 + [-1.0]), 1.0)
+        self.assertLessEqual(shrunk, 1.0)
+
+    def test_high_market_volatility_gives_smaller_buys_never_larger(self):
+        calm = self.tick()
+        base = sorted(b[2] for b in self.api.submitted if b[0] == 'buy')
+        self.setUp()
+        spy = up(200)
+        for i in range(10):
+            spy.append(spy[-1] * (1.03 if i % 2 else 0.97))
+        self.bars = daily({'SPY': spy, 'AAPL': up(210), 'MSFT': down(), 'GLD': up(), 'TLT': down()})
+        self.tick()
+        wild = sorted(b[2] for b in self.api.submitted if b[0] == 'buy')
+        self.assertEqual(len(wild), len(base))
+        self.assertTrue(all(w < b for w, b in zip(wild, base)))
+        self.assertTrue(all(w <= 2000.0 + 1e-6 for w in wild))
+
+
 class KillSwitchTests(Base):
     def test_fifteen_percent_loss_closes_and_stops(self):
         self.tick()
