@@ -29,8 +29,19 @@ def _clean(value: Any, limit: int = 80) -> str:
     return re.sub(r"[^A-Za-z0-9_:./ -]", "", str(value))[:limit]
 
 
-def _level(raw: str, diag: Dict[str, Any]) -> str:
+def _us_weekend(now: datetime) -> bool:
+    from zoneinfo import ZoneInfo
+    return now.astimezone(ZoneInfo("America/New_York")).weekday() >= 5
+
+
+def _level(raw: str, diag: Dict[str, Any], key: str = "", now: datetime | None = None) -> str:
     text = f"{raw} {diag.get('state', '')}"
+    # No delayed US context bars exist on a weekend: a valid empty answer from
+    # the provider (HTTP 200, no error), not a fault.
+    if (key == "market_context_sip" and raw == "DEGRADED:NO_CONTEXT_BARS" and diag.get("state") == "EMPTY"
+            and diag.get("http_status") == 200 and not diag.get("error")
+            and _us_weekend(now or datetime.now(timezone.utc))):
+        return "neutral"
     if re.match(r"(OK|CONNECTED|STREAMING)(?![A-Za-z0-9])", raw) and "DEGRADED" not in text:
         return "ok"
     if re.search(r"CONFIG|CONTACT_REQUIRED|ERROR|FAIL|DEGRADED|UNAVAILABLE|\b(403|429)\b|Timeout", text, re.I):
@@ -51,7 +62,7 @@ def build_source_status(status: Dict[str, Any], now: datetime | None = None) -> 
     for key in sorted({*health, *diags}):
         d = diags.get(key) if isinstance(diags.get(key), dict) else {}
         raw = _clean(health.get(key, "UNKNOWN"), 120)
-        item: Dict[str, Any] = {"key": _clean(key), "status": raw, "level": _level(raw, d)}
+        item: Dict[str, Any] = {"key": _clean(key), "status": raw, "level": _level(raw, d, key, now)}
         for f in _TEXT_FIELDS:
             if d.get(f) not in (None, ""):
                 item[f] = _clean(d[f])

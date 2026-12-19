@@ -21,6 +21,18 @@ STATUS = {
 
 
 class SourceStatusTests(unittest.TestCase):
+    def test_empty_context_bars_are_neutral_only_on_a_us_weekend(self):
+        status = {"intelligence": {
+            "source_health": {"market_context_sip": "DEGRADED:NO_CONTEXT_BARS"},
+            "source_diagnostics": {"market_context_sip": {"state": "EMPTY", "http_status": 200, "error": None}}}}
+        saturday = datetime(2026, 12, 19, 7, 0, tzinfo=timezone.utc)
+        monday = datetime(2026, 12, 21, 15, 0, tzinfo=timezone.utc)
+        self.assertEqual(build_source_status(status, saturday)["sources"][0]["level"], "neutral")
+        self.assertEqual(build_source_status(status, saturday)["needs_attention"], 0)
+        self.assertEqual(build_source_status(status, monday)["sources"][0]["level"], "warn")
+        status["intelligence"]["source_diagnostics"]["market_context_sip"]["error"] = "ReadTimeout"
+        self.assertEqual(build_source_status(status, saturday)["sources"][0]["level"], "warn")
+
     def test_builds_ages_levels_and_whitelists(self):
         now = datetime(2026, 12, 17, 20, 0, tzinfo=timezone.utc)
         out = build_source_status(STATUS, now)
