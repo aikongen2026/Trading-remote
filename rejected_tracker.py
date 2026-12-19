@@ -34,7 +34,8 @@ REGIME_SMA = 200
 BREAKOUT_IN = 20
 CRYPTO_FILTER_SMA = 200
 ETFS = ('SPY', 'EFA', 'EWJ', 'EWG', 'EWU', 'EWC', 'EWA', 'EEM', 'FXI', 'INDA', 'EWZ',
-        'GLD', 'SLV', 'TLT', 'IEF', 'DBC', 'VNQ', 'USO', 'UUP')
+        'GLD', 'SLV', 'TLT', 'IEF', 'DBC', 'VNQ', 'USO', 'UUP',
+        'EWT', 'EWY', 'QQQ', 'XLK')
 
 
 def _sma(values, n):

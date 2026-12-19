@@ -49,7 +49,8 @@ FULL_SESSION_MIN = 390
 NY = ZoneInfo('America/New_York')
 CLAIM_WAIT_SEC = 30
 ETFS = ('SPY', 'EFA', 'EWJ', 'EWG', 'EWU', 'EWC', 'EWA', 'EEM', 'FXI', 'INDA', 'EWZ',
-        'GLD', 'SLV', 'TLT', 'IEF', 'DBC', 'VNQ', 'USO', 'UUP')
+        'GLD', 'SLV', 'TLT', 'IEF', 'DBC', 'VNQ', 'USO', 'UUP',
+        'EWT', 'EWY', 'QQQ', 'XLK')
 
 _owned_cache = {'mtime': None, 'owned': frozenset()}
 

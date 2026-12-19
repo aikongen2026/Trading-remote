@@ -41,7 +41,8 @@ MAX_STOCKS = 80
 # Global and multi-asset ETFs (US-listed): each held while above its 200-day
 # average, 1/N weight, the rest parked in SHY. Added after the 13 Dec study.
 ETFS = ('SPY', 'EFA', 'EWJ', 'EWG', 'EWU', 'EWC', 'EWA', 'EEM', 'FXI', 'INDA', 'EWZ',
-        'GLD', 'SLV', 'TLT', 'IEF', 'DBC', 'VNQ', 'USO', 'UUP')
+        'GLD', 'SLV', 'TLT', 'IEF', 'DBC', 'VNQ', 'USO', 'UUP',
+        'EWT', 'EWY', 'QQQ', 'XLK')
 CASH_ETF = 'SHY'
 ETF_SMA = 200
 PAPER_TOTAL = 0.20      # same caps as trend_risk 'stocks'
