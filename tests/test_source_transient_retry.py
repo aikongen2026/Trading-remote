@@ -69,6 +69,24 @@ assert.equal(m.sources.find(s=>s.key==='statcan').level,'neutral');
         subprocess.run(['node', '-e', script], cwd=Path(__file__).resolve().parents[1],
                        check=True, capture_output=True, text=True)
 
+    def test_dashboard_context_bars_neutral_on_weekend_only(self):
+        import shutil
+        import subprocess
+        from pathlib import Path
+        if not shutil.which('node'):
+            self.skipTest('Node unavailable')
+        script = r"""
+const assert=require('node:assert/strict');
+const panel=require('./static/world-intelligence.js');
+const ii={source_health:{market_context_sip:'DEGRADED:NO_CONTEXT_BARS'},
+          source_diagnostics:{market_context_sip:{state:'EMPTY',http_status:200,error:null}}};
+const level=t=>panel.model(ii,t).sources[0].level;
+assert.equal(level(Date.parse('2026-12-19T07:00:00Z')),'neutral');
+assert.equal(level(Date.parse('2026-12-21T15:00:00Z')),'warn');
+"""
+        subprocess.run(['node', '-e', script], cwd=Path(__file__).resolve().parents[1],
+                       check=True, capture_output=True, text=True)
+
 
 if __name__ == '__main__':
     unittest.main()

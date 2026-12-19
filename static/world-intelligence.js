@@ -60,7 +60,11 @@
     if (seconds < 3600) return Math.floor(seconds/60)+' min';
     return (seconds/3600).toFixed(1)+' t';
   }
-  function sourceDescription(key, raw, diagnostics) {
+  function usWeekend(now) {
+    const day=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',weekday:'short'}).format(new Date(now));
+    return day==='Sat'||day==='Sun';
+  }
+  function sourceDescription(key, raw, diagnostics, now=Date.now()) {
     const d = diagnostics || {}, status = String(raw || 'UNKNOWN'), state = String(d.state || '');
     let level='unknown', label='Venter på kontroll';
     if (/CONTACT_REQUIRED|CONFIG_REQUIRED|CONFIGURATION_REQUIRED/.test(status+' '+state)) {
@@ -68,6 +72,9 @@
     } else if (/^RETRYING/.test(status) || state==='RETRYING') {
       // One timeout right after a recent success: a blip, retried automatically.
       level='neutral'; label='Ett tidsavbrudd – nytt forsøk planlagt (siste innhenting lyktes nylig)';
+    } else if (key==='market_context_sip' && status==='DEGRADED:NO_CONTEXT_BARS' && state==='EMPTY' &&
+               Number(d.http_status)===200 && !d.error && usWeekend(now)) {
+      level='neutral'; label='Ingen forsinkede markedsdata i helgen (normalt)';
     } else if (/DEGRADED|ERR|FAILED|UNAVAILABLE/.test(status+' '+state)) {
       level='warn';
       const coverage=status.match(/QUOTE_COVERAGE:(\d+)\/(\d+)/);
@@ -117,7 +124,7 @@
       health.crypto_analysis=fresh!==total?'DEGRADED:QUOTE_COVERAGE:'+fresh+'/'+total:
         complete!==total?'DEGRADED:BAR_COVERAGE:'+complete+'/'+total:'OK';
     }
-    const sources=Object.keys({...health,...diagnostics}).sort().map(key=>sourceDescription(key,health[key],diagnostics[key]));
+    const sources=Object.keys({...health,...diagnostics}).sort().map(key=>sourceDescription(key,health[key],diagnostics[key],now));
     const age=elapsed(w.asof,now), interval=Number(w.interval_sec)||600;
     const stale=age===null || age>Math.max(interval*1.5,900);
     const events=Array.isArray(w.events)?w.events.slice(0,12):[];
