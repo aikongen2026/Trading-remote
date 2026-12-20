@@ -21,6 +21,16 @@ STATUS = {
 
 
 class SourceStatusTests(unittest.TestCase):
+    def test_single_timeout_retry_is_neutral_and_repeated_timeout_is_warn(self):
+        status = {"intelligence": {
+            "source_health": {"statcan": "RETRYING:ReadTimeout", "usgs": "DEGRADED:ReadTimeout"},
+            "source_diagnostics": {"statcan": {"state": "RETRYING", "error": "ReadTimeout"},
+                                   "usgs": {"state": "DEGRADED", "error": "ReadTimeout"}}}}
+        out = build_source_status(status, datetime(2026, 12, 20, 7, 0, tzinfo=timezone.utc))
+        by = {s["key"]: s["level"] for s in out["sources"]}
+        self.assertEqual(by, {"statcan": "neutral", "usgs": "warn"})
+        self.assertEqual(out["needs_attention"], 1)
+
     def test_empty_context_bars_are_neutral_only_on_a_us_weekend(self):
         status = {"intelligence": {
             "source_health": {"market_context_sip": "DEGRADED:NO_CONTEXT_BARS"},
