@@ -8,6 +8,9 @@ trend following with longer holds. One engine for stocks and ETFs:
 * Other stocks from the bot's universe are held while the last close is
   above their 100-day average, and only while SPY is above its 200-day
   average.
+* From 20 Dec 2026 at most ten names are held: the best by relative strength
+  (``trend_rank``) among those passing the rules above. A held name stays
+  while it ranks within the top 20.
 * Decisions are made once per week, on the first regular session of the
   ISO week, at least 30 minutes after the open, from completed daily bars.
   Names that left the trend are sold in full, new trend names are bought,
@@ -48,6 +51,8 @@ MIN_AFTER_OPEN_MIN = 30                 # minimum minutes since the 09:30 New Yo
 FULL_SESSION_MIN = 390
 NY = ZoneInfo('America/New_York')
 CLAIM_WAIT_SEC = 30
+MAX_HELD = 10                           # = 20 % total / 2 % per name
+KEEP_RANK = 20                          # a held name stays while ranked within the top 20
 ETFS = ('SPY', 'EFA', 'EWJ', 'EWG', 'EWU', 'EWC', 'EWA', 'EEM', 'FXI', 'INDA', 'EWZ',
         'GLD', 'SLV', 'TLT', 'IEF', 'DBC', 'VNQ', 'USO', 'UUP',
         'EWT', 'EWY', 'QQQ', 'XLK')
@@ -93,23 +98,53 @@ def universe(root):
     return sorted(set(trend_shadow.universe(root)) | set(ETFS))
 
 
-def targets(closes):
-    """closes: {symbol: [close, ...] oldest first}. Returns (held set, regime)."""
+def qualified(closes):
+    """Names that pass the trend rule, as {symbol: relative-strength score}.
+
+    ETFs: last close above the 200-day average. Other stocks: above the
+    100-day average and only while SPY is above its 200-day average. A name
+    needs a positive 3/6/12 month score (``trend_rank``). Returns (scores, regime).
+    """
     spy = closes.get(REGIME) or []
     spy_avg = trend_shadow._sma(spy, REGIME_SMA)
     risk_on = spy_avg is not None and spy[-1] > spy_avg
-    held = set()
+    scores = {}
     for s, c in closes.items():
         if s in ETFS:
             avg = trend_shadow._sma(c, ETF_SMA)
-            if avg is not None and c[-1] > avg:
-                held.add(s)
+            ok = avg is not None and c[-1] > avg
         elif risk_on:
             avg = trend_shadow._sma(c, STOCK_SMA)
-            if avg is not None and c[-1] > avg:
-                held.add(s)
+            ok = avg is not None and c[-1] > avg
+        else:
+            ok = False
+        if ok:
+            sc = trend_rank.score(c)
+            if sc is not None and sc > 0:
+                scores[s] = sc
     regime = 'RISK_ON' if risk_on else ('RISK_OFF' if spy_avg is not None else 'REGIME_HISTORY_SHORT')
-    return held, regime
+    return scores, regime
+
+
+def targets(closes, held_before=()):
+    """closes: {symbol: [close, ...] oldest first}. Returns (held set, regime).
+
+    Relative-strength selection (owner decision 20 Dec 2026, backtest 2016-26):
+    among names that pass the trend rule, keep at most ``MAX_HELD`` names, best
+    score first. A name already held stays while it is still ranked within
+    ``KEEP_RANK``; the free slots go to the best-ranked others. Weekly decision.
+    """
+    scores, regime = qualified(closes)
+    ranked = trend_rank.rank(sorted(scores), closes)
+    held_before = set(held_before)
+    keep = [s for s in ranked[:KEEP_RANK] if s in held_before][:MAX_HELD]
+    held = list(keep)
+    for s in ranked:
+        if len(held) >= MAX_HELD:
+            break
+        if s not in held:
+            held.append(s)
+    return set(held), regime
 
 
 def _positions(api):
@@ -235,7 +270,7 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
         budget = state['budget_usd'] = trend_risk.budget_for(equity, KIND)
 
     held_before = {s for s in state['owned'] if key(s) in mine}
-    held, regime = targets(closes)
+    held, regime = targets(closes, held_before)
     # A name without a fresh close keeps its current status.
     held |= {s for s in held_before if s not in closes}
     exits = sorted(held_before - held)
@@ -283,7 +318,9 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
     state['decided_week'] = week
     state['regime'] = regime
     _event(state, event='DECISION', bar_day=day, week=week, regime=regime, held=sorted(held),
-           exits=exits, entries=[s for s in entries if s not in blocked], blocked=sorted(set(blocked)),
+           exits=exits, entries=[s for s in entries if s not in blocked],
+           ranking=[[s, round(trend_rank.score(closes.get(s) or []) or 0.0, 4)] for s in trend_rank.rank(sorted(qualified(closes)[0]), closes)[:20]],
+           blocked=sorted(set(blocked)),
            entries_allowed=allowed, equity=round(equity, 2), pnl=round(pnl, 2))
     write_state(root, state)
     return report('DECIDED', bar_day=day, week=week, regime=regime, owned=state['owned'],
