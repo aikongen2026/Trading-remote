@@ -297,6 +297,11 @@ class NewsSourceReliabilityTests(unittest.TestCase):
         self.assertTrue(self.engine.source_diagnostics['gdelt']['next_retry_at'])
         self.assertEqual(self.engine.gdelt_interval, 600)
 
+    def test_gdelt_read_timeout_allows_slow_provider(self):
+        with patch.object(self.engine, '_provider_get', side_effect=requests.ReadTimeout()) as get:
+            self.engine._poll_gdelt()
+        self.assertEqual(get.call_args.kwargs['timeout'], (5, 45))
+
     def test_market_window_uses_same_positive_completed_bars_as_return(self):
         base = self.now.replace(second=0, microsecond=0)-timedelta(minutes=20)
         self.engine.api.bars.return_value = {'XLE': [

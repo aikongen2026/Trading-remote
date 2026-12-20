@@ -183,6 +183,8 @@ MATERIALS = {"XLB"}
 BROAD_MARKET = {"SPY", "IWM", "DIA"}
 RATES = {"TLT"}
 GOLD = {"GLD"}
+# GDELT answers slowly (often >20 s) from shared cloud IPs; ReadTimeout every poll.
+GDELT_READ_TIMEOUT = 45
 CRYPTO = {"BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "DOGEUSD", "LINKUSD", "AVAXUSD"}
 
 BENCHMARK_BY_GROUP = {
@@ -1459,11 +1461,11 @@ class IntelligenceEngine:
         }
         self._source_attempt("gdelt")
         try:
-            r = self._provider_get("https://api.gdeltproject.org/api/v2/doc/doc", params=params, timeout=(5, 20),stream=True)
+            r = self._provider_get("https://api.gdeltproject.org/api/v2/doc/doc", params=params, timeout=(5, GDELT_READ_TIMEOUT),stream=True)
             try:
                 r.raise_for_status()
                 body=bytearray()
-                deadline=time.monotonic()+25
+                deadline=time.monotonic()+GDELT_READ_TIMEOUT+10
                 for chunk in r.iter_content(16384):
                     if len(body)+len(chunk)>512*1024:
                         raise ValueError("gdelt_response_budget")
