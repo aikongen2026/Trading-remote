@@ -240,3 +240,30 @@ class TickTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CryptoTrailingStopTest(unittest.TestCase):
+    def test_stop_only_moves_up(self):
+        stops = {}
+        up = [100.0] * 200 + [float(100 + i) for i in range(1, 30)]
+        _, held = ts.crypto_targets({'BTC/USD': up}, {'BTC/USD'}, stops)
+        self.assertEqual(held, ['BTC/USD'])
+        high = stops['BTC/USD']
+        # A dip that stays above the stop keeps the coin and never lowers it.
+        _, held = ts.crypto_targets({'BTC/USD': up + [up[-1] - 1]}, {'BTC/USD'}, stops)
+        self.assertEqual(held, ['BTC/USD'])
+        self.assertGreaterEqual(stops['BTC/USD'], high)
+
+    def test_close_below_midline_exits_and_clears_stop(self):
+        stops = {'BTC/USD': 120.0}
+        up = [100.0] * 200 + [float(100 + i) for i in range(1, 30)]
+        _, held = ts.crypto_targets({'BTC/USD': up + [110.0]}, {'BTC/USD'}, stops)
+        self.assertEqual(held, [])
+        self.assertNotIn('BTC/USD', stops)
+
+    def test_size_mult_only_shrinks(self):
+        calm = [100.0 + 0.01 * (i % 2) for i in range(40)]
+        wild = [100.0 * (1.1 if i % 2 else 0.9) for i in range(40)]
+        self.assertEqual(ts.crypto_size_mult({'X': calm}, 'X'), 1.0)
+        self.assertLess(ts.crypto_size_mult({'X': wild}, 'X'), 0.5)
+        self.assertEqual(ts.crypto_size_mult({'X': [1.0] * 5}, 'X'), 1.0)
