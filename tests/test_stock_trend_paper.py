@@ -133,14 +133,16 @@ class RelativeStrengthSelectionTests(unittest.TestCase):
         held, _ = stp.targets(closes, held_before={'S24'})
         self.assertNotIn('S24', held)
 
-    def test_never_more_than_ten_and_risk_off_unchanged(self):
+    def test_never_more_than_ten_and_filter_switch(self):
         held, _ = stp.targets(self.field(30), held_before={f'S{i:02d}' for i in range(5, 20)})
         self.assertLessEqual(len(held), stp.MAX_HELD)
         off = self.field(14)
         off['SPY'] = down()
-        held, regime = stp.targets(off)
+        held, regime = stp.targets(off, regime_filter=True)
         self.assertEqual(regime, 'RISK_OFF')
         self.assertEqual(held, set())
+        held, _ = stp.targets(off)  # filter off (default): the ten strongest are still held
+        self.assertEqual(len(held), stp.MAX_HELD)
 
     def test_non_positive_score_is_not_held(self):
         closes = {'SPY': up(), 'GLD': up(), 'FLAT': [100.0] * 210}
@@ -156,9 +158,24 @@ class RuleTests(unittest.TestCase):
 
     def test_risk_off_keeps_only_trending_etfs(self):
         closes = {'SPY': down(), 'AAPL': up(), 'GLD': up()}
-        held, regime = stp.targets(closes)
+        held, regime = stp.targets(closes, regime_filter=True)
         self.assertEqual(regime, 'RISK_OFF')
         self.assertEqual(held, {'GLD'})
+
+    def test_filter_is_off_by_default_so_trending_stocks_are_held_in_risk_off(self):
+        closes = {'SPY': down(), 'AAPL': up(), 'MSFT': down(), 'GLD': up()}
+        held, regime = stp.targets(closes)
+        self.assertFalse(stp.STOCK_REGIME_FILTER)
+        self.assertEqual(regime, 'RISK_OFF')  # still reported
+        self.assertEqual(held, {'AAPL', 'GLD'})  # own 100d trend is enough, SPY itself is below 200d
+
+    def test_control_file_can_turn_the_filter_back_on(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertFalse(stp.regime_filter_on(d))
+            (Path(d) / 'control.json').write_text(json.dumps({'stock_regime_filter': True}), encoding='utf-8')
+            self.assertTrue(stp.regime_filter_on(d))
+            (Path(d) / 'control.json').write_text('{bad', encoding='utf-8')
+            self.assertFalse(stp.regime_filter_on(d))
 
     def test_shared_limits(self):
         self.assertEqual(trend_risk.LIMITS['stocks'], {'total': 0.20, 'per_symbol': 0.02, 'kill_loss': 0.15})
@@ -253,8 +270,9 @@ class DecisionTests(Base):
         self.tick()
         self.bars = daily({'SPY': down(), 'AAPL': up(), 'GLD': up()}, last_day='2026-12-18')
         self.api.next_close = '2026-12-21T21:00:00Z'
+        self.control(armed=True, symbols=['AAPL', 'SPY'], stock_regime_filter=True)
         result = self.tick('2026-12-21 15:30')
-        self.assertEqual(result['exits'], ['AAPL', 'SPY'])  # risk off: stocks out, SPY below its 200d
+        self.assertEqual(result['exits'], ['AAPL', 'SPY'])  # filter on, risk off: stocks out, SPY below its 200d
         sells = [x for x in self.api.submitted if x[0] == 'sell']
         self.assertEqual(sorted(s[1] for s in sells), ['AAPL', 'SPY'])
         self.tick('2026-12-21 15:45')
