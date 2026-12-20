@@ -425,6 +425,7 @@ def ai_training_scheduler():
     last_reported=None
     trend_reported=None
     crypto_trend_reported=None
+    crypto_exp_reported=None
     stock_trend_reported=None
     snapshot_at=-1e9
     fix_reported=None
@@ -468,6 +469,24 @@ def ai_training_scheduler():
                     crypto_trend_reported=ct_sig
                 except Exception as exc:
                     print('CRYPTO_TREND_PAPER_ERROR '+type(exc).__name__,flush=True)
+                try:
+                    # Crypto experiment sleeve (short trend, own rules and own log), PAPER only:
+                    # 5 % of equity, 2 % per coin, inside the shared 20 % / 7 % crypto limits.
+                    import crypto_experiment_paper
+                    import trend_shadow
+                    ce_api=trading_bot.AlpacaRest(cfg)
+                    try:
+                        ce=crypto_experiment_paper.tick(trading_bot.STATE_DIR,paper=cfg.paper,
+                            trading_base=cfg.trading_base,api=ce_api,
+                            fetch=trend_shadow.alpaca_daily_fetch(cfg))
+                    finally:
+                        ce_api.s.close()
+                    ce_sig=(ce.get('state'),tuple(ce.get('owned') or ()),ce.get('pending_orders'))
+                    if ce.get('orders_sent') or ce_sig!=crypto_exp_reported:
+                        print('CRYPTO_EXPERIMENT_PAPER '+json.dumps(ce,sort_keys=True),flush=True)
+                    crypto_exp_reported=ce_sig
+                except Exception as exc:
+                    print('CRYPTO_EXPERIMENT_PAPER_ERROR '+type(exc).__name__,flush=True)
                 try:
                     # Stock/ETF trend engine, Alpaca PAPER only, shared trend risk rules:
                     # 20 % of equity in total, 2 % per name, stop after 15 % loss.

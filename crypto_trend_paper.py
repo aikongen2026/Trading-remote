@@ -73,13 +73,30 @@ def owned_symbols(root):
     try:
         mtime = path.stat().st_mtime_ns
     except OSError:
-        return _owned_cache['owned']
+        return _owned_cache['owned'] | _experiment_owned(root)
     if mtime != _owned_cache['mtime']:
         state = read_state(root)
         if state:
             _owned_cache['owned'] = frozenset(key(s) for s in state.get('owned') or [])
             _owned_cache['mtime'] = mtime
-    return _owned_cache['owned']
+    return _owned_cache['owned'] | _experiment_owned(root)
+
+
+def _experiment_owned(root):
+    """Coins held by the separate crypto experiment sleeve are also off limits for the old engine."""
+    try:
+        import crypto_experiment_paper
+        return crypto_experiment_paper.owned_symbols(root)
+    except Exception:  # noqa: BLE001 - never block the trend engine
+        return frozenset()
+
+
+def _experiment_value(root):
+    try:
+        import crypto_experiment_paper
+        return crypto_experiment_paper.held_value(root)
+    except Exception:  # noqa: BLE001
+        return 0.0
 
 
 def _f(value, default=0.0):
@@ -304,7 +321,7 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
             candidates = [s for s in candidates if s not in lost]
             state['owned'] = [s for s in state['owned'] if s not in lost]
         held_value = sum(_f(mine[key(s)].get('market_value')) for s in held_before - set(exits))
-        room = TOTAL_PCT * equity - held_value
+        room = TOTAL_PCT * equity - held_value - _experiment_value(root)  # experiment sleeve counts in the 20 %
         per = min(PER_SYMBOL_PCT * equity, TOTAL_PCT * equity / max(1, len(held)))
         for s in candidates:
             notional = min(per * trend_shadow.crypto_size_mult(closes, s), room)
