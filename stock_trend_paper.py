@@ -6,8 +6,9 @@ trend following with longer holds. One engine for stocks and ETFs:
 * ETFs (global and multi-asset, ``ETFS``) are held while the last close is
   above their 200-day average.
 * Other stocks from the bot's universe are held while the last close is
-  above their 100-day average, and only while SPY is above its 200-day
-  average.
+  above their 100-day average. Since 20 Dec 2026 the SPY-above-200-day
+  block is off (``STOCK_REGIME_FILTER``); it can be turned back on with
+  control.json ``"stock_regime_filter": true``.
 * From 20 Dec 2026 at most ten names are held: the best by relative strength
   (``trend_rank``) among those passing the rules above. A held name stays
   while it ranks within the top 20.
@@ -51,6 +52,7 @@ MIN_AFTER_OPEN_MIN = 30                 # minimum minutes since the 09:30 New Yo
 FULL_SESSION_MIN = 390
 NY = ZoneInfo('America/New_York')
 CLAIM_WAIT_SEC = 30
+STOCK_REGIME_FILTER = False             # owner decision 20 Dec 2026: off. True, or control.json "stock_regime_filter": true, turns the SPY filter back on
 MAX_HELD = 10                           # = 20 % total / 2 % per name
 KEEP_RANK = 20                          # a held name stays while ranked within the top 20
 ETFS = ('SPY', 'EFA', 'EWJ', 'EWG', 'EWU', 'EWC', 'EWA', 'EEM', 'FXI', 'INDA', 'EWZ',
@@ -98,7 +100,17 @@ def universe(root):
     return sorted(set(trend_shadow.universe(root)) | set(ETFS))
 
 
-def qualified(closes):
+def regime_filter_on(root):
+    """SPY-below-200d block for single stocks. Off by default; control.json
+    key ``stock_regime_filter`` (true/false) overrides the constant."""
+    try:
+        value = json.loads((Path(root) / 'control.json').read_text(encoding='utf-8')).get('stock_regime_filter')
+    except (OSError, ValueError, AttributeError):
+        value = None
+    return value if isinstance(value, bool) else STOCK_REGIME_FILTER
+
+
+def qualified(closes, regime_filter=STOCK_REGIME_FILTER):
     """Names that pass the trend rule, as {symbol: relative-strength score}.
 
     ETFs: last close above the 200-day average. Other stocks: above the
@@ -113,7 +125,7 @@ def qualified(closes):
         if s in ETFS:
             avg = trend_shadow._sma(c, ETF_SMA)
             ok = avg is not None and c[-1] > avg
-        elif risk_on:
+        elif risk_on or not regime_filter:
             avg = trend_shadow._sma(c, STOCK_SMA)
             ok = avg is not None and c[-1] > avg
         else:
@@ -126,7 +138,7 @@ def qualified(closes):
     return scores, regime
 
 
-def targets(closes, held_before=()):
+def targets(closes, held_before=(), regime_filter=STOCK_REGIME_FILTER):
     """closes: {symbol: [close, ...] oldest first}. Returns (held set, regime).
 
     Relative-strength selection (owner decision 20 Dec 2026, backtest 2016-26):
@@ -134,7 +146,7 @@ def targets(closes, held_before=()):
     score first. A name already held stays while it is still ranked within
     ``KEEP_RANK``; the free slots go to the best-ranked others. Weekly decision.
     """
-    scores, regime = qualified(closes)
+    scores, regime = qualified(closes, regime_filter)
     ranked = trend_rank.rank(sorted(scores), closes)
     held_before = set(held_before)
     keep = [s for s in ranked[:KEEP_RANK] if s in held_before][:MAX_HELD]
@@ -270,7 +282,8 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
         budget = state['budget_usd'] = trend_risk.budget_for(equity, KIND)
 
     held_before = {s for s in state['owned'] if key(s) in mine}
-    held, regime = targets(closes, held_before)
+    regime_filter = regime_filter_on(root)
+    held, regime = targets(closes, held_before, regime_filter)
     # A name without a fresh close keeps its current status.
     held |= {s for s in held_before if s not in closes}
     exits = sorted(held_before - held)
@@ -319,7 +332,7 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
     state['regime'] = regime
     _event(state, event='DECISION', bar_day=day, week=week, regime=regime, held=sorted(held),
            exits=exits, entries=[s for s in entries if s not in blocked],
-           ranking=[[s, round(trend_rank.score(closes.get(s) or []) or 0.0, 4)] for s in trend_rank.rank(sorted(qualified(closes)[0]), closes)[:20]],
+           ranking=[[s, round(trend_rank.score(closes.get(s) or []) or 0.0, 4)] for s in trend_rank.rank(sorted(qualified(closes, regime_filter)[0]), closes)[:20]], regime_filter=regime_filter,
            blocked=sorted(set(blocked)),
            entries_allowed=allowed, equity=round(equity, 2), pnl=round(pnl, 2))
     write_state(root, state)
