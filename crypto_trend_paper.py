@@ -264,8 +264,18 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
     stops = dict(state.get('crypto_stops') or {})
     _, held = trend_shadow.crypto_targets(closes, held_before, stops)
     state['crypto_stops'] = {s: v for s, v in stops.items() if s in held}
-    # A coin without a fresh close keeps its current status.
-    held = set(held) | {s for s in held_before if s not in closes}
+    # Stress filter (can only reduce exposure): on market distress every coin is
+    # sold; with unknown stress (missing/short BTC data) no new buy is made.
+    distress, distress_info = trend_shadow.market_distress(bars.get(trend_shadow.CRYPTO_REGIME))
+    if distress is True:
+        held = set()
+        state['crypto_stops'] = {}
+    else:
+        # A coin without a fresh close keeps its current status.
+        held = set(held) | {s for s in held_before if s not in closes}
+        if distress is None:
+            held = held & held_before
+            state['crypto_stops'] = {s: v for s, v in state['crypto_stops'].items() if s in held}
     exits = sorted(held_before - held)
     entries = sorted(s for s in held - held_before)
     passive = _passive_prices(api, sorted(set(exits) | set(entries)))
@@ -312,8 +322,9 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
     state['decided_utc_day'] = today
     _event(state, event='DECISION', bar_day=yesterday, held=sorted(held), exits=exits,
            entries=[s for s in entries if s not in blocked], blocked=sorted(set(blocked)),
-           equity=round(equity, 2), pnl=round(pnl, 2))
+           equity=round(equity, 2), pnl=round(pnl, 2), market_distress=distress,
+           distress_info=distress_info)
     write_state(root, state)
     return report('DECIDED', bar_day=yesterday, owned=state['owned'], target_held=sorted(held),
                   exits=exits, blocked=sorted(set(blocked)), orders_sent=orders_sent,
-                  pnl_usd=round(pnl, 2), budget_usd=round(budget, 2))
+                  market_distress=distress, pnl_usd=round(pnl, 2), budget_usd=round(budget, 2))

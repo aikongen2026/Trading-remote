@@ -107,6 +107,56 @@ def crypto_size_mult(closes, symbol):
     return 1.0 if vol <= 0 else min(1.0, CRYPTO_VOL_TARGET / vol)
 
 
+STRESS_RET_DAYS = 28      # BTC return window
+STRESS_VOL_DAYS = 20      # BTC realised-volatility window
+STRESS_HIST_DAYS = 365    # earlier volatility observations the percentile is taken over
+STRESS_PERCENTILE = 0.80
+
+
+def _daily_vol(closes):
+    r = [math.log(closes[i + 1] / closes[i]) for i in range(len(closes) - 1)]
+    mean = sum(r) / len(r)
+    return math.sqrt(sum((x - mean) ** 2 for x in r) / (len(r) - 1)) * math.sqrt(365)
+
+
+def _quantile(values, q):
+    v = sorted(values)
+    pos = q * (len(v) - 1)
+    lo = int(math.floor(pos))
+    hi = min(lo + 1, len(v) - 1)
+    return v[lo] + (v[hi] - v[lo]) * (pos - lo)
+
+
+def market_distress(series):
+    """Crypto stress flag from completed daily BTC closes, a list of (day, close).
+
+    True when the 28-day return is negative and the 20-day annualised volatility
+    (365 days/year, sample std) is above the 80th percentile of the 365 previous
+    daily volatility values (today excluded). None when the data is too short,
+    has gaps or contains bad values: callers must then not add risk. The flag
+    can only be used to reduce exposure.
+    Returns (flag, info dict).
+    """
+    need = STRESS_HIST_DAYS + STRESS_VOL_DAYS + 1
+    rows = list(series or [])[-need:]
+    if len(rows) < need:
+        return None, {'reason': 'insufficient_history', 'bars': len(rows)}
+    try:
+        days = [datetime.strptime(d, '%Y-%m-%d').toordinal() for d, _ in rows]
+    except (TypeError, ValueError):
+        return None, {'reason': 'bad_dates'}
+    closes = [c for _, c in rows]
+    if any(days[i + 1] - days[i] != 1 for i in range(len(days) - 1)) \
+            or any(not isinstance(c, (int, float)) or not math.isfinite(c) or c <= 0 for c in closes):
+        return None, {'reason': 'gaps_or_bad_values'}
+    vols = [_daily_vol(closes[i - STRESS_VOL_DAYS:i + 1]) for i in range(STRESS_VOL_DAYS, len(closes))]
+    vol_now, hist = vols[-1], vols[:-1]
+    threshold = _quantile(hist, STRESS_PERCENTILE)
+    ret = closes[-1] / closes[-1 - STRESS_RET_DAYS] - 1
+    flag = ret < 0 and vol_now > threshold
+    return flag, {'ret28': round(ret, 4), 'vol20': round(vol_now, 4), 'vol_p80': round(threshold, 4)}
+
+
 def crypto_targets(closes, previous, stops=None):
     """Breakout entry, ratcheting trailing stop on completed daily closes.
 

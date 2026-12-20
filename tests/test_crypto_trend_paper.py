@@ -93,7 +93,7 @@ class Base(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.root = Path(self.dir.name)
         self.api = FakeApi()
-        self.bars = daily({'BTC/USD': [100.0] * 225 + [101.0], 'ETH/USD': [100.0] * 226})
+        self.bars = daily({'BTC/USD': [100.0] * 399 + [101.0], 'ETH/USD': [100.0] * 400})
         ct._owned_cache.update(mtime=None, owned=frozenset())
         self.control(armed=True, paused=False, kill=False)
 
@@ -141,7 +141,7 @@ class DecisionTests(Base):
         self.assertEqual(len(self.api.submitted), 1)
 
     def test_total_limit_is_twenty_percent(self):
-        coins = {s: [100.0] * 225 + [101.0] for s in ct.SYMBOLS}
+        coins = {s: [100.0] * 399 + [101.0] for s in ct.SYMBOLS}
         self.bars = daily(coins)
         self.tick('2026-12-14 00:15')
         total = sum(n for side, _, n, _ in self.api.submitted if side == 'buy')
@@ -162,7 +162,7 @@ class DecisionTests(Base):
 
     def test_exit_on_ten_day_low_sells_full_quantity_and_releases(self):
         self.tick('2026-12-14 00:15')
-        self.bars = daily({'BTC/USD': [100.0] * 225 + [101.0, 90.0], 'ETH/USD': [100.0] * 227},
+        self.bars = daily({'BTC/USD': [100.0] * 399 + [101.0, 90.0], 'ETH/USD': [100.0] * 401},
                           last_day='2026-12-14')
         result = self.tick('2026-12-15 00:15')
         self.assertEqual(result['exits'], ['BTC/USD'])
@@ -203,7 +203,7 @@ class KillSwitchTests(Base):
         state = ct.read_state(self.root)
         self.assertTrue(state['killed'])
         # No new entries afterwards, even on a new breakout day.
-        self.bars = daily({'BTC/USD': [100.0] * 226 + [130.0]}, last_day='2026-12-14')
+        self.bars = daily({'BTC/USD': [100.0] * 400 + [130.0]}, last_day='2026-12-14')
         count = len(self.api.submitted)
         self.assertEqual(self.tick('2026-12-15 00:15')['state'], 'KILLED')
         self.assertEqual(len(self.api.submitted), count)
