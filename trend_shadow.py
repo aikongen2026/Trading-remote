@@ -91,19 +91,47 @@ def crypto_entry_allowed(closes, symbol):
     return True
 
 
-def crypto_targets(closes, previous):
-    """Breakout state machine on completed daily closes; previous is a set."""
+CRYPTO_VOL_TARGET = 0.40   # annual volatility a new coin position is sized to
+CRYPTO_VOL_DAYS = 30
+
+
+def crypto_size_mult(closes, symbol):
+    """Entry size factor 0..1: 40 % target volatility / the coin's 30-day volatility.
+    It can only shrink a position, never enlarge it. Unknown volatility gives 1."""
+    c = (closes.get(symbol) or [])[-CRYPTO_VOL_DAYS - 1:]
+    if len(c) < CRYPTO_VOL_DAYS + 1 or min(c) <= 0:
+        return 1.0
+    r = [math.log(c[i + 1] / c[i]) for i in range(len(c) - 1)]
+    mean = sum(r) / len(r)
+    vol = math.sqrt(sum((x - mean) ** 2 for x in r) / len(r)) * math.sqrt(365)
+    return 1.0 if vol <= 0 else min(1.0, CRYPTO_VOL_TARGET / vol)
+
+
+def crypto_targets(closes, previous, stops=None):
+    """Breakout entry, ratcheting trailing stop on completed daily closes.
+
+    A coin is bought on a 20-day breakout (filter above). Once held, its stop is
+    the midpoint of the 20-day high/low channel and only ever moves up; a close
+    below it exits. stops (symbol -> level) is updated in place; without it the
+    stop is the current midpoint only.
+    """
     held = set()
+    stops = {} if stops is None else stops
     for s, c in closes.items():
         if len(c) < BREAKOUT_IN + 1:
             continue
-        hi = max(c[-BREAKOUT_IN - 1:-1])
-        lo = min(c[-BREAKOUT_OUT - 1:-1])
+        win = c[-BREAKOUT_IN - 1:]
+        mid = (max(win) + min(win)) / 2
         if s in previous:
-            if c[-1] >= lo:
+            stop = max(stops.get(s, 0.0), mid)
+            if c[-1] >= stop:
+                stops[s] = stop
                 held.add(s)
-        elif c[-1] > hi and crypto_entry_allowed(closes, s):
+        elif c[-1] > max(c[-BREAKOUT_IN - 1:-1]) and crypto_entry_allowed(closes, s):
+            stops[s] = mid
             held.add(s)
+        if s not in held:
+            stops.pop(s, None)
     return ({s: 1.0 / len(held) for s in sorted(held)} if held else {}), sorted(held)
 
 
@@ -220,7 +248,9 @@ def step(state, stock_day, stock_closes, crypto_day, crypto_closes, stock_univer
     if new_crypto:
         cprices = {s: c[-1] for s, c in crypto_closes.items() if c}
         held_before = set(state.get('crypto', {}).get('weights', {}))
-        ctargets, held = crypto_targets(crypto_closes, held_before)
+        stops = dict(state.get('crypto_stops') or {})
+        ctargets, held = crypto_targets(crypto_closes, held_before, stops)
+        state['crypto_stops'] = stops
         crypto, _, c_turn = _apply(state.get('crypto', {}), cprices, ctargets, CRYPTO_SIDE_BP)
         state.update(crypto=crypto, crypto_day=crypto_day, crypto_held=held)
     stock = state.get('stock', {})

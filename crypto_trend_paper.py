@@ -261,7 +261,9 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
         budget = state['budget_usd'] = round(TOTAL_PCT * equity, 2)
 
     held_before = {s for s in state['owned'] if key(s) in mine}
-    _, held = trend_shadow.crypto_targets(closes, held_before)
+    stops = dict(state.get('crypto_stops') or {})
+    _, held = trend_shadow.crypto_targets(closes, held_before, stops)
+    state['crypto_stops'] = {s: v for s, v in stops.items() if s in held}
     # A coin without a fresh close keeps its current status.
     held = set(held) | {s for s in held_before if s not in closes}
     exits = sorted(held_before - held)
@@ -295,7 +297,7 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
         room = TOTAL_PCT * equity - held_value
         per = min(PER_SYMBOL_PCT * equity, TOTAL_PCT * equity / max(1, len(held)))
         for s in candidates:
-            notional = min(per, room)
+            notional = min(per * trend_shadow.crypto_size_mult(closes, s), room)
             if notional < MIN_NOTIONAL:
                 blocked.append(s)
                 state['owned'] = [x for x in state['owned'] if x != s]
