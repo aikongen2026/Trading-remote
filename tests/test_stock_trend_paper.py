@@ -99,6 +99,54 @@ class Base(unittest.TestCase):
                         fetch=self.fetch, sleep=lambda s: None, **kw)
 
 
+class RelativeStrengthSelectionTests(unittest.TestCase):
+    """Owner decision 20 Dec 2026: at most ten names, best relative strength first."""
+
+    @staticmethod
+    def field(n=14):
+        closes = {'SPY': up()}
+        for i in range(n):  # S0 strongest ... S13 weakest, all above their averages
+            closes[f'S{i:02d}'] = [100.0 + (n - i) * 0.5 * k for k in range(210)]
+        return closes
+
+    def test_only_the_ten_strongest_are_held(self):
+        held, regime = stp.targets(self.field())
+        self.assertEqual(regime, 'RISK_ON')
+        self.assertEqual(len(held), stp.MAX_HELD)
+        self.assertNotIn('S13', held)  # weakest is left out
+
+    def test_selection_matches_rank_order(self):
+        closes = self.field()
+        import trend_rank
+        scores, _ = stp.qualified(closes)
+        expected = set(trend_rank.rank(sorted(scores), closes)[:10])
+        self.assertEqual(stp.targets(closes)[0], expected)
+
+    def test_held_name_stays_inside_top_twenty_but_new_names_need_top_ten(self):
+        closes = self.field(14)
+        held, _ = stp.targets(closes, held_before={'S12'})  # rank ~13, still in top 20
+        self.assertIn('S12', held)
+        self.assertEqual(len(held), stp.MAX_HELD)
+
+    def test_held_name_outside_top_twenty_is_released(self):
+        closes = self.field(25)
+        held, _ = stp.targets(closes, held_before={'S24'})
+        self.assertNotIn('S24', held)
+
+    def test_never_more_than_ten_and_risk_off_unchanged(self):
+        held, _ = stp.targets(self.field(30), held_before={f'S{i:02d}' for i in range(5, 20)})
+        self.assertLessEqual(len(held), stp.MAX_HELD)
+        off = self.field(14)
+        off['SPY'] = down()
+        held, regime = stp.targets(off)
+        self.assertEqual(regime, 'RISK_OFF')
+        self.assertEqual(held, set())
+
+    def test_non_positive_score_is_not_held(self):
+        closes = {'SPY': up(), 'GLD': up(), 'FLAT': [100.0] * 210}
+        self.assertEqual(stp.targets(closes)[0], {'SPY', 'GLD'})
+
+
 class RuleTests(unittest.TestCase):
     def test_etf_rule_and_stock_rule_with_regime(self):
         closes = {'SPY': up(), 'AAPL': up(), 'MSFT': down(), 'GLD': up(), 'TLT': down()}
