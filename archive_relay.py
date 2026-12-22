@@ -133,7 +133,11 @@ def register(app,state_dir):
             # The owner explicitly approved this one-time push/dispatch. Never
             # trust an unsigned event name, request body or client header.
             owner_afterhours=authorized(request.headers.get('Authorization',''), events=('workflow_dispatch','push'))
-            status,code=BACKUP_JOBS.start(root,profile=PROFILE,owner_afterhours=owner_afterhours)
+            # One-run traffic exception: only a signed workflow_dispatch (owner
+            # pressed run) may ask; schedule and push runs never can.
+            traffic_once=(request.headers.get('X-Archive-Traffic-Override','')=='once' and
+                          authorized(request.headers.get('Authorization',''), events=('workflow_dispatch',)))
+            status,code=BACKUP_JOBS.start(root,profile=PROFILE,owner_afterhours=owner_afterhours,allow_traffic_once=traffic_once)
             if status.get('phase') in ('building','ready'):
                 save_record(root,ATTEMPT,{'at':time.time(),'job_id':status['id'],'state':'STARTED'})
             if code==429 and 'budget' in str(status.get('error','')):

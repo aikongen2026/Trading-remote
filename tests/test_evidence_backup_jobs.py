@@ -208,6 +208,17 @@ class BackupJobTests(unittest.TestCase):
         _, error = self.manager._size_and_budget(self.root, transfer_bytes=450_000_000)
         self.assertEqual(error, "")
 
+    def test_traffic_override_once_only_lifts_the_75_percent_band(self):
+        self.meter(7.22); self._cap10()
+        _, error = self.manager._size_and_budget(self.root, transfer_bytes=450_000_000)
+        self.assertEqual(error, "render_bandwidth_budget_low")
+        _, error = self.manager._size_and_budget(self.root, transfer_bytes=450_000_000, allow_hard=True)
+        self.assertEqual(error, "")
+        # The 10 GB cap and the 750 MB reserve are never overridden.
+        self.meter(9.0); self._cap10()
+        _, error = self.manager._size_and_budget(self.root, transfer_bytes=450_000_000, allow_hard=True)
+        self.assertEqual(error, "render_bandwidth_budget_low")
+
     def test_metering_stale_or_unverified_fails_closed(self):
         self.meter(2, source="render_api_stale")
         result, code = self.manager.start(self.root)
