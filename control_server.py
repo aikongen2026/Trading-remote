@@ -125,7 +125,7 @@ def require_login():
     p = request.path
     # The SIM OAuth callback validates one-time state and a dedicated browser
     # cookie. Keep the dashboard session cookie Strict, including during OAuth.
-    public = p in {"/login", "/healthz", "/manifest.webmanifest", "/service-worker.js", "/saxo/oauth/callback", "/saxo/oauth/result", "/onedrive/oauth/callback", "/onedrive/oauth/result", "/api/onedrive/pair", "/api/google-drive/pair", "/api/kildestatus", "/api/kontroll"} or p.startswith("/static/")
+    public = p in {"/login", "/healthz", "/manifest.webmanifest", "/service-worker.js", "/saxo/oauth/callback", "/saxo/oauth/result", "/onedrive/oauth/callback", "/onedrive/oauth/result", "/api/onedrive/pair", "/api/google-drive/pair", "/api/kildestatus", "/api/kontroll", "/api/historikk"} or p.startswith("/static/")
     from archive_relay import PATHS as archive_relay_paths
     if p in archive_relay_paths:
         # Exact routes authenticate GitHub OIDC themselves, never the dashboard.
@@ -3279,6 +3279,20 @@ def api_kontroll():
     except Exception:
         snap = {}
     resp = jsonify(control_summary.cached_summary(snap, make_api))
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/api/historikk")
+def api_historikk():
+    """Public, read-only Alpaca PAPER equity history and orders (cached, bounded, no secrets)."""
+    import alpaca_historikk
+
+    def make_api():
+        import trading_bot
+        return trading_bot.AlpacaRest(trading_bot.load_cfg())
+
+    resp = jsonify(alpaca_historikk.cached_build(make_api))
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
