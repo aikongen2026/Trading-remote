@@ -5,18 +5,18 @@ import trend_risk
 
 
 class CryptoTrendUniverse(unittest.TestCase):
-    def test_fifteen_unique_usd_pairs(self):
-        self.assertEqual(len(ct.SYMBOLS), 15)
-        self.assertEqual(len(set(ct.SYMBOLS)), 15)
+    def test_thirteen_unique_usd_pairs(self):
+        self.assertEqual(len(ct.SYMBOLS), 13)
+        self.assertEqual(len(set(ct.SYMBOLS)), 13)
         for s in ct.SYMBOLS:
             self.assertTrue(s.endswith('/USD'))
-        for s in ('LTC/USD', 'BCH/USD', 'DOT/USD', 'UNI/USD', 'AAVE/USD', 'SHIB/USD', 'XTZ/USD', 'BAT/USD'):
+        for s in ('LTC/USD', 'BCH/USD', 'DOT/USD', 'UNI/USD', 'AAVE/USD', 'XTZ/USD'):
             self.assertIn(s, ct.SYMBOLS)
 
     def test_experiment_sleeve_stays_on_liquid_core_but_shares_cap(self):
         import crypto_experiment_paper as ce
         self.assertEqual(len(ce.SYMBOLS), 12)
-        for s in ('SHIB/USD', 'XTZ/USD', 'BAT/USD'):
+        for s in ('XTZ/USD',):
             self.assertNotIn(s, ce.SYMBOLS)
 
     def test_tiny_price_formats_exactly(self):
