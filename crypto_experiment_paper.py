@@ -48,7 +48,7 @@ CRYPTO_SYMBOL_PCT = trend_risk.LIMITS['crypto']['per_symbol']  # 7 % per coin
 MIN_NOTIONAL = trend_risk.MIN_NOTIONAL
 DUE_MINUTE_UTC = 10
 CLAIM_WAIT_SEC = 30
-SYMBOLS = trend_shadow.CRYPTO
+SYMBOLS = trend_shadow.CRYPTO_CORE  # market orders: no thin coins
 
 _owned_cache = {'mtime': None, 'owned': frozenset()}
 
@@ -243,7 +243,7 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
             state['owned'] = [s for s in state['owned'] if s not in lost]
             positions = positions_after
         crypto_value = sum(_f(p.get('market_value')) for k, p in positions.items()
-                           if k in {key(x) for x in SYMBOLS})
+                           if k in {key(x) for x in trend_shadow.CRYPTO})
         sleeve_room = budget - sum(_f(mine[key(s)].get('market_value')) for s in held_before - set(exits))
         total_room = CRYPTO_TOTAL_PCT * equity - crypto_value
         for s in candidates:

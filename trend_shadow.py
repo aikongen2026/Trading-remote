@@ -49,7 +49,9 @@ PAPER_TOTAL = 0.20      # same caps as trend_risk 'stocks'
 PAPER_PER_NAME = 0.02
 PAPER_MIN_WEIGHT = 0.0005
 CRYPTO = ('BTC/USD', 'ETH/USD', 'SOL/USD', 'XRP/USD', 'DOGE/USD', 'LINK/USD', 'AVAX/USD',
-          'LTC/USD', 'BCH/USD', 'DOT/USD', 'UNI/USD', 'AAVE/USD')
+          'LTC/USD', 'BCH/USD', 'DOT/USD', 'UNI/USD', 'AAVE/USD',
+          'XTZ/USD')  # XTZ added 22 Dec 2026 (owner approved); SHIB/BAT rejected: thin books
+CRYPTO_CORE = CRYPTO[:12]  # the experiment sleeve (market orders) stays on these
 _SYMBOL = re.compile(r'[A-Z0-9./_-]{1,30}')
 
 
