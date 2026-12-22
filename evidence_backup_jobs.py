@@ -109,7 +109,7 @@ class BackupJobManager:
     def _paper():
         return os.getenv("ALPACA_PAPER", "true").strip().lower() in ("true", "1", "yes", "on")
 
-    def _size_and_budget(self, state_dir, profile='legacy', transfer_bytes=None):
+    def _size_and_budget(self, state_dir, profile='legacy', transfer_bytes=None, allow_hard=False):
         if not self._paper():
             return 0, "paper_only_required"
         root = Path(state_dir)
@@ -153,7 +153,9 @@ class BackupJobManager:
             # An optional backup must never push the shared meter into the
             # HARD throttle band (75 % of cap, render_usage_guard): it waits
             # for the monthly reset instead of slowing trading data.
-            if (used_gb + need / 1_000_000_000) / cap_gb * 100.0 >= BACKUP_MAX_PERCENT_AFTER:
+            # allow_hard: a single owner-dispatched run (never scheduled).
+            # The cap, the reserve and the free-budget check below still hold.
+            if not allow_hard and (used_gb + need / 1_000_000_000) / cap_gb * 100.0 >= BACKUP_MAX_PERCENT_AFTER:
                 return raw_size, "render_bandwidth_budget_low"
             if free_budget < need + RESERVE_BYTES + self.sent_reserved_bytes:
                 return raw_size, "render_bandwidth_budget_low"
@@ -248,7 +250,7 @@ class BackupJobManager:
                     return
                 # Prevent the download if compressed bytes themselves exceed
                 # the same conservative remaining-budget calculation.
-                _size, budget_error = self._size_and_budget(state_dir,profile,transfer_bytes=length+454)
+                _size, budget_error = self._size_and_budget(state_dir,profile,transfer_bytes=length+454,allow_hard=bool(self.job.get('allow_traffic_once')))
                 if budget_error:
                     handle.close()
                     self.job.update(phase="error", error=budget_error,
@@ -288,7 +290,7 @@ class BackupJobManager:
             if acquired:
                 HEAVY_WORK_LOCK.release()
 
-    def start(self, state_dir, profile='legacy', owner_afterhours=False):
+    def start(self, state_dir, profile='legacy', owner_afterhours=False, allow_traffic_once=False):
         with self.lock:
             if self.job:
                 duration = time.monotonic() - self.job.get("completed_monotonic", time.monotonic())
@@ -311,7 +313,7 @@ class BackupJobManager:
                         "detail": "An existing PAPER trading session takes priority over optional large exports."
                     }, 429
                 owner_override = True
-            _raw_size, error = self._size_and_budget(state_dir,profile)
+            _raw_size, error = self._size_and_budget(state_dir,profile,allow_hard=allow_traffic_once is True)
             if error:
                 code = 403 if error == "paper_only_required" else 429 if "budget" in error else 503
                 return {"phase": "blocked", "error": error}, code
@@ -324,6 +326,7 @@ class BackupJobManager:
                 "id": job_id,
                 "profile":profile,
                 "owner_afterhours_override":owner_override,
+                "allow_traffic_once":allow_traffic_once is True,
                 "phase": "building",
                 "started_utc": datetime.now(timezone.utc).isoformat(),
                 "started_monotonic": time.monotonic(),
@@ -354,7 +357,7 @@ class BackupJobManager:
             if job.get("owner_afterhours_override"):
                 error = manual_archive_health(state_dir)
                 if error: return None, error
-            _raw_size, error = self._size_and_budget(state_dir,profile,transfer_bytes=int(job["size_bytes"])+454)
+            _raw_size, error = self._size_and_budget(state_dir,profile,transfer_bytes=int(job["size_bytes"])+454,allow_hard=bool(job.get('allow_traffic_once')))
             if error:
                 return None, error
             self.sent_reserved_bytes += int(job["size_bytes"]) + 454

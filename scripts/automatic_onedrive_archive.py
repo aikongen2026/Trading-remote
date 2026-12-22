@@ -190,7 +190,10 @@ def oidc():
     return r.json()['value']
 
 def call(method,path,**kwargs):
-    return requests.request(method,BASE+path,headers={'Authorization':'Bearer '+oidc()},timeout=(15,90),allow_redirects=False,**kwargs)
+    hdr={'Authorization':'Bearer '+oidc()}
+    if os.getenv('ARCHIVE_TRAFFIC_OVERRIDE')=='once' and os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch':
+        hdr['X-Archive-Traffic-Override']='once'
+    return requests.request(method,BASE+path,headers=hdr,timeout=(15,90),allow_redirects=False,**kwargs)
 
 def upload(path,link,timeout_ms=600000):
     from playwright.sync_api import sync_playwright

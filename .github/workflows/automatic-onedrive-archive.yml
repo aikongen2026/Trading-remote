@@ -10,6 +10,10 @@ on:
         description: 'Checked OneDrive copy as name:sha256 (learning-data move)'
         required: false
         default: ''
+      traffic_override:
+        description: 'once = allow this single run past the 75 % traffic band (cap and reserve still apply)'
+        required: false
+        default: ''
   push:
     branches: [main]
     paths:
@@ -39,4 +43,5 @@ jobs:
         env:
           ONEDRIVE_REQUEST_URL: ${{ secrets.ONEDRIVE_REQUEST_URL }}
           OFFLOAD_VERIFY: ${{ github.event.inputs.offload_verify }}
+          ARCHIVE_TRAFFIC_OVERRIDE: ${{ github.event.inputs.traffic_override }}
         run: python scripts/automatic_onedrive_archive.py
