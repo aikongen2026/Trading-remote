@@ -179,21 +179,32 @@ class BackupJobTests(unittest.TestCase):
         self.assertEqual(error,'')
         self.assertEqual(legacy-base,101)
 
+    def _cap10(self):
+        d = json.loads((self.root / "render_usage.json").read_text())
+        d["cap_gb"] = 10
+        (self.root / "render_usage.json").write_text(json.dumps(d))
+
     def test_large_raw_size_uses_compressed_estimate_not_raw(self):
-        # 2.8 GB raw (sparse) with 2.78 GB free: raw+reserve was refused
+        # 2.8 GB raw (sparse) with 3.5 GB free: raw+reserve (3.55) was refused
         # every night; the compressed estimate (35 %) + reserve fits.
         with open(self.root / EVIDENCE_FILES[0], "r+b") as f:
             f.truncate(2_800_000_000)
-        self.meter(7.22)
-        (self.root / "render_usage.json").write_text(json.dumps({
-            "source": "render_api", "used_gb": 7.22, "cap_gb": 10,
-            "checked_at": datetime.now(timezone.utc).isoformat()}))
+        self.meter(6.5); self._cap10()
         raw, error = self.manager._size_and_budget(self.root)
         self.assertEqual(error, "")
         self.assertGreaterEqual(raw, 2_800_000_000)
         # Exact built size is still enforced against the same reserve.
         _, error = self.manager._size_and_budget(self.root, transfer_bytes=2_100_000_000)
         self.assertEqual(error, "render_bandwidth_budget_low")
+        self.meter(6.9); self._cap10()
+        _, error = self.manager._size_and_budget(self.root, transfer_bytes=450_000_000)
+        self.assertEqual(error, "")
+        # 7.22 + 0.45 = 76.7 % of a 10 GB cap: would cross HARD (75 %).
+        self.meter(7.22); self._cap10()
+        _, error = self.manager._size_and_budget(self.root, transfer_bytes=450_000_000)
+        self.assertEqual(error, "render_bandwidth_budget_low")
+        # Early in the month the same backup is admitted.
+        self.meter(3.0); self._cap10()
         _, error = self.manager._size_and_budget(self.root, transfer_bytes=450_000_000)
         self.assertEqual(error, "")
 

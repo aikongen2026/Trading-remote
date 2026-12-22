@@ -27,6 +27,7 @@ RESERVE_BYTES = 750_000_000
 # backup late in the month. Use a conservative 35 % estimate before the build
 # and the exact built size afterwards; the reserve above is kept unchanged.
 TRANSFER_RATIO_ESTIMATE = 0.35
+BACKUP_MAX_PERCENT_AFTER = 75.0
 MAX_METER_AGE_SEC = 3600
 READY_LIFETIME_SEC = 1800
 MAX_BUILD_SECONDS = 20 * 60  # multi-GB learning copy on 0.5 CPU; relay waits 25 min
@@ -149,6 +150,11 @@ class BackupJobManager:
             # yet visible in metering.
             need = int(transfer_bytes) if transfer_bytes is not None else int(raw_size * TRANSFER_RATIO_ESTIMATE)
             free_budget = (cap_gb - used_gb) * 1_000_000_000
+            # An optional backup must never push the shared meter into the
+            # HARD throttle band (75 % of cap, render_usage_guard): it waits
+            # for the monthly reset instead of slowing trading data.
+            if (used_gb + need / 1_000_000_000) / cap_gb * 100.0 >= BACKUP_MAX_PERCENT_AFTER:
+                return raw_size, "render_bandwidth_budget_low"
             if free_budget < need + RESERVE_BYTES + self.sent_reserved_bytes:
                 return raw_size, "render_bandwidth_budget_low"
             return raw_size, ""
