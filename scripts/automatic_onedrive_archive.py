@@ -300,6 +300,10 @@ DEFER_REASONS=NO_UPLOAD_REASONS | frozenset((
     "manual_archive_engine_busy","manual_archive_status_unavailable",
     "manual_archive_health_changed","paper_only_required",
 ))
+# A genuine traffic deferral is expected and harmless (data stays on the
+# Render disk). It exits 0 and always names the last REAL upload, so a green
+# job is never mistaken for a fresh backup. Every other reason still fails.
+TRAFFIC_DEFER_REASONS=frozenset(("render_bandwidth_budget_low",))
 def write_summary(state,reason=""):
     path=os.environ.get("GITHUB_STEP_SUMMARY")
     if not path:
@@ -322,6 +326,14 @@ def handle_deferral(response):
         reason=None
     if not isinstance(reason,str) or reason not in DEFER_REASONS:
         reason="unclassified_deferral"
+    if reason in TRAFFIC_DEFER_REASONS:
+        last=body.get("last_upload_utc") if isinstance(body,dict) else None
+        if not (isinstance(last,str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",last)):
+            last="unknown"
+        print("ARCHIVE_RELAY_TRAFFIC_DEFERRED "+reason+" last_real_upload="+last,flush=True)
+        print("::notice::No new backup: Render traffic budget. Last real upload "+last,flush=True)
+        write_summary("DEFERRED_TRAFFIC",reason+"; last real upload: "+last)
+        return 0
     if reason in NO_UPLOAD_REASONS:
         print("ARCHIVE_RELAY_NO_NEW_UPLOAD "+reason,flush=True)
         write_summary("NO_NEW_UPLOAD",reason)

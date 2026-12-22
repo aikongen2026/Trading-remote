@@ -136,6 +136,11 @@ def register(app,state_dir):
             status,code=BACKUP_JOBS.start(root,profile=PROFILE,owner_afterhours=owner_afterhours)
             if status.get('phase') in ('building','ready'):
                 save_record(root,ATTEMPT,{'at':time.time(),'job_id':status['id'],'state':'STARTED'})
+            if code==429 and 'budget' in str(status.get('error','')):
+                at=read_record(root,RECEIPT).get('at')
+                if isinstance(at,(int,float)) and at>0:
+                    from datetime import datetime,timezone
+                    status={**status,'last_upload_utc':datetime.fromtimestamp(at,timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
             return reply(status,code)
 
     @app.get('/api/archive-relay/status')
