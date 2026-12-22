@@ -22,6 +22,11 @@ from local_backup_export import EVIDENCE_FILES, OPTIONAL_EVIDENCE_FILES, EXTENDE
 # Render workspace. The cap is a user-provided protective budget, not an
 # assertion about Render's commercial billing terms.
 RESERVE_BYTES = 750_000_000
+# Raw SQLite pages compress to roughly 15-20 % once zipped (observed 2026-12:
+# ~430 MB sent for ~2.8 GB raw). Budgeting the full raw size blocked every
+# backup late in the month. Use a conservative 35 % estimate before the build
+# and the exact built size afterwards; the reserve above is kept unchanged.
+TRANSFER_RATIO_ESTIMATE = 0.35
 MAX_METER_AGE_SEC = 3600
 READY_LIFETIME_SEC = 1800
 MAX_BUILD_SECONDS = 20 * 60  # multi-GB learning copy on 0.5 CPU; relay waits 25 min
@@ -103,7 +108,7 @@ class BackupJobManager:
     def _paper():
         return os.getenv("ALPACA_PAPER", "true").strip().lower() in ("true", "1", "yes", "on")
 
-    def _size_and_budget(self, state_dir, profile='legacy'):
+    def _size_and_budget(self, state_dir, profile='legacy', transfer_bytes=None):
         if not self._paper():
             return 0, "paper_only_required"
         root = Path(state_dir)
@@ -139,10 +144,12 @@ class BackupJobManager:
             cap_gb = float(metering["cap_gb"])
             if not 0 <= used_gb <= cap_gb or cap_gb <= 0:
                 return raw_size, "render_metering_invalid"
-            # Use raw SQLite size, not the smaller compressed estimate,
-            # plus previously started downloads not yet visible in metering.
+            # Use the exact built archive size when known, else a conservative
+            # share of the raw size, plus previously started downloads not
+            # yet visible in metering.
+            need = int(transfer_bytes) if transfer_bytes is not None else int(raw_size * TRANSFER_RATIO_ESTIMATE)
             free_budget = (cap_gb - used_gb) * 1_000_000_000
-            if free_budget < raw_size + RESERVE_BYTES + self.sent_reserved_bytes:
+            if free_budget < need + RESERVE_BYTES + self.sent_reserved_bytes:
                 return raw_size, "render_bandwidth_budget_low"
             return raw_size, ""
         except (OSError, ValueError, KeyError, TypeError, OverflowError):
@@ -235,7 +242,7 @@ class BackupJobManager:
                     return
                 # Prevent the download if compressed bytes themselves exceed
                 # the same conservative remaining-budget calculation.
-                _size, budget_error = self._size_and_budget(state_dir,profile)
+                _size, budget_error = self._size_and_budget(state_dir,profile,transfer_bytes=length+454)
                 if budget_error:
                     handle.close()
                     self.job.update(phase="error", error=budget_error,
@@ -341,10 +348,10 @@ class BackupJobManager:
             if job.get("owner_afterhours_override"):
                 error = manual_archive_health(state_dir)
                 if error: return None, error
-            _raw_size, error = self._size_and_budget(state_dir,profile)
+            _raw_size, error = self._size_and_budget(state_dir,profile,transfer_bytes=int(job["size_bytes"])+454)
             if error:
                 return None, error
-            self.sent_reserved_bytes += max(_raw_size, int(job["size_bytes"]))
+            self.sent_reserved_bytes += int(job["size_bytes"]) + 454
             job["phase"] = "downloading"
             handle = job["handle"]
             handle.seek(0)
