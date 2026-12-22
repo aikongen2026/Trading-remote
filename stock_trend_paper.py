@@ -59,6 +59,12 @@ ETFS = ('SPY', 'EFA', 'EWJ', 'EWG', 'EWU', 'EWC', 'EWA', 'EEM', 'FXI', 'INDA', '
         'GLD', 'SLV', 'TLT', 'IEF', 'DBC', 'VNQ', 'USO', 'UUP',
         'EWT', 'EWY', 'QQQ', 'XLK')
 
+# Manual holdings the engine may adopt, once, by name. Anything else that shows
+# up unexplained is never adopted; the supervisor reports it as unknown.
+ADOPT_SYMBOLS = ('AEP',)
+STOP_PREFIX = 'tbp-aep-'                # client order id of the owner-approved protective stop
+CANCEL_POLLS = 5
+
 _owned_cache = {'mtime': None, 'owned': frozenset()}
 
 
@@ -97,7 +103,7 @@ def owned_symbols(root):
 
 
 def universe(root):
-    return sorted(set(trend_shadow.universe(root)) | set(ETFS))
+    return sorted(set(trend_shadow.universe(root)) | set(ETFS) | set(ADOPT_SYMBOLS))
 
 
 def regime_filter_on(root):
@@ -189,6 +195,70 @@ def _submit(api, state, symbol, side, week, *, notional=None, qty=None, now=None
     return cid
 
 
+def _open_orders(api):
+    return [o for o in (api.get_orders(limit=200, status='open', nested=False) or []) if isinstance(o, dict)]
+
+
+def _adopt(api, state, positions, now):
+    """Take over a manual holding named in ``ADOPT_SYMBOLS``, once.
+
+    The position is only taken when the account holds it and its open orders
+    are nothing but the owner-approved protective stop. Its cost basis goes
+    into ``net_cash_out`` so the 15 % loss rule sees the real gain or loss and
+    not the whole market value as profit. The stop stays until the engine sells.
+    """
+    done = state.setdefault('adopted', {})
+    owned = list(state.get('owned') or [])
+    changed = False
+    for sym in ADOPT_SYMBOLS:
+        pos = positions.get(key(sym))
+        if sym in done or sym in owned or pos is None or state.get('killed'):
+            continue
+        qty = _f(pos.get('qty'))
+        value = _f(pos.get('market_value'))
+        cost = _f(pos.get('cost_basis'), value)
+        others = [o for o in _open_orders(api) if key(o.get('symbol')) == key(sym)]
+        foreign = [o for o in others if not (str(o.get('side')) == 'sell' and str(o.get('type', o.get('order_type'))) == 'stop'
+                                             and str(o.get('client_order_id') or '').startswith(STOP_PREFIX))]
+        if qty <= 0 or cost <= 0 or foreign:
+            continue
+        owned.append(sym)
+        state['net_cash_out'] = _f(state.get('net_cash_out')) + cost
+        done[sym] = {'qty': qty, 'cost_basis': round(cost, 2), 'stop_orders': [str(o.get('client_order_id')) for o in others],
+                     'at': now}
+        _event(state, event='ADOPTED', symbol=sym, qty=qty, cost_basis=round(cost, 2), stop_kept=bool(others))
+        changed = True
+    state['owned'] = owned
+    return changed
+
+
+def _sell_owned(api, state, symbol, week, qty, now, sleep):
+    """Sell a name. An owner-approved stop on it is cancelled first and the sale
+    waits until the broker no longer holds the shares for it. Without that the
+    broker refuses the sale, and a stop left open could sell a second time.
+    Returns the client order id, or None when it has to wait for the next tick."""
+    stops = [o for o in _open_orders(api) if key(o.get('symbol')) == key(symbol)]
+    if stops:
+        for o in stops:
+            if str(o.get('side')) == 'sell' and str(o.get('client_order_id') or '').startswith(STOP_PREFIX):
+                try:
+                    api.cancel_order(o.get('id'))
+                except Exception as exc:  # noqa: BLE001 - retried next tick
+                    state.setdefault('deferred_exits', {})[symbol] = type(exc).__name__
+        for _ in range(CANCEL_POLLS):
+            if not [o for o in _open_orders(api) if key(o.get('symbol')) == key(symbol)]:
+                break
+            sleep(2)
+        else:
+            state.setdefault('deferred_exits', {})[symbol] = 'STOP_NOT_CANCELLED'
+            return None
+        if key(symbol) not in _positions(api):  # the stop filled first: nothing left to sell
+            (state.get('deferred_exits') or {}).pop(symbol, None)
+            return None
+    (state.get('deferred_exits') or {}).pop(symbol, None)
+    return _submit(api, state, symbol, 'sell', week, qty=qty, now=now)
+
+
 def _session_ready(clock, now):
     """Regular session open and at least MIN_AFTER_OPEN_MIN minutes old."""
     if not isinstance(clock, dict) or clock.get('is_open') is not True:
@@ -225,6 +295,8 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
     _reconcile(api, state, now)
     pending = sum(1 for r in (state.get('orders') or {}).values() if not r.get('accounted'))
     positions = _positions(api)
+    if pending == 0 and _adopt(api, state, positions, now):
+        write_state(root, state)  # the old engine sees the claim from here
     owned = list(state.get('owned') or [])
     mine = {key(s): positions[key(s)] for s in owned if key(s) in positions}
     market_value = sum(_f(p.get('market_value')) for p in mine.values())
@@ -250,13 +322,20 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
         for s in owned:
             p = mine.get(key(s))
             if p:
-                cid = _submit(api, state, s, 'sell', stamp.strftime('%Y-%m-%d'), qty=p.get('qty'), now=now)
+                cid = _sell_owned(api, state, s, stamp.strftime('%Y-%m-%d'), p.get('qty'), now, sleep)
                 if cid:
                     orders_sent.append(cid)
 
     in_flight = {key(r['symbol']) for r in (state.get('orders') or {}).values() if not r.get('accounted')}
     keep = set(state.get('target_held') or []) if not state.get('killed') else set()
     state['owned'] = [s for s in owned if key(s) in mine or key(s) in in_flight or s in keep]
+
+    for s in sorted(state.get('deferred_exits') or {}):
+        p = mine.get(key(s))
+        if p and not pending and session():
+            cid = _sell_owned(api, state, s, week, p.get('qty'), now, sleep)
+            if cid:
+                orders_sent.append(cid)
 
     due = state.get('decided_week') != week
     if not due or state.get('killed') or pending or fetch is None or not session():
@@ -291,7 +370,7 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
     # names instead of the first in the alphabet.
     entries = trend_rank.rank(sorted(held - held_before), closes)
     for s in exits:
-        cid = _submit(api, state, s, 'sell', week, qty=mine[key(s)].get('qty'), now=now)
+        cid = _sell_owned(api, state, s, week, mine[key(s)].get('qty'), now, sleep)
         if cid:
             orders_sent.append(cid)
 
