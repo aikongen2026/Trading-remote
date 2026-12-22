@@ -64,6 +64,7 @@ except Exception:
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_DIR = str(resolve_state_dir(HERE))
+import drawdown_guard  # noqa: E402
 os.makedirs(STATE_DIR, exist_ok=True)
 CONTROL_PATH = os.path.join(STATE_DIR, "control.json")
 SNAPSHOT_MIN_INTERVAL_SEC = 300
@@ -659,6 +660,9 @@ class AlpacaRest:
     ) -> Any:
         if "api.alpaca.markets" in url and not url.startswith("https://paper-api.alpaca.markets/"):
             raise RuntimeError("PAPER_ONLY_BLOCK: live Alpaca endpoint refused")
+        if (method.upper() == "POST" and url.rstrip("/").endswith("/v2/orders") and isinstance(json_body, dict)
+                and str(json_body.get("side", "")).lower() == "buy"):
+            self._buy_guard()
         if time.monotonic() < self._cooldowns.get(url, 0):
             raise AlpacaApiError(429, "Endpoint circuit open; waiting for rate-limit cooldown")
         last_error: Optional[Exception] = None
@@ -712,7 +716,38 @@ class AlpacaRest:
         raise RuntimeError(f"Request failed unexpectedly: {last_error}")
 
     def account(self) -> Dict[str, Any]:
-        return self._req("GET", f"{self.cfg.trading_base}/v2/account")
+        acct = self._req("GET", f"{self.cfg.trading_base}/v2/account")
+        try:  # 5 % buy-stop watch; never allowed to break the account read
+            import drawdown_guard
+            if isinstance(acct, dict):
+                drawdown_guard.observe(STATE_DIR, acct.get("equity"), self.cash_flows_since)
+        except Exception:  # noqa: BLE001
+            pass
+        return acct
+
+    def cash_flows_since(self, since_iso: str) -> float:
+        """Net deposits minus withdrawals (USD) since a time; raises when unreadable."""
+        total = 0.0
+        for kind, sign in (("CSD", 1.0), ("CSW", -1.0)):
+            rows = self._req("GET", f"{self.cfg.trading_base}/v2/account/activities",
+                             params={"activity_types": kind, "after": since_iso, "direction": "desc", "page_size": 100})
+            if not isinstance(rows, list):
+                raise ValueError("activities")
+            for r in rows:
+                total += sign * abs(float(r.get("net_amount") or 0))
+        return total
+
+    def _buy_guard(self) -> None:
+        import drawdown_guard
+        blocked, reason = drawdown_guard.buy_blocked(STATE_DIR)
+        if blocked and reason in {"NO_DATA", "STALE", "UNVERIFIED"}:
+            try:
+                self.account()  # fresh value; may settle an unknown state
+            except Exception:  # noqa: BLE001
+                pass
+            blocked, reason = drawdown_guard.buy_blocked(STATE_DIR)
+        if blocked:
+            raise AlpacaApiError(423, {"message": f"BUY_HALT_{reason}: nye kjøp stoppet av 5 %-regelen"})
 
     def resolve_stock_feed(self) -> str:
         """Use SIP automatically when the account is entitled, else IEX.
@@ -4002,6 +4037,7 @@ def main() -> None:
                 "execution_guard": execution_guard.summary(),
                 "risk_supervision": supervision,
                 "audit_health": runtime_audit.summary(),
+                "drawdown_guard": drawdown_guard.public_status(STATE_DIR),
                 "broker_history": broker_history.summary(),
                 "storage_backup": backup_health(STATE_DIR),
                 "learning_health": {"enabled": intelligence.journal._enabled,
