@@ -6,6 +6,9 @@ bot's own state files and one cached Alpaca portfolio-history read (free).
 from __future__ import annotations
 
 import json
+import math
+
+FRESH_SEC = 60  # open-position snapshot must be this fresh, else shown as unknown
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -126,17 +129,61 @@ def account_periods(history):
             'last_equity': round(rows[-1][1], 2)}
 
 
-def unrealized(status):
-    total, n = 0.0, 0
-    for row in ((status or {}).get('symbols') or {}).values():
+def unrealized(status, now=None):
+    """Sum one complete, fresh broker snapshot, never table-price estimates.
+
+    Missing valuations invalidate the total rather than silently reporting the
+    known subtotal as account P/L. Realized-history health is independent of
+    open-position coverage and must not invalidate a complete open snapshot.
+    """
+    now = time.time() if now is None else now
+    unknown = {'usd': None, 'positions': None}
+    if not isinstance(status, dict):
+        return unknown
+    meta, symbols = status.get('symbol_pnl'), status.get('symbols')
+    if not isinstance(meta, dict) or not isinstance(symbols, dict):
+        return unknown
+    count = meta.get('open_positions_count')
+    if (meta.get('positions_status') != 'OK' or type(count) is not int or count < 0
+            or type(meta.get('open_unverified_rows')) is not int
+            or meta['open_unverified_rows'] != 0):
+        return unknown
+    unknown = {'usd': None, 'positions': count}
+    amounts, stamps, seen = [], set(), set()
+    for name, row in symbols.items():
+        pnl = row.get('pnl') if isinstance(row, dict) else None
+        if not isinstance(pnl, dict) or pnl.get('open_state') not in ('OK', 'FLAT'):
+            return unknown
         try:
-            q, a, p = float(row.get('pos_qty') or 0), float(row.get('avg_entry') or 0), float(row.get('price') or 0)
-        except (TypeError, ValueError, AttributeError):
+            stamp = datetime.fromisoformat(str(pnl.get('open_asof')).replace('Z', '+00:00'))
+            if stamp.tzinfo is None or not 0 <= now - stamp.timestamp() <= FRESH_SEC:
+                return unknown
+        except (ValueError, TypeError, OverflowError, OSError):
+            return unknown
+        stamps.add(stamp)
+        if pnl['open_state'] == 'FLAT':
             continue
-        if q and a > 0 and p > 0:
-            total += q * (p - a)
-            n += 1
-    return {'usd': round(total, 2), 'positions': n}
+        canonical = str(name).strip().upper().replace('/', '')
+        if not canonical or canonical in seen:
+            return unknown
+        seen.add(canonical)
+        amount = pnl.get('unrealized_usd')
+        if amount is None or isinstance(amount, bool) or amount == '':
+            return unknown
+        try:
+            amount = float(amount)
+        except (TypeError, ValueError, OverflowError):
+            return unknown
+        if not math.isfinite(amount):
+            return unknown
+        amounts.append(amount)
+    if len(amounts) != count or len(stamps) != 1:
+        return unknown
+    try:
+        total = math.fsum(amounts)
+    except OverflowError:
+        return unknown
+    return {'usd': round(total, 2), 'positions': count}
 
 
 def _read(path):
@@ -167,5 +214,5 @@ def build(state_dir, history_fetch=None, now=None):
             hist = cached or {}
     return {'ok': True, 'generated_at': datetime.fromtimestamp(now, UTC).isoformat(timespec='seconds'),
             'trend': trend_vs_spy(shadow), 'study': STUDY_STOCKS,
-            'account': account_periods(hist), 'unrealized': unrealized(_read(root / 'status.json')),
+            'account': account_periods(hist), 'unrealized': unrealized(_read(root / 'status.json'), now=now),
             'explain': EXPLAIN, 'paper_only': True}

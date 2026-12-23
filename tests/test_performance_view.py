@@ -43,6 +43,10 @@ class PerformanceViewTests(unittest.TestCase):
         self.assertAlmostEqual(t['stocks_minus_spy_pct'], 2.0)
         self.assertEqual(pv.trend_vs_spy({})['days'], 0)
         u = pv.unrealized({'symbols': {'A': {'pos_qty': 2, 'avg_entry': 10, 'price': 12}, 'B': {'pos_qty': 0}}})
+        self.assertEqual(u, {'usd': None, 'positions': None})  # quotes alone are not broker P/L
+        meta = dict(positions_status='OK', open_positions_count=1, open_unverified_rows=0)
+        row = dict(open_state='OK', open_asof='1970-01-01T00:01:40Z', unrealized_usd=4)
+        u = pv.unrealized(dict(symbol_pnl=meta, symbols={'A': dict(pnl=row)}), now=101)
         self.assertEqual(u, {'usd': 4.0, 'positions': 1})
 
     def test_endpoint_read_only_and_page_keeps_content(self):

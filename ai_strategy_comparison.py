@@ -1,7 +1,7 @@
 """Paired research scenarios, never order execution or portfolio P/L."""
 import math
 import statistics
-from collections import Counter
+from collections import defaultdict
 
 THRESHOLD=.60
 
@@ -34,6 +34,34 @@ def stats_for(rows,key):
             'mean_per_opportunity_bps':round(sum(selected)/len(rows),3) if rows else None,
             'mean_per_opportunity_extra_25bp':round((sum(selected)-25*n)/len(rows),3) if rows else None}
 
+def _paired_net(rows):
+    """Direct AI-minus-control payoff on each identical opportunity.
+
+    Abstention is zero; shared selections cancel. Extra cost applies to each
+    selected arm, not to abstentions. Equal-weight UTC days expose busy-day
+    dominance; these are descriptive checks, not independent-sample inference.
+    """
+    daily=defaultdict(list)
+    for r in rows:
+        selected_difference=int(r['ai'])-int(r['base'])
+        daily[int(r['t']//86400)].append((
+            selected_difference*r['net'],
+            selected_difference*(r['net']-25),
+            (r['net']-25) if r['ai'] else 0.))
+    by_day=[tuple(statistics.mean(v[i] for v in values) for i in range(3))
+            for _,values in sorted(daily.items())]
+    pairs=[v for values in daily.values() for v in values]
+    return {
+        'mean_delta_bps':statistics.mean(v[0] for v in pairs) if pairs else None,
+        'mean_delta_stress_25bp':statistics.mean(v[1] for v in pairs) if pairs else None,
+        'equal_day_mean_delta_bps':statistics.mean(v[0] for v in by_day) if by_day else None,
+        'equal_day_mean_delta_stress_25bp':statistics.mean(v[1] for v in by_day) if by_day else None,
+        'equal_day_ai_stress_25bp':statistics.mean(v[2] for v in by_day) if by_day else None,
+        'worst_day_mean_delta_bps':min(v[0] for v in by_day) if by_day else None,
+        'positive_days':sum(v[0]>0 for v in by_day),
+        'disagreements':sum(r['ai']!=r['base'] for r in rows)}
+
+
 def compare(rows):
     """Same reference outcome, fixed policies and matched coverage.
     No compounding, position sizing, actual fills or causality claim.
@@ -41,25 +69,40 @@ def compare(rows):
     out={'mode':'PAIRED_REFERENCE_MARKS','threshold':THRESHOLD,
          'auto_promotion':False,'order_authority':False,'comparisons':{},
          'note':'Recorded historical action and positive estimated EV are different baselines. Neither is a full portfolio replay. Fixed 60m reference mark, not a target/stop exit or actual fill.'}
+    out['paired_net_note']='AI minus baseline on identical opportunities; abstention is zero. Equal UTC-day weighting guards busy-day dominance, not statistical significance or portfolio risk.'
+    normalized=[]
+    for r in rows:
+        if not isinstance(r,dict):
+            continue
+        net,p,t=(finite(r.get(k)) for k in ('net','p','t'))
+        if net is not None and p is not None and t is not None and 0<=p<=1:
+            normalized.append({**r,'net':net,'p':p,'t':t})
     for name in ('recorded_buy','positive_ev'):
-        common=[r for r in rows if isinstance(r.get(name),bool) and
-                finite(r.get('net')) is not None and finite(r.get('p')) is not None and
-                finite(r.get('t')) is not None and 0<=r['p']<=1]
-        paired=[{**r,'ai':r['p']>=THRESHOLD,'base':r[name]} for r in common]
+        paired=[{**r,'ai':r['p']>=THRESHOLD,'base':r[name]} for r in normalized
+                if isinstance(r.get(name),bool)]
         a,b=stats_for(paired,'ai'),stats_for(paired,'base')
         days=len({int(r['t']//86400) for r in paired})
         ready=len(paired)>=60 and days>=5 and min(a['selected'],b['selected'])>=30
-        delta=(a['mean_per_opportunity_bps']-b['mean_per_opportunity_bps']) if paired else None
-        stress=(a['mean_per_opportunity_extra_25bp']-b['mean_per_opportunity_extra_25bp']) if paired else None
+        net_pair=_paired_net(paired)
+        delta=net_pair['mean_delta_bps']
+        stress=net_pair['mean_delta_stress_25bp']
+        robust=(ready and delta>0 and stress>0 and
+                net_pair['equal_day_mean_delta_bps']>0 and
+                net_pair['equal_day_mean_delta_stress_25bp']>0 and
+                net_pair['equal_day_ai_stress_25bp']>0 and
+                sum((r['net']-25) for r in paired if r['ai'])>0)
         out['comparisons'][name]={'common_labeled':len(paired),'days':days,'ai':a,'baseline':b,
            'ai_only':sum(r['ai'] and not r['base'] for r in paired),
            'baseline_only':sum(r['base'] and not r['ai'] for r in paired),
            'delta_per_opportunity_bps':round(delta,3) if delta is not None else None,
            'delta_stress_25bp':round(stress,3) if stress is not None else None,
-           'state':('EXPLORATORY_ADVANTAGE' if delta>0 and stress>0 and a['mean_per_opportunity_extra_25bp']>0 else 'NO_ROBUST_ADVANTAGE') if ready else 'INSUFFICIENT_MATCHED_EVIDENCE'}
+           'paired_net':{k:round(v,3) if isinstance(v,float) else v for k,v in net_pair.items()},
+           'state':('EXPLORATORY_ADVANTAGE' if robust else 'NO_ROBUST_ADVANTAGE') if ready else 'INSUFFICIENT_MATCHED_EVIDENCE'}
     return out
 
 def historic(hold,probabilities):
+    if len(hold)!=len(probabilities):
+        raise ValueError('hold and probabilities must have the same length')
     rows=[]
     for r,p in zip(hold,probabilities):
         meta=r[3]
