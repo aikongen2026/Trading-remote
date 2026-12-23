@@ -42,12 +42,15 @@ def _level(raw: str, diag: Dict[str, Any], key: str = "", now: datetime | None =
             and diag.get("http_status") == 200 and not diag.get("error")
             and _us_weekend(now or datetime.now(timezone.utc))):
         return "neutral"
+    # One timeout right after a success is a retry, not a fault. Check this
+    # first: the word "Timeout" in RETRYING:ReadTimeout would otherwise match
+    # the fault pattern below.
+    if raw.startswith("RETRYING") or diag.get("state") == "RETRYING":
+        return "neutral"
     if re.match(r"(OK|CONNECTED|STREAMING)(?![A-Za-z0-9])", raw) and "DEGRADED" not in text:
         return "ok"
     if re.search(r"CONFIG|CONTACT_REQUIRED|ERROR|FAIL|DEGRADED|UNAVAILABLE|\b(403|429)\b|Timeout", text, re.I):
         return "warn"
-    if raw.startswith("RETRYING") or diag.get("state") == "RETRYING":
-        return "neutral"
     return "unknown"
 
 
