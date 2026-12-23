@@ -32,6 +32,9 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(r["per_del"]["aksje"]["urealisert"], 4.0)
         self.assertEqual(r["annet"]["innskudd_netto"], 500.0)
         self.assertEqual(r["rest"], 0.25)
+        self.assertEqual(r["per_periode"]["for_11_des"]["aksje"]["realisert"], 10.0)
+        self.assertEqual(r["per_del"]["aksje"]["snitt_gevinst"], 10.0)
+        self.assertEqual(r["per_periode"]["for_11_des"]["krypto"]["gebyr"], -2.5)
         self.assertEqual(r["sum_deler"] + r["rest"], r["endring_uten_innskudd"])
 
     def test_opening_deposit_ignored(self):

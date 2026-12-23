@@ -20,6 +20,8 @@ from typing import Any, Callable, Dict, List, Optional
 FILE = "account_ledger.json"
 START_AFTER = "2026-02-01T00:00:00Z"
 PAGE_SIZE = 100
+# Period cutoffs (UTC date): Claude took over 2026-12-11; today's stock engine started 2026-12-18.
+PERIODS = (("for_11_des", "0000-00-00"), ("11_til_17_des", "2026-12-11"), ("fra_18_des", "2026-12-18"))
 MAX_PAGES_PER_RUN = 40
 CACHE_SECONDS = 300
 _FIELDS = ("id", "activity_type", "transaction_time", "date", "symbol", "side", "qty", "price",
@@ -103,6 +105,14 @@ def sync(get_page: Callable[[Dict[str, Any]], List[Dict[str, Any]]], state_dir: 
     return data
 
 
+def _period(day: str) -> str:
+    name = PERIODS[0][0]
+    for n, start in PERIODS:
+        if day >= start:
+            name = n
+    return name
+
+
 def _r(x: float) -> float:
     return round(x, 2)
 
@@ -114,6 +124,8 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
     lots: Dict[str, deque] = defaultdict(deque)
     S = {n: dict(realisert=0.0, urealisert=0.0, gebyr=0.0, utbytte=0.0, handler_kjop=0, handler_salg=0,
                  vinnere=0, tapere=0) for n in ("aksje", "krypto")}
+    per = {n: {sl: dict(realisert=0.0, gebyr=0.0, salg=0, vinnere=0, tapere=0) for sl in ('aksje', 'krypto')} for n, _ in PERIODS}
+    wl = {sl: dict(win=0.0, loss=0.0) for sl in ('aksje', 'krypto')}
     other = dict(innskudd_netto=0.0, rente=0.0, annet=0.0)
     unmatched: Dict[str, float] = defaultdict(float)
     unsupported = 0
@@ -146,11 +158,17 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
                     if lot[0] <= 1e-9:
                         lots[sym].popleft()
                 sl["realisert"] += pl
+                pb = per[_period(_when(a)[:10])][sleeve(sym)]
+                pb["realisert"] += pl
+                pb["salg"] += 1
+                pb["vinnere" if pl > 0 else "tapere"] += 1
+                wl[sleeve(sym)]["win" if pl > 0 else "loss"] += pl
                 sl["vinnere" if pl > 0 else "tapere"] += 1
             else:
                 unsupported += 1
         elif t == "CFEE":
             q, p = _num(a.get("qty")), _num(a.get("price"))
+            before = S["krypto"]["gebyr"]
             if net != 0:
                 S["krypto"]["gebyr"] += net
             elif q and q < 0 and p and p > 0 and sym:  # fee taken in coins: cost of the coins lost
@@ -165,6 +183,7 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
                     if lot[0] <= 1e-9:
                         lots[key].popleft()
                 S["krypto"]["gebyr"] -= cost if cost else -q * p
+            per[_period(_when(a)[:10])]["krypto"]["gebyr"] += S["krypto"]["gebyr"] - before
         elif t in ("CSD", "CSR", "JNLC"):
             if start_day and str(a.get("date") or _when(a))[:10] <= start_day:
                 continue
@@ -177,6 +196,7 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
             other["rente"] += net
         elif t == "FEE":
             S[sleeve(sym) if sym else "aksje"]["gebyr"] += net
+            per[_period(_when(a)[:10])][sleeve(sym) if sym else "aksje"]["gebyr"] += net
         else:
             other["annet"] += net
     for p in positions:
@@ -192,9 +212,14 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
         netto = s["realisert"] + s["urealisert"] + s["gebyr"] + s["utbytte"]
         out_s[n] = {k: (_r(v) if isinstance(v, float) else v) for k, v in s.items()}
         out_s[n]["netto_etter_kostnader"] = _r(netto)
+        out_s[n]["snitt_gevinst"] = _r(wl[n]["win"] / s["vinnere"]) if s["vinnere"] else 0.0
+        out_s[n]["snitt_tap"] = _r(wl[n]["loss"] / s["tapere"]) if s["tapere"] else 0.0
     return {"start_equity": _r(start_equity), "equity_naa": _r(equity_now),
             "endring_usd": _r(equity_now - start_equity), "endring_pst": round((equity_now / start_equity - 1) * 100, 2),
-            "per_del": out_s, "annet": {k: _r(v) for k, v in other.items()},
+            "per_del": out_s,
+            "per_periode": {n: {sl: {k: (_r(v) if isinstance(v, float) else v) for k, v in d.items()}
+                                for sl, d in sd.items()} for n, sd in per.items()},
+            "perioder_fra": dict(PERIODS), "annet": {k: _r(v) for k, v in other.items()},
             "sum_deler": _r(parts), "endring_uten_innskudd": _r(change), "rest": _r(rest),
             "ikke_matchede_salg": {k: round(v, 6) for k, v in unmatched.items()},
             "ustottede_rader": unsupported, "antall_aktiviteter": len(acts)}
