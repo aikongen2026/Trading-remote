@@ -1,0 +1,243 @@
+"""Read-only account ledger (/api/regnskap): full Alpaca PAPER activity history and a
+per-sleeve reconciliation against the account equity change.
+
+Never places or changes orders. Only whitelisted fields are stored or shown (no account
+numbers, order ids or keys). The full list is fetched once, later runs fetch only what is new.
+Identity checked: equity_now - start - net_deposits = realised + unrealised + fees + dividends
++ interest + other_cash + remainder. The remainder is reported, never hidden.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from collections import defaultdict, deque
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+FILE = "account_ledger.json"
+START_AFTER = "2026-02-01T00:00:00Z"
+PAGE_SIZE = 100
+MAX_PAGES_PER_RUN = 40
+CACHE_SECONDS = 300
+_FIELDS = ("id", "activity_type", "transaction_time", "date", "symbol", "side", "qty", "price",
+           "net_amount", "activity_sub_type", "status")
+_CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
+
+
+def _clean(v: Any) -> str:
+    return re.sub(r"[^A-Za-z0-9_:./+ -]", "", str(v))[:60]
+
+
+def _num(v: Any) -> Optional[float]:
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if x == x and abs(x) != float("inf") else None
+
+
+def sleeve(symbol: str) -> str:
+    s = str(symbol or "").upper()
+    return "krypto" if "/" in s or (s.endswith("USD") and len(s) > 4) else "aksje"
+
+
+def _when(row: Dict[str, Any]) -> str:
+    return str(row.get("transaction_time") or row.get("date") or "")
+
+
+def slim(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: _clean(row[k]) for k in _FIELDS if row.get(k) not in (None, "")}
+
+
+def load(state_dir: Any) -> Dict[str, Any]:
+    try:
+        data = json.loads((Path(state_dir) / FILE).read_text(encoding="utf-8"))
+        if isinstance(data.get("rows"), dict):
+            return data
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {"rows": {}, "complete": False}
+
+
+def save(state_dir: Any, data: Dict[str, Any]) -> None:
+    p = Path(state_dir) / FILE
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def sync(get_page: Callable[[Dict[str, Any]], List[Dict[str, Any]]], state_dir: Any,
+         max_pages: int = MAX_PAGES_PER_RUN) -> Dict[str, Any]:
+    """get_page(params) -> list of activities. Fetches oldest first, resuming from the stored cursor."""
+    data = load(state_dir)
+    rows = data["rows"]
+    after = data.get("cursor") or START_AFTER
+    token = None
+    done = False
+    for _ in range(max_pages):
+        params: Dict[str, Any] = {"direction": "asc", "page_size": PAGE_SIZE, "after": after}
+        if token:
+            params["page_token"] = token
+        batch = [r for r in get_page(params) if isinstance(r, dict) and r.get("id")]
+        for r in batch:
+            rows[str(r["id"])] = slim(r)
+        if len(batch) < PAGE_SIZE:
+            done = True
+            break
+        token = str(batch[-1]["id"])
+    if rows:
+        last = max(_when(r) for r in rows.values())
+        try:  # re-read one day back next time; duplicates are dropped by id
+            dt = datetime.fromisoformat(last.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            data["cursor"] = (dt - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            pass
+    data["complete"] = done
+    data["synced_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    save(state_dir, data)
+    return data
+
+
+def _r(x: float) -> float:
+    return round(x, 2)
+
+
+def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_now: float,
+              positions: List[Dict[str, Any]]) -> Dict[str, Any]:
+    acts = sorted(rows.values(), key=_when)
+    lots: Dict[str, deque] = defaultdict(deque)
+    S = {n: dict(realisert=0.0, urealisert=0.0, gebyr=0.0, utbytte=0.0, handler_kjop=0, handler_salg=0,
+                 vinnere=0, tapere=0) for n in ("aksje", "krypto")}
+    other = dict(innskudd_netto=0.0, rente=0.0, annet=0.0)
+    unmatched: Dict[str, float] = defaultdict(float)
+    unsupported = 0
+    for a in acts:
+        t = str(a.get("activity_type") or "").upper()
+        sym = str(a.get("symbol") or "")
+        net = _num(a.get("net_amount")) or 0.0
+        if t in ("FILL", "PARTIAL_FILL"):
+            q, p = _num(a.get("qty")), _num(a.get("price"))
+            side = str(a.get("side") or "").lower()
+            if not q or q <= 0 or not p or p <= 0 or not sym:
+                unsupported += 1
+                continue
+            sl = S[sleeve(sym)]
+            if side == "buy":
+                lots[sym].append([q, p])
+                sl["handler_kjop"] += 1
+            elif side == "sell":
+                sl["handler_salg"] += 1
+                pl = 0.0
+                while q > 1e-9:
+                    if not lots[sym]:
+                        unmatched[sym] += q
+                        break
+                    lot = lots[sym][0]
+                    m = min(q, lot[0])
+                    pl += m * (p - lot[1])
+                    lot[0] -= m
+                    q -= m
+                    if lot[0] <= 1e-9:
+                        lots[sym].popleft()
+                sl["realisert"] += pl
+                sl["vinnere" if pl > 0 else "tapere"] += 1
+            else:
+                unsupported += 1
+        elif t == "CFEE":
+            q, p = _num(a.get("qty")), _num(a.get("price"))
+            if net != 0:
+                S["krypto"]["gebyr"] += net
+            elif q and q < 0 and p and p > 0 and sym:  # fee taken in coins: cost of the coins lost
+                left, cost = -q, 0.0
+                key = next((k for k in lots if k.replace("/", "") == sym.replace("/", "")), sym)
+                while left > 1e-12 and lots[key]:
+                    lot = lots[key][0]
+                    m = min(left, lot[0])
+                    cost += m * lot[1]
+                    lot[0] -= m
+                    left -= m
+                    if lot[0] <= 1e-9:
+                        lots[key].popleft()
+                S["krypto"]["gebyr"] -= cost if cost else -q * p
+        elif t in ("CSD", "CSR", "JNLC"):
+            other["innskudd_netto"] += net
+        elif t == "CSW":
+            other["innskudd_netto"] += -abs(net)
+        elif t.startswith("DIV"):
+            S[sleeve(sym)]["utbytte"] += net
+        elif t.startswith("INT"):
+            other["rente"] += net
+        elif t == "FEE":
+            S[sleeve(sym) if sym else "aksje"]["gebyr"] += net
+        else:
+            other["annet"] += net
+    for p in positions:
+        u = _num(p.get("unrealized_pl"))
+        if u is not None:
+            S[sleeve(p.get("symbol"))]["urealisert"] += u
+    parts = (sum(s["realisert"] + s["urealisert"] + s["gebyr"] + s["utbytte"] for s in S.values())
+             + other["rente"] + other["annet"])
+    change = equity_now - start_equity - other["innskudd_netto"]
+    rest = change - parts
+    out_s = {}
+    for n, s in S.items():
+        netto = s["realisert"] + s["urealisert"] + s["gebyr"] + s["utbytte"]
+        out_s[n] = {k: (_r(v) if isinstance(v, float) else v) for k, v in s.items()}
+        out_s[n]["netto_etter_kostnader"] = _r(netto)
+    return {"start_equity": _r(start_equity), "equity_naa": _r(equity_now),
+            "endring_usd": _r(equity_now - start_equity), "endring_pst": round((equity_now / start_equity - 1) * 100, 2),
+            "per_del": out_s, "annet": {k: _r(v) for k, v in other.items()},
+            "sum_deler": _r(parts), "endring_uten_innskudd": _r(change), "rest": _r(rest),
+            "ikke_matchede_salg": {k: round(v, 6) for k, v in unmatched.items()},
+            "ustottede_rader": unsupported, "antall_aktiviteter": len(acts)}
+
+
+def build(api: Any, state_dir: Any, now: Optional[float] = None) -> Dict[str, Any]:
+    base = api.cfg.trading_base
+
+    def get_page(params):
+        return api._req("GET", f"{base}/v2/account/activities", params=params)
+
+    out: Dict[str, Any] = {"ok": True, "paper_only": True,
+                           "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    try:
+        data = sync(get_page, state_dir)
+    except Exception as exc:  # class name only: never echo URLs or headers
+        data = load(state_dir)
+        out["sync_error"] = type(exc).__name__
+    out["historikk_komplett"] = bool(data.get("complete"))
+    try:
+        hist = api.portfolio_history("1A", "1D", continuous=False)
+        import alpaca_historikk
+        series = alpaca_historikk.equity_series(hist)
+        start = series[0][1] if series else 100000.0
+        equity_now = float(api._req("GET", f"{base}/v2/account").get("equity"))
+        pos = api._req("GET", f"{base}/v2/positions")
+        out["avstemming"] = reconcile(data["rows"], start_equity=start, equity_now=equity_now,
+                                      positions=[p for p in pos if isinstance(p, dict)])
+        out["fra_dag"] = series[0][0] if series else None
+    except Exception as exc:
+        out["ok"] = False
+        out["error"] = type(exc).__name__
+    return out
+
+
+def cached_build(make_api: Callable[[], Any], state_dir: Any, ttl: float = CACHE_SECONDS) -> Dict[str, Any]:
+    if _CACHE["data"] is not None and time.time() - _CACHE["at"] < ttl:
+        return _CACHE["data"]
+    api = make_api()
+    try:
+        data = build(api, state_dir)
+    finally:
+        try:
+            api.s.close()
+        except Exception:
+            pass
+    if data.get("ok"):
+        _CACHE.update(at=time.time(), data=data)
+    return data
