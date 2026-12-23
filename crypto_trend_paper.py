@@ -133,6 +133,8 @@ def _reconcile(api, state, now):
             continue
         status = str(order.get('status') or '')
         rec['status'] = status
+        if order.get('id'):
+            rec['order_id'] = order['id']
         if status not in TERMINAL:
             if (rec.get('kind') == 'limit' and not rec.get('cancel_sent')
                     and now - _f(rec.get('submitted_at'), now) > LIMIT_WAIT_SEC and order.get('id')):
@@ -199,6 +201,29 @@ def _event(state, **row):
     state['history'] = hist + [dict(row, at=datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ'))]
 
 
+def _fallback_buy_amount(api, state, rec, positions, mine, root, over_limit):
+    """Dollar amount a late market-buy fallback may still spend, re-checking every limit.
+
+    Never more than the unfilled rest of the original order. Zero (fail closed)
+    when the loss limit is reached, a kill is pending, the account value is
+    unknown, or the 7 % per coin / 20 % total cap would be exceeded now.
+    """
+    if over_limit or state.get('kill_requested') or state.get('killed'):
+        return 0.0
+    rest = _f(rec.get('notional')) - _f(rec.get('filled_notional'))
+    try:
+        equity = _f((api.account() or {}).get('equity'))
+    except Exception:  # noqa: BLE001 - unknown account value: no buy
+        return 0.0
+    if equity <= 0:
+        return 0.0
+    same = _f((positions.get(key(rec['symbol'])) or {}).get('market_value'))
+    held = sum(_f(p.get('market_value')) for p in mine.values())
+    coin_room = PER_SYMBOL_PCT * equity - same
+    total_room = TOTAL_PCT * equity - held - _experiment_value(root)
+    return max(0.0, min(rest, coin_room, total_room))
+
+
 def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, sleep=time.sleep):
     """Monitor every call; decide once per UTC day after 00:10 UTC."""
     def report(status, **kw):
@@ -221,6 +246,25 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
     budget = _f(state.get('budget_usd'))
     orders_sent = []
 
+    # Loss limit reached while an order is still unsettled: never wait for it.
+    # Cancel unsettled BUY orders and stop fallback buys. Sells are untouched and
+    # no new sell is sent here, so a double sale or a short is impossible; the
+    # normal hard stop below runs as soon as the orders have settled.
+    over_limit = budget > 0 and pnl < -KILL_LOSS_PCT * budget
+    unsettled = [r for r in (state.get('orders') or {}).values() if not r.get('accounted')]
+    if over_limit and unsettled and not state.get('killed'):
+        state['kill_requested'] = True
+        for rec in unsettled:
+            if rec.get('side') == 'buy' and rec.get('order_id') and not rec.get('cancel_sent'):
+                try:
+                    api.cancel_order(rec['order_id'])
+                    rec['cancel_sent'] = True
+                    rec['kill_cancel'] = True
+                except Exception as exc:  # noqa: BLE001 - retried next tick
+                    rec['cancel_error'] = type(exc).__name__
+    elif state.get('kill_requested') and not unsettled and not over_limit:
+        state.pop('kill_requested', None)
+
     # Market fallback for limit orders that did not fill within the wait.
     for cid, rec in list((state.get('orders') or {}).items()):
         if not rec.get('fallback_due') or rec.get('fallback_sent'):
@@ -228,10 +272,12 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
         rec['fallback_sent'] = True
         s = rec['symbol']
         if rec['side'] == 'buy' and not state.get('killed') and trend_risk.control_allows_entries(root):
-            rest = _f(rec.get('notional')) - _f(rec.get('filled_notional'))
+            rest = _fallback_buy_amount(api, state, rec, positions, mine, root, over_limit)
             if rest >= MIN_NOTIONAL:
                 sent = _submit(api, state, s, 'buy', rec['day'], notional=rest, now=now, suffix='m')
                 orders_sent += [sent] if sent else []
+            else:
+                rec['fallback_blocked'] = True
         elif rec['side'] == 'sell' and positions.get(key(s)):
             sent = _submit(api, state, s, 'sell', rec['day'], qty=positions[key(s)].get('qty'),
                            now=now, suffix='m')

@@ -54,6 +54,28 @@ class DrawdownGuardTests(unittest.TestCase):
         self.assertEqual(dg.buy_blocked(self.d, T0 + 61), (False, ""))
         self.assertEqual(dg.load(self.d)["peak"], 80000)
 
+    def test_stale_flow_after_withdrawal_fails_safe(self):
+        # The flow figure can be up to a minute old. A withdrawal it has not seen yet may
+        # trip the stop: that only blocks buys (needs owner resume), it never allows extra buys.
+        dg.observe(self.d, 100000, flows(0), T0)
+        dg.observe(self.d, 80000, flows(0), T0 + 30)
+        self.assertEqual(dg.buy_blocked(self.d, T0 + 31), (True, "HALTED"))
+
+    def test_stale_flow_after_deposit_still_sees_real_loss(self):
+        dg.observe(self.d, 100000, flows(0), T0)
+        dg.observe(self.d, 120000, flows(0), T0 + 30)  # deposit not yet in the flow figure
+        self.assertEqual(dg.buy_blocked(self.d, T0 + 31), (False, ""))
+        dg.observe(self.d, 113000, flows(0), T0 + 90)  # real loss of more than 5 % afterwards
+        self.assertEqual(dg.buy_blocked(self.d, T0 + 91), (True, "HALTED"))
+
+    def test_unreadable_flow_blocks_buys_without_latch(self):
+        def broken(since):
+            raise RuntimeError("down")
+        dg.observe(self.d, 100000, flows(0), T0)
+        dg.observe(self.d, 99000, broken, T0 + 30)
+        self.assertEqual(dg.buy_blocked(self.d, T0 + 31), (True, "UNVERIFIED"))
+        self.assertFalse(dg.load(self.d).get("halted"))
+
     def test_real_loss_after_withdrawal_still_latches(self):
         dg.observe(self.d, 100000, flows(0), T0)
         dg.observe(self.d, 70000, flows(-20000), T0 + 60)  # 20k out, then 10k real loss (-12.5 %)
