@@ -34,6 +34,12 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(r["rest"], 0.25)
         self.assertEqual(r["sum_deler"] + r["rest"], r["endring_uten_innskudd"])
 
+    def test_opening_deposit_ignored(self):
+        rows = {"c0": al.slim({"id": "c0", "activity_type": "CSD", "net_amount": "100000", "date": "2026-02-13"})}
+        r = al.reconcile(rows, start_equity=100000, equity_now=100010, positions=[], start_day="2026-02-13")
+        self.assertEqual(r["annet"]["innskudd_netto"], 0.0)
+        self.assertEqual(r["rest"], 10.0)
+
     def test_no_secrets_stored(self):
         text = str([al.slim(r) for r in ROWS])
         for bad in ("PA999", "SECRET", "account_number", "order_id"):
