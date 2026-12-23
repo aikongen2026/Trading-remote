@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import threading
+import feature_flags
 import time
 import traceback
 from pathlib import Path
@@ -392,7 +393,8 @@ def research_worker():
     app.extensions['paper_research_backfill'] = backfill
     while not STOP_EVENT.wait(30):
         try:
-            app.extensions['paper_research_tick']()
+            if feature_flags.enabled(trading_bot.CONTROL_PATH, 'research_worker_enabled'):
+                app.extensions['paper_research_tick']()
         except Exception as exc:
             print('PAPER_RESEARCH_SCHEDULER ' + type(exc).__name__, flush=True)
         if STOP_EVENT.wait(270):
@@ -437,7 +439,10 @@ def ai_training_scheduler():
                 from v7_history_recovery import fetch_alpaca_window
                 try:
                     from v7_forward_shadow import tick as shadow_tick
-                    shadow=shadow_tick(trading_bot.STATE_DIR,paper=True)
+                    if feature_flags.enabled(trading_bot.CONTROL_PATH,'v7_shadow_enabled'):
+                        shadow=shadow_tick(trading_bot.STATE_DIR,paper=True)
+                    else:
+                        shadow={'state':'PAUSED_BY_FLAG'}
                     print('TRADING_V7_FORWARD_SHADOW '+json.dumps(shadow,sort_keys=True),flush=True)
                 except Exception as exc:
                     print('TRADING_V7_FORWARD_SHADOW_ERROR '+type(exc).__name__,flush=True)
@@ -542,6 +547,13 @@ def ai_training_scheduler():
                         fee_summary_at=time.monotonic()
                 except Exception as exc:
                     print('STATUS_SNAPSHOT_ERROR '+type(exc).__name__,flush=True)
+                if not feature_flags.enabled(trading_bot.CONTROL_PATH,'ai_training_enabled'):
+                    if last_reported!='PAUSED_BY_FLAG':
+                        print('TRADING_AI_V6_TRAINING {"state": "PAUSED_BY_FLAG"}',flush=True)
+                    last_reported='PAUSED_BY_FLAG'
+                    if STOP_EVENT.wait(285):
+                        return
+                    continue
                 event=tick(trading_bot.STATE_DIR,history_fetch=lambda feed,symbol,at,n:
                     fetch_alpaca_window(cfg,feed,symbol,at,n))
                 signature=(event.get('state'),event.get('model_id'),event.get('next_due_epoch'),
@@ -563,6 +575,10 @@ def half_hour_ai_trial():
             cfg=trading_bot.load_cfg()
             if cfg.paper is not True or cfg.trading_base.rstrip('/')!='https://paper-api.alpaca.markets':
                 return
+            if not feature_flags.enabled(trading_bot.CONTROL_PATH,'ai_pilot_trial_enabled'):
+                if STOP_EVENT.wait(285):
+                    return
+                continue
             event=tick(trading_bot.STATE_DIR)
             if event['state'] in ('ALREADY_FINISHED','EXPIRED'):
                 return

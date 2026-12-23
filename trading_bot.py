@@ -249,6 +249,11 @@ DEFAULT_CONTROL: Dict[str, Any] = {
     "dynamic_universe_enabled": True,
     "dynamic_universe_top_n": 18,
     "market_discovery_enabled": True,
+    # Data-only background parts (read by feature_flags.py); ON by default. Never read by trading code.
+    "ai_training_enabled": True,
+    "v7_shadow_enabled": True,
+    "research_worker_enabled": True,
+    "ai_pilot_trial_enabled": True,
     "sector_confirmation_enabled": True,
     "champion_challenger_enabled": True,
     "shadow_log_interval_sec": 60,
