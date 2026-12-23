@@ -320,7 +320,8 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
             blocked += lost
             candidates = [s for s in candidates if s not in lost]
             state['owned'] = [s for s in state['owned'] if s not in lost]
-        held_value = sum(_f(mine[key(s)].get('market_value')) for s in held_before - set(exits))
+        # Never spend a planned exit. Keep exposure until a reconciled snapshot.
+        held_value = trend_risk.reserved_value(mine, positions_after if candidates else positions)
         room = TOTAL_PCT * equity - held_value - _experiment_value(root)  # experiment sleeve counts in the 20 %
         per = min(PER_SYMBOL_PCT * equity, TOTAL_PCT * equity / max(1, len(held)))
         for s in candidates:

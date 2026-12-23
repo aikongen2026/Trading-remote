@@ -72,7 +72,9 @@ class DrawdownGuardTests(unittest.TestCase):
         dg.observe(self.d, 90000, bad, T0 + 60)
         self.assertEqual(dg.buy_blocked(self.d, T0 + 61), (True, "UNVERIFIED"))
         self.assertFalse(dg.load(self.d)["halted"])
-        dg.observe(self.d, 99000, bad, T0 + 120)  # value recovers: unknown state clears
+        dg.observe(self.d, 99000, bad, T0 + 120)
+        self.assertEqual(dg.buy_blocked(self.d, T0 + 120), (True, "UNVERIFIED"))
+        dg.observe(self.d, 99000, flows(0), T0 + 121)
         self.assertEqual(dg.buy_blocked(self.d, T0 + 121), (False, ""))
 
     def test_stale_value_blocks_buys_without_latch(self):

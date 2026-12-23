@@ -28,6 +28,20 @@ LIMITS = {
 }
 MIN_NOTIONAL = 10.0
 
+
+def reserved_value(mine, refreshed):
+    """Conservative across both snapshots; a partial fill cannot create room early."""
+    total = 0.0
+    for symbol, original in mine.items():
+        try:
+            values = [float(p['market_value']) for p in (original, refreshed.get(symbol, original))]
+        except (TypeError, ValueError, KeyError, OverflowError):
+            return math.inf
+        if not all(math.isfinite(v) and v > 0 for v in values):
+            return math.inf
+        total += max(values)
+    return total
+
 # Backtest 2017-2026 (docs/TREND_VOLATILITET_AKSJER_2026-12-18.md): only makes new stock/ETF
 # entries smaller, never larger than the approved caps above.
 STOCK_VOL_REF = 0.20      # annualised SPY 20-day volatility above this shrinks new entries

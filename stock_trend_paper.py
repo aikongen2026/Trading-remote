@@ -392,7 +392,8 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
             blocked += lost
             candidates = [s for s in candidates if s not in lost]
             state['owned'] = [s for s in state['owned'] if s not in lost]
-        held_value = sum(_f(mine[key(s)].get('market_value')) for s in held_before - set(exits))
+        # Never spend a planned exit. Keep exposure until a reconciled snapshot.
+        held_value = trend_risk.reserved_value(mine, positions_after if candidates else positions)
         left = trend_risk.room(equity, held_value, KIND)
         per = trend_risk.slot_notional(equity, len(held), KIND) * trend_risk.vol_scale(closes.get(REGIME))
         for s in candidates:
