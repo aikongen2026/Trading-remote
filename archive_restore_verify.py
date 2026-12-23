@@ -16,7 +16,10 @@ import zipfile
 REQUIRED={'learning_v3.sqlite','runtime_audit.sqlite','broker_history.sqlite','alpaca_edge_v49.sqlite'}
 OPTIONAL={'market_discovery.sqlite','research_archive.sqlite'}
 SUPPLEMENTAL={'trading_ai_models_v6.json','trading_ai_prospective.json',
-              'trading_ai_supervisor.json','paper_research_results.json'}
+              'trading_ai_supervisor.json','paper_research_results.json',
+              'drawdown_guard.json','stock_trend_paper.json','crypto_trend_paper.json',
+              'crypto_experiment_paper.json','trend_shadow.json',
+              'trade_plans_v4.json','execution_state_v4_2.json'}
 MAX_DB=2*1024**3
 # Same narrow raw-member contract as the extended encrypted exporter.
 MAX_EXTENDED_LEARNING_DB_BYTES=5*1024**3
