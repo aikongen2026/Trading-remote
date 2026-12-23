@@ -153,6 +153,25 @@ class RelayTests(unittest.TestCase):
                         self.assertNotIn('trading_ai_prospective.json',z.namelist())
                         self.assertEqual(z.read('trading_ai_models_v6.json'),b'{"models":4}')
                 finally:stream.close()
+    def test_extended_archive_includes_bot_state_files(self):
+        import sqlite3,zipfile
+        from local_backup_export import make_archive,EVIDENCE_FILES
+        from archive_restore_verify import verify_evidence_zip
+        names=('drawdown_guard.json','stock_trend_paper.json','crypto_trend_paper.json')
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            for n in EVIDENCE_FILES:
+                with sqlite3.connect(root/n) as db: db.execute('CREATE TABLE data(x INTEGER)')
+            for n in names:(root/n).write_text('{"peak":1000.0}')
+            with patch.dict('os.environ',{'ALPACA_PAPER':'true'}):
+                stream,_,manifest=make_archive(root,extended=True)
+                try:
+                    self.assertTrue(manifest['exact_logical_restore'])
+                    with zipfile.ZipFile(stream) as z:
+                        for n in names:self.assertEqual(z.read(n),b'{"peak":1000.0}')
+                    out=Path(d)/'e.zip';stream.seek(0);out.write_bytes(stream.read())
+                    self.assertEqual(verify_evidence_zip(out)['supplemental_count'],3)
+                finally:stream.close()
     def test_profile_isolation(self):
         m=BackupJobManager()
         m.job={'profile':'encrypted','phase':'ready','handle':io.BytesIO(b'private'),'completed_monotonic':__import__('time').monotonic()}

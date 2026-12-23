@@ -11,7 +11,12 @@ from pathlib import Path
 from archive_safety import candidate_match,verify_no_credentials
 
 FIXED=('trading_ai_models_v6.json','trading_ai_prospective.json',
-       'trading_ai_supervisor.json','paper_research_results.json')
+       'trading_ai_supervisor.json','paper_research_results.json',
+       # Small bot state needed to rebuild a restored bot: 5 % buy halt + peak,
+       # trend positions/peaks, shadow/experiment state, execution plans.
+       'drawdown_guard.json','stock_trend_paper.json','crypto_trend_paper.json',
+       'crypto_experiment_paper.json','trend_shadow.json',
+       'trade_plans_v4.json','execution_state_v4_2.json')
 MAX_TOTAL=128*1024*1024
 
 def supplemental_candidates(root):
