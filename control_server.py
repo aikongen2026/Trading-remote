@@ -125,7 +125,7 @@ def require_login():
     p = request.path
     # The SIM OAuth callback validates one-time state and a dedicated browser
     # cookie. Keep the dashboard session cookie Strict, including during OAuth.
-    public = p in {"/login", "/healthz", "/manifest.webmanifest", "/service-worker.js", "/saxo/oauth/callback", "/saxo/oauth/result", "/onedrive/oauth/callback", "/onedrive/oauth/result", "/api/onedrive/pair", "/api/google-drive/pair", "/api/kildestatus", "/api/kontroll", "/api/historikk"} or p.startswith("/static/")
+    public = p in {"/login", "/healthz", "/manifest.webmanifest", "/service-worker.js", "/saxo/oauth/callback", "/saxo/oauth/result", "/onedrive/oauth/callback", "/onedrive/oauth/result", "/api/onedrive/pair", "/api/google-drive/pair", "/api/kildestatus", "/api/kontroll", "/api/historikk", "/api/regnskap"} or p.startswith("/static/")
     from archive_relay import PATHS as archive_relay_paths
     if p in archive_relay_paths:
         # Exact routes authenticate GitHub OIDC themselves, never the dashboard.
@@ -3319,6 +3319,20 @@ def api_historikk():
         return trading_bot.AlpacaRest(trading_bot.load_cfg())
 
     resp = jsonify(alpaca_historikk.cached_build(make_api))
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/api/regnskap")
+def api_regnskap():
+    """Public, read-only account ledger: per-sleeve result after costs reconciled with account equity."""
+    import account_ledger
+
+    def make_api():
+        import trading_bot
+        return trading_bot.AlpacaRest(trading_bot.load_cfg())
+
+    resp = jsonify(account_ledger.cached_build(make_api, STATE_DIR))
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
