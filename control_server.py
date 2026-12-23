@@ -3193,10 +3193,10 @@ def api_control_post():
         "crypto_max_hold_sec","crypto_max_spread_bps","crypto_taker_fee_bps","crypto_min_net_edge_bps","crypto_entry_confirm_bars",
         "activity_profile","intelligence_enabled","intelligence_entry_score","intelligence_exit_score","paper_edge_research",
         "soft_exit_min_hold_sec","soft_exit_confirm_sec","entry_require_signal_reset","stock_entry_cutoff_min","stock_flatten_before_close_min","stock_loss_streak_window_sec","stock_loss_streak_count","stock_loss_streak_cooldown_sec","decision_log_interval_sec",
-        "adaptive_router_enabled","dynamic_universe_enabled","dynamic_universe_top_n","sector_confirmation_enabled","champion_challenger_enabled","shadow_log_interval_sec","market_discovery_enabled"
+        "adaptive_router_enabled","dynamic_universe_enabled","dynamic_universe_top_n","sector_confirmation_enabled","champion_challenger_enabled","shadow_log_interval_sec","market_discovery_enabled","ai_training_enabled","v7_shadow_enabled","research_worker_enabled","ai_pilot_trial_enabled"
     }
     enums = {'market_mode': {'auto','stocks','crypto'}, 'activity_profile': {'active','balanced'}, 'strategy_mode': {'scalp','hype','trend','cross'}, 'crypto_strategy_mode': {'scalp','trend','cross'}}
-    bools = {'paused','kill','armed','extended_hours','test_mode','intelligence_enabled','entry_require_signal_reset','adaptive_router_enabled','dynamic_universe_enabled','sector_confirmation_enabled','champion_challenger_enabled','paper_edge_research','market_discovery_enabled'}
+    bools = {'paused','kill','armed','extended_hours','test_mode','intelligence_enabled','entry_require_signal_reset','adaptive_router_enabled','dynamic_universe_enabled','sector_confirmation_enabled','champion_challenger_enabled','paper_edge_research','market_discovery_enabled','ai_training_enabled','v7_shadow_enabled','research_worker_enabled','ai_pilot_trial_enabled'}
     if set(patch)-allowed:
         return jsonify(ok=False,error='unknown_control'),400
     for key,value in patch.items():
