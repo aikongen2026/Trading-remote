@@ -360,6 +360,32 @@ class LateOrderRiskTests(Base):
         self.assertNotIn(self.cid_m(), [x[3] for x in self.api.submitted])
 
 
+class BlockedLoggingTests(Base):
+    def test_refused_entry_is_logged_with_reason_and_price(self):
+        self.control(armed=True, paused=True, kill=False)
+        self.tick('2026-12-14 00:15')
+        event = ct.read_state(self.root)['history'][-1]
+        self.assertEqual(event['blocked_detail'], [{'symbol': 'BTC/USD', 'why': 'KONTROLL_AV', 'close': 101.0}])
+
+    def test_logging_never_changes_orders(self):
+        self.tick('2026-12-14 00:15')
+        with_log = list(self.api.submitted)
+        self.setUp()
+        import trend_risk
+        orig = trend_risk.blocked_detail
+        trend_risk.blocked_detail = lambda *a, **k: []
+        try:
+            self.tick('2026-12-14 00:15')
+        finally:
+            trend_risk.blocked_detail = orig
+        self.assertEqual(with_log, self.api.submitted)
+        self.assertTrue(with_log)
+
+    def test_broken_closes_do_not_break_the_log(self):
+        import trend_risk
+        self.assertEqual(trend_risk.blocked_detail(['X'], {}, {'X': object()}), [])
+
+
 class OwnedReadTests(Base):
     def test_unreadable_file_keeps_last_known_set(self):
         self.tick('2026-12-14 00:15')

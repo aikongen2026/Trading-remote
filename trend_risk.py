@@ -76,6 +76,20 @@ def control_allows_entries(root):
     return control.get('armed') is True and not control.get('kill') and not control.get('paused')
 
 
+def blocked_detail(blocked, why, closes):
+    """Logging only: symbol, reason and last close for each refused entry (for later opportunity-cost
+    analysis). Never feeds back into any order decision."""
+    out = []
+    try:
+        for s in sorted(set(blocked)):
+            series = (closes or {}).get(s) or []
+            out.append({'symbol': s, 'why': (why or {}).get(s, 'UKJENT'),
+                        'close': round(_f(series[-1]), 6) if series else None})
+    except Exception:  # noqa: BLE001 - a log line must never break a trading tick
+        return []
+    return out
+
+
 def kill_hit(pnl, budget, kind):
     budget = _f(budget)
     return budget > 0 and _f(pnl) < -LIMITS[kind]['kill_loss'] * budget

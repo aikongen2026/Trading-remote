@@ -375,13 +375,16 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
             orders_sent.append(cid)
 
     blocked = []
+    why = {}  # logging only: reason per refused entry (never read by the order logic)
     allowed = trend_risk.control_allows_entries(root)
     if entries and not allowed:
         blocked = list(entries)
+        why = {s: 'KONTROLL_AV' for s in blocked}
     elif entries:
         others = _open_order_symbols(api)
         candidates = [s for s in entries if key(s) not in positions and key(s) not in others]
         blocked = [s for s in entries if s not in candidates]
+        why.update({s: 'ALLEREDE_EID_ELLER_ORDRE' for s in blocked})
         if candidates:
             state['owned'] = sorted(set(state['owned']) | set(candidates))
             write_state(root, state)  # the old engine sees the claim from here
@@ -390,6 +393,7 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
             others = _open_order_symbols(api)
             lost = [s for s in candidates if key(s) in positions_after or key(s) in others]
             blocked += lost
+            why.update({s: 'TAPT_CLAIM' for s in lost})
             candidates = [s for s in candidates if s not in lost]
             state['owned'] = [s for s in state['owned'] if s not in lost]
         # Never spend a planned exit. Keep exposure until a reconciled snapshot.
@@ -400,6 +404,7 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
             notional = min(per, left)
             if notional < trend_risk.MIN_NOTIONAL:
                 blocked.append(s)
+                why[s] = 'FOR_LITE_ROM'
                 state['owned'] = [x for x in state['owned'] if x != s]
                 continue
             cid = _submit(api, state, s, 'buy', week, notional=notional, now=now)
@@ -414,6 +419,7 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
            exits=exits, entries=[s for s in entries if s not in blocked],
            ranking=[[s, round(trend_rank.score(closes.get(s) or []) or 0.0, 4)] for s in trend_rank.rank(sorted(qualified(closes, regime_filter)[0]), closes)[:20]], regime_filter=regime_filter,
            blocked=sorted(set(blocked)),
+           blocked_detail=trend_risk.blocked_detail(blocked, why, closes),
            entries_allowed=allowed, equity=round(equity, 2), pnl=round(pnl, 2))
     write_state(root, state)
     return report('DECIDED', bar_day=day, week=week, regime=regime, owned=state['owned'],

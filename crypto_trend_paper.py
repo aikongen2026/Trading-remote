@@ -354,13 +354,16 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
             orders_sent.append(cid)
 
     blocked = []
+    why = {}  # logging only: reason per refused entry (never read by the order logic)
     allowed = trend_risk.control_allows_entries(root)
     if entries and not allowed:
         blocked = list(entries)
+        why = {s: 'KONTROLL_AV' for s in blocked}
     elif entries:
         others = _open_order_symbols(api)
         candidates = [s for s in entries if key(s) not in positions and key(s) not in others]
         blocked = [s for s in entries if s not in candidates]
+        why.update({s: 'ALLEREDE_EID_ELLER_ORDRE' for s in blocked})
         if candidates:
             state['owned'] = sorted(set(state['owned']) | set(candidates))
             write_state(root, state)  # the old engine sees the claim from here
@@ -369,6 +372,7 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
             others = _open_order_symbols(api)
             lost = [s for s in candidates if key(s) in positions_after or key(s) in others]
             blocked += lost
+            why.update({s: 'TAPT_CLAIM' for s in lost})
             candidates = [s for s in candidates if s not in lost]
             state['owned'] = [s for s in state['owned'] if s not in lost]
         # Never spend a planned exit. Keep exposure until a reconciled snapshot.
@@ -379,6 +383,7 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
             notional = min(per * trend_shadow.crypto_size_mult(closes, s), room)
             if notional < MIN_NOTIONAL:
                 blocked.append(s)
+                why[s] = 'FOR_LITE_ROM'
                 state['owned'] = [x for x in state['owned'] if x != s]
                 continue
             limit = passive.get(s, (None, None))[0]
@@ -391,6 +396,7 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
     state['decided_utc_day'] = today
     _event(state, event='DECISION', bar_day=yesterday, held=sorted(held), exits=exits,
            entries=[s for s in entries if s not in blocked], blocked=sorted(set(blocked)),
+           blocked_detail=trend_risk.blocked_detail(blocked, why, closes),
            equity=round(equity, 2), pnl=round(pnl, 2), market_distress=distress,
            distress_info=distress_info)
     write_state(root, state)
