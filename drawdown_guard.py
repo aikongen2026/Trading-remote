@@ -73,24 +73,21 @@ def observe(state_dir, equity: Any, flows_fn: Optional[Callable[[str], float]] =
         if st.get("halted"):
             _save(state_dir, st)
             return st
-        if eq > st["peak"]:
-            st.update(peak=round(eq, 2), peak_at=_iso(now), unverified=False)
-        elif eq <= st["peak"] * (1 - THRESHOLD):
-            try:
-                net = float(flows_fn(st["peak_at"])) if flows_fn else 0.0
-                if not math.isfinite(net):
-                    raise ValueError("flows")
-            except Exception:  # noqa: BLE001 - cannot tell a withdrawal from a loss: block, do not latch
-                st["unverified"] = True
-            else:
-                adjusted = st["peak"] + net
-                if adjusted > 0 and eq <= adjusted * (1 - THRESHOLD):
-                    st.update(halted=True, unverified=False, halted_at=_iso(now), halted_equity=round(eq, 2),
-                              halted_peak=round(adjusted, 2), halted_drop_pct=round((eq / adjusted - 1) * 100, 2))
-                else:  # the drop was a withdrawal: re-base the peak
-                    st.update(peak=round(max(adjusted, eq), 2), peak_at=_iso(now), unverified=False)
+        # A deposit can mask a breach even when raw equity sets a new high.
+        try:
+            net = float(flows_fn(st["peak_at"]))
+            adjusted = round(float(st["peak"]) + net, 2)
+            if not math.isfinite(adjusted) or adjusted <= 0:
+                raise ValueError("unverified peak")
+        except Exception:
+            st["unverified"] = True
         else:
             st["unverified"] = False
+            if net or eq > adjusted:
+                st.update(peak=max(adjusted, round(eq, 2)), peak_at=_iso(now))
+            if round(eq, 2) <= round(adjusted * (1 - THRESHOLD), 2):
+                st.update(halted=True, halted_at=_iso(now), halted_equity=round(eq, 2),
+                          halted_peak=adjusted, halted_drop_pct=round((eq / adjusted - 1) * 100, 2))
         _save(state_dir, st)
         return st
 
@@ -102,7 +99,7 @@ def buy_blocked(state_dir, now: Optional[float] = None) -> Tuple[bool, str]:
         return True, "NO_DATA"
     if st.get("halted"):
         return True, "HALTED"
-    if st.get("unverified"):
+    if st.get("unverified") or st.get("last_error"):
         return True, "UNVERIFIED"
     if now - float(st.get("last_check") or 0) > STALE_SEC:
         return True, "STALE"
@@ -119,7 +116,7 @@ def resume(state_dir, equity: Any, now: Optional[float] = None) -> Dict[str, Any
         st = load(state_dir)
         st.update(halted=False, unverified=False, peak=round(eq, 2), peak_at=_iso(now), last_equity=round(eq, 2),
                   last_check=now, last_check_iso=_iso(now), resumed_at=_iso(now))
-        for k in ("halted_at", "halted_equity", "halted_peak", "halted_drop_pct"):
+        for k in ("last_error", "last_error_at", "halted_at", "halted_equity", "halted_peak", "halted_drop_pct"):
             st.pop(k, None)
         _save(state_dir, st)
         return st

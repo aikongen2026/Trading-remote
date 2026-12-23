@@ -720,10 +720,53 @@ class AlpacaRest:
         try:  # 5 % buy-stop watch; never allowed to break the account read
             import drawdown_guard
             if isinstance(acct, dict):
-                drawdown_guard.observe(STATE_DIR, acct.get("equity"), self.cash_flows_since)
+                drawdown_guard.observe(STATE_DIR, acct.get("equity"), self._flows_cached)
+                if "last_equity" in acct:
+                    acct["day_flow_verified"] = False
+                    acct["day_net_flow_usd"] = self._flows_cached(self._previous_close())
+                    acct["day_flow_verified"] = True
         except Exception:  # noqa: BLE001
             pass
         return acct
+
+    def _flows_cached(self, since_iso: str) -> float:
+        """cash_flows_since, at most once a minute per start time (protects the broker rate limit).
+        A failed read is also kept for the minute and raised again: callers fail closed."""
+        cache = self.__dict__.setdefault("_flow_cache", {})
+        now = time.time()
+        hit = cache.get(since_iso)
+        if hit and now - hit[0] < 60:
+            if isinstance(hit[1], Exception):
+                raise hit[1]
+            return hit[1]
+        try:
+            value = self.cash_flows_since(since_iso)
+        except Exception as e:  # noqa: BLE001
+            cache[since_iso] = (now, e)
+            raise
+        if len(cache) > 8:
+            cache.clear()
+        cache[since_iso] = (now, value)
+        return value
+
+    def _previous_close(self) -> str:
+        """Use previous exchange session, not midnight; respect holidays and early closes."""
+        today = eastern_now().date()
+        cached = getattr(self, "_close_cache", None)
+        if cached and cached[0] == today:
+            return cached[1]
+        rows = self._req("GET", f"{self.cfg.trading_base}/v2/calendar", params={
+            "start": (today - timedelta(days=15)).isoformat(),
+            "end": (today - timedelta(days=1)).isoformat()})
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("calendar unavailable")
+        row = max(rows, key=lambda r: r["date"])
+        close = datetime.fromisoformat(row["date"] + "T" + row["close"])
+        if close.date() >= today or close.date() < today - timedelta(days=15):
+            raise ValueError("calendar date")
+        iso = close.replace(tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._close_cache = (today, iso)
+        return iso
 
     def cash_flows_since(self, since_iso: str) -> float:
         """Net deposits minus withdrawals (USD) since a time; raises when unreadable."""
@@ -731,10 +774,15 @@ class AlpacaRest:
         for kind, sign in (("CSD", 1.0), ("CSW", -1.0)):
             rows = self._req("GET", f"{self.cfg.trading_base}/v2/account/activities",
                              params={"activity_types": kind, "after": since_iso, "direction": "desc", "page_size": 100})
-            if not isinstance(rows, list):
-                raise ValueError("activities")
+            if not isinstance(rows, list) or len(rows) >= 100:
+                raise ValueError("activities incomplete")
             for r in rows:
-                total += sign * abs(float(r.get("net_amount") or 0))
+                if not isinstance(r, dict) or r.get("net_amount") is None:
+                    raise ValueError("activity amount missing")
+                amount = float(r["net_amount"])
+                if not math.isfinite(amount):
+                    raise ValueError("invalid amount")
+                total += sign * abs(amount)
         return total
 
     def _buy_guard(self) -> None:
@@ -1376,7 +1424,7 @@ def calc_day_pnl_usd(acct: Dict[str, Any]) -> float:
     try:
         eq = float(acct.get("equity", 0) or 0)
         le = float(acct.get("last_equity", 0) or 0)
-        return eq - le
+        return eq - le - float(acct.get("day_net_flow_usd", 0))
     except Exception:
         return 0.0
 
@@ -1397,8 +1445,9 @@ def summarize_profit_windows(history: Dict[str, Any], acct: Dict[str, Any]) -> D
     today_pct = (today_usd / last_equity * 100.0) if last_equity > 0 else None
 
     result: Dict[str, Any] = {
-        "today_usd": round(today_usd, 2),
-        "today_pct": round(today_pct, 3) if today_pct is not None else None,
+        "today_usd": round(today_usd, 2) if acct.get("day_flow_verified", True) else None,
+        "today_pct": round(today_pct, 3) if today_pct is not None and acct.get("day_flow_verified", True) else None,
+        "day_flow_verified": acct.get("day_flow_verified"),
         "days3_usd": None, "days3_pct": None,
         "days7_usd": None, "days7_pct": None,
         "includes_open_positions": True,
@@ -2349,7 +2398,9 @@ def main() -> None:
                 except Exception as e:
                     notes.append(f"Intelligence refresh feilet: {e}")
 
-            risk_blocked = False
+            risk_blocked = bool(acct and acct.get("day_flow_verified") is False)
+            if risk_blocked:
+                notes.append("Daily cash flows unavailable; daily risk check unverified")
             effective_daily_loss_limit = abs(daily_loss_limit_usd) if daily_loss_limit_usd > 0 else 0.0
             if effective_daily_loss_limit <= 0 and daily_loss_limit_pct > 0 and acct:
                 try:
