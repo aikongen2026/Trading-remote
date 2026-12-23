@@ -328,6 +328,24 @@ class LateOrderRiskTests(Base):
         self.tick('2026-12-14 01:25')
         self.assertNotIn(self.cid_m(), [x[3] for x in self.api.submitted])
 
+    def test_two_fallback_buys_share_one_risk_budget(self):
+        self.tick('2026-12-14 00:15')  # decide once (BTC); then build the situation by hand
+        state = ct.read_state(self.root)
+        state['orders'] = {}
+        state['owned'] = ['BTC/USD', 'ETH/USD', 'SOL/USD']
+        for sym in ('BTC/USD', 'ETH/USD'):
+            cid = 'tbp-ctrend-' + sym.replace('/', '').lower() + '-20261213-b'
+            state['orders'][cid] = {'symbol': sym, 'side': 'buy', 'day': '2026-12-13', 'accounted': False,
+                                    'kind': 'limit', 'notional': 7000.0, 'submitted_at': epoch('2026-12-14 00:15')}
+            self.api.orders[cid] = {'id': cid, 'status': 'canceled', 'filled_qty': '0', 'filled_avg_price': None}
+        ct.write_state(self.root, state)
+        self.api.pos = {'SOLUSD': {'qty': '1', 'market_value': '13000'}}  # room left: 20 000 - 13 000
+        self.api.submitted.clear()
+        self.tick('2026-12-14 01:25')
+        market = [x for x in self.api.submitted if x[3].endswith('bm')]
+        self.assertEqual(len(market), 1)
+        self.assertLessEqual(sum(x[2] for x in market), 7000.0 + 1e-6)
+
     def cid_m(self):
         return 'tbp-ctrend-btcusd-20261213-bm'
 

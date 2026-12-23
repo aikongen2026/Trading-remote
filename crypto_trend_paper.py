@@ -201,7 +201,7 @@ def _event(state, **row):
     state['history'] = hist + [dict(row, at=datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ'))]
 
 
-def _fallback_buy_amount(api, state, rec, positions, mine, root, over_limit):
+def _fallback_buy_amount(api, state, rec, positions, mine, root, over_limit, committed=0.0):
     """Dollar amount a late market-buy fallback may still spend, re-checking every limit.
 
     Never more than the unfilled rest of the original order. Zero (fail closed)
@@ -218,7 +218,10 @@ def _fallback_buy_amount(api, state, rec, positions, mine, root, over_limit):
     if equity <= 0:
         return 0.0
     same = _f((positions.get(key(rec['symbol'])) or {}).get('market_value'))
-    held = sum(_f(p.get('market_value')) for p in mine.values())
+    held = sum(_f(p.get('market_value')) for p in mine.values()) + committed
+    # Other buys still resting could fill at any time: they use the same budget.
+    held += sum(_f(r.get('notional')) for c, r in (state.get('orders') or {}).items()
+                if r.get('side') == 'buy' and not r.get('accounted') and r is not rec)
     coin_room = PER_SYMBOL_PCT * equity - same
     total_room = TOTAL_PCT * equity - held - _experiment_value(root)
     return max(0.0, min(rest, coin_room, total_room))
@@ -266,14 +269,16 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
         state.pop('kill_requested', None)
 
     # Market fallback for limit orders that did not fill within the wait.
+    committed = 0.0  # fallback buys sent in this pass share one risk budget
     for cid, rec in list((state.get('orders') or {}).items()):
         if not rec.get('fallback_due') or rec.get('fallback_sent'):
             continue
         rec['fallback_sent'] = True
         s = rec['symbol']
         if rec['side'] == 'buy' and not state.get('killed') and trend_risk.control_allows_entries(root):
-            rest = _fallback_buy_amount(api, state, rec, positions, mine, root, over_limit)
+            rest = _fallback_buy_amount(api, state, rec, positions, mine, root, over_limit, committed)
             if rest >= MIN_NOTIONAL:
+                committed += rest
                 sent = _submit(api, state, s, 'buy', rec['day'], notional=rest, now=now, suffix='m')
                 orders_sent += [sent] if sent else []
             else:
