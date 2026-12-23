@@ -108,7 +108,8 @@ def _r(x: float) -> float:
 
 
 def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_now: float,
-              positions: List[Dict[str, Any]]) -> Dict[str, Any]:
+              positions: List[Dict[str, Any]], start_day: str = "") -> Dict[str, Any]:
+    """Deposits dated on or before start_day are the opening balance already inside start_equity."""
     acts = sorted(rows.values(), key=_when)
     lots: Dict[str, deque] = defaultdict(deque)
     S = {n: dict(realisert=0.0, urealisert=0.0, gebyr=0.0, utbytte=0.0, handler_kjop=0, handler_salg=0,
@@ -165,6 +166,8 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
                         lots[key].popleft()
                 S["krypto"]["gebyr"] -= cost if cost else -q * p
         elif t in ("CSD", "CSR", "JNLC"):
+            if start_day and str(a.get("date") or _when(a))[:10] <= start_day:
+                continue
             other["innskudd_netto"] += net
         elif t == "CSW":
             other["innskudd_netto"] += -abs(net)
@@ -219,7 +222,8 @@ def build(api: Any, state_dir: Any, now: Optional[float] = None) -> Dict[str, An
         equity_now = float(api._req("GET", f"{base}/v2/account").get("equity"))
         pos = api._req("GET", f"{base}/v2/positions")
         out["avstemming"] = reconcile(data["rows"], start_equity=start, equity_now=equity_now,
-                                      positions=[p for p in pos if isinstance(p, dict)])
+                                      positions=[p for p in pos if isinstance(p, dict)],
+                                      start_day=series[0][0] if series else "")
         out["fra_dag"] = series[0][0] if series else None
     except Exception as exc:
         out["ok"] = False
