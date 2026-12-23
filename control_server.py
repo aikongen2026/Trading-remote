@@ -3220,7 +3220,7 @@ def api_control_post():
 @app.get("/api/status")
 def api_status():
     st = safe_read_json(STATUS_PATH, {})
-    defaults = {"version":BOT_VERSION,"paper":True,"auth_ok":None,"engine_state":"STARTING","armed":False,"paused":True,"kill":False,"extended_hours":False,"auto_extended":False,"market_mode":"auto","stock_session":"CLOSED","crypto_24_7":True,"test_mode":False,"strategy_mode":"scalp","last_update":"","day_pnl_usd":0,"profit_summary":{"today_usd":0,"today_pct":0,"days3_usd":None,"days3_pct":None,"days7_usd":None,"days7_pct":None},"execution_guard":{"enabled":True,"active_exits":0,"blocked_entries":0,"reconcile_required":0},"adaptive_edge":{"enabled":True,"router":True,"active_symbols":0,"total_symbols":0},"market_data":{"stock_feed":"iex"},"notes":"","symbols":{},"orders":[]}
+    defaults = {"version":BOT_VERSION,"paper":True,"auth_ok":None,"engine_state":"STARTING","armed":False,"paused":True,"kill":False,"extended_hours":False,"auto_extended":False,"market_mode":"auto","stock_session":"CLOSED","crypto_24_7":True,"test_mode":False,"strategy_mode":"scalp","last_update":"","day_pnl_usd":None,"profit_summary":{"today_usd":None,"today_pct":None,"days3_usd":None,"days3_pct":None,"days7_usd":None,"days7_pct":None},"execution_guard":{"enabled":True,"active_exits":0,"blocked_entries":0,"reconcile_required":0},"adaptive_edge":{"enabled":True,"router":True,"active_symbols":0,"total_symbols":0},"market_data":{"stock_feed":"iex"},"notes":"","symbols":{},"orders":[]}
     if isinstance(st, dict): defaults.update(st)
     try:
         import drawdown_guard
