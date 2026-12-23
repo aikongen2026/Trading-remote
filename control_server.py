@@ -2536,7 +2536,7 @@ HTML = r"""\n<!doctype html>
     <div class="brand">
       <div class="brandMark">AI</div>
       <div class="brandCopy">
-        <div class="brandTitleRow"><h1>Trading Bot</h1><span class="revBadge">REV {{ bot_version }}</span><span id="headerRunChip" class="runChip off">TRADING PAUSET</span></div>
+        <div class="brandTitleRow"><h1>Trading Bot</h1><span class="revBadge">REV {{ bot_version }}</span><span id="headerRunChip" class="runChip off">LASTER STATUS …</span></div>
         <div class="sub desktopOnly">BUILD {{ build_id }} &nbsp;•&nbsp; AUTO 24/7 &nbsp;•&nbsp; PC + mobil</div>
         <div class="sub metaLine"><span class="metaDot" id="auditSummary">Kontrollerer historikk…</span></div>
       </div>
