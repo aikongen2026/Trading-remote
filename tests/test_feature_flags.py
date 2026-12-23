@@ -7,6 +7,7 @@ from pathlib import Path
 import feature_flags as ff
 
 ROOT = Path(__file__).resolve().parent.parent
+AFTER = ff._epoch("2026-12-27T00:00:00Z")
 
 
 class FeatureFlagTests(unittest.TestCase):
@@ -20,12 +21,20 @@ class FeatureFlagTests(unittest.TestCase):
     def test_default_on(self):
         for content in (None, "not json", "[]", "{}", json.dumps({"ai_training_enabled": "no"})):
             for name in ff.DATA_FLAGS:
-                self.assertTrue(ff.enabled(self._ctl(content), name), (content, name))
+                self.assertTrue(ff.enabled(self._ctl(content), name, now=AFTER), (content, name))
 
     def test_off_only_for_false_and_per_flag(self):
         p = self._ctl(json.dumps({"ai_training_enabled": False}))
-        self.assertFalse(ff.enabled(p, "ai_training_enabled"))
-        self.assertTrue(ff.enabled(p, "v7_shadow_enabled"))
+        self.assertFalse(ff.enabled(p, "ai_training_enabled", now=AFTER))
+        self.assertTrue(ff.enabled(p, "v7_shadow_enabled", now=AFTER))
+
+    def test_timed_pause_only_three_data_parts_and_expires(self):
+        p = self._ctl("{}")
+        before = ff._epoch("2026-12-24T00:00:00Z")
+        for name in ("ai_training_enabled", "v7_shadow_enabled", "ai_pilot_trial_enabled"):
+            self.assertFalse(ff.enabled(p, name, now=before), name)
+            self.assertTrue(ff.enabled(p, name, now=AFTER), name)
+        self.assertTrue(ff.enabled(p, "research_worker_enabled", now=before))
 
     def test_trading_code_does_not_read_flags(self):
         for f in ("stock_trend_paper.py", "crypto_trend_paper.py", "crypto_experiment_paper.py",

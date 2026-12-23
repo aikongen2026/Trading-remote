@@ -6,12 +6,28 @@ flags. A missing, unreadable or non-boolean value means ON (nothing changes by a
 from __future__ import annotations
 
 import json
+import time
+from datetime import datetime, timezone
 from typing import Any, Dict
 
 DATA_FLAGS = ("ai_training_enabled", "v7_shadow_enabled", "research_worker_enabled", "ai_pilot_trial_enabled")
+# Owner-approved 3-day pause (card 23.12.2026): data-only parts, resumes by itself at the end time.
+# Revert this block (or let it expire) to switch back on. Trading code never reads this.
+PAUSED_UNTIL = {
+    "ai_training_enabled": "2026-12-26T08:30:00Z",
+    "v7_shadow_enabled": "2026-12-26T08:30:00Z",
+    "ai_pilot_trial_enabled": "2026-12-26T08:30:00Z",
+}
 
 
-def enabled(control_path: Any, name: str) -> bool:
+def _epoch(text: str) -> float:
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+
+
+def enabled(control_path: Any, name: str, now: Any = None) -> bool:
+    until = PAUSED_UNTIL.get(name)
+    if until and (time.time() if now is None else now) < _epoch(until):
+        return False
     try:
         with open(control_path, encoding="utf-8") as fh:
             data: Dict[str, Any] = json.load(fh)
