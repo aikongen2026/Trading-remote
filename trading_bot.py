@@ -3948,7 +3948,7 @@ def main() -> None:
                 notes.append(
                     f"Render usage guard {render_usage_policy}"
                     + (f" ({float(_pct):.1f}%)" if isinstance(_pct, (int, float)) else "")
-                    + (" - new entries blocked" if usage_entry_blocked else "")
+                    + (" - gamle motorens nye kjøp blokkert (trendmotorene er ikke berørt)" if usage_entry_blocked else "")
                 )
 
             # Compact blocker telemetry: makes it obvious why positive signals do not trade.
