@@ -116,6 +116,15 @@ class MarketContextTests(unittest.TestCase):
             self.assertEqual(self.engine._crypto_market_context(NOW)['market']['BTCUSD']['quote_source'],'STREAM')
             self.assertFalse(self.engine._crypto_market_context(NOW+timedelta(seconds=31))['market']['BTCUSD']['fresh'])
 
+    def test_quiet_coin_keeps_coverage_healthy_but_not_fresh(self):
+        with patch('intelligence_engine.utc_now',return_value=NOW):
+            result=self.engine.refresh_crypto_context(lambda s,n:[],quotes={
+                'BTC/USD':{'bp':102,'ap':103,'t':iso(NOW-timedelta(seconds=90))}})
+        row=result['market']['BTCUSD']
+        self.assertFalse(row['fresh'])      # trading-side 30 s gate unchanged
+        self.assertTrue(row['recent'])
+        self.assertEqual((result['fresh_quotes'],result['recent_quotes']),(0,1))
+
     def test_calendar_retains_future_dates_after_old_rows(self):
         old=[{'at':iso(NOW-timedelta(days=i+2)),'name':str(i),'source':'BLS'} for i in range(40)]
         upcoming=[{'at':'2026-12-07','name':'date only','source':'FOMC'},
