@@ -21,6 +21,16 @@ ROWS = [fill(1, "AAA", "buy", 10, 10, "2026-03-01T10:00:00Z"),
 
 
 class LedgerTests(unittest.TestCase):
+    def test_biggest_trades(self):
+        rows = {r["id"]: al.slim(r) for r in ROWS}
+        r = al.reconcile(rows, start_equity=100000, equity_now=100000, positions=[])
+        a = r["storste_handler"]["aksje"]
+        self.assertEqual(a["storste_gevinster"][0]["symbol"], "AAA")
+        self.assertEqual(a["storste_gevinster"][0]["hold_dager"], 1.0)
+        self.assertEqual(a["topp5_sum"], 10.0)
+        self.assertEqual(a["netto_uten_topp5"], 0.0)
+        self.assertNotIn("order_id", str(r))
+
     def test_identity_and_sleeves(self):
         rows = {r["id"]: al.slim(r) for r in ROWS}
         pos = [{"symbol": "BBB", "unrealized_pl": "4"}]

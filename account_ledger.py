@@ -117,6 +117,49 @@ def _r(x: float) -> float:
     return round(x, 2)
 
 
+def _days(a: str, b: str) -> float:
+    try:
+        return max(0.0, (datetime.fromisoformat(b) - datetime.fromisoformat(a)).days)
+    except ValueError:
+        return 0.0
+
+
+def concentration(closed: List[Dict[str, Any]], top: int = 10) -> Dict[str, Any]:
+    """Read-only aggregate of closed trades: how much of the result the biggest trades carry."""
+    out: Dict[str, Any] = {}
+    for dl in ("aksje", "krypto"):
+        rows = sorted((c for c in closed if c["del_"] == dl), key=lambda c: -c["pl"])
+        if not rows:
+            continue
+        gross = sum(c["pl"] for c in rows if c["pl"] > 0)
+        net = sum(c["pl"] for c in rows)
+        fmt = lambda c: dict(symbol=c["symbol"], solgt=c["solgt"], hold_dager=c["hold_dager"],
+                             pl=_r(c["pl"]), pl_pst=round(c["pl_pst"], 1))
+        month: Dict[str, float] = defaultdict(float)
+        sym: Dict[str, float] = defaultdict(float)
+        hold = {"0": [0, 0.0], "1-2": [0, 0.0], "3-9": [0, 0.0], "10+": [0, 0.0]}
+        for c in rows:
+            month[c["solgt"][:7]] += c["pl"]
+            sym[c["symbol"]] += c["pl"]
+            h = c["hold_dager"]
+            k = "0" if h < 1 else "1-2" if h < 3 else "3-9" if h < 10 else "10+"
+            hold[k][0] += 1
+            hold[k][1] += c["pl"]
+        out[dl] = {
+            "antall_lukkede": len(rows), "netto_realisert": _r(net), "sum_gevinster": _r(gross),
+            "storste_gevinster": [fmt(c) for c in rows[:top]],
+            "storste_tap": [fmt(c) for c in rows[-5:][::-1]],
+            "topp5_sum": _r(sum(c["pl"] for c in rows[:5])), "topp10_sum": _r(sum(c["pl"] for c in rows[:10])),
+            "netto_uten_topp5": _r(net - sum(c["pl"] for c in rows[:5])),
+            "netto_uten_topp10": _r(net - sum(c["pl"] for c in rows[:10])),
+            "per_maaned": {k: _r(v) for k, v in sorted(month.items())},
+            "per_symbol_topp": dict(sorted(((k, _r(v)) for k, v in sym.items()), key=lambda kv: -kv[1])[:10]),
+            "per_symbol_bunn": dict(sorted(((k, _r(v)) for k, v in sym.items()), key=lambda kv: kv[1])[:5]),
+            "per_holdetid": {k: {"antall": v[0], "pl": _r(v[1])} for k, v in hold.items()},
+        }
+    return out
+
+
 def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_now: float,
               positions: List[Dict[str, Any]], start_day: str = "") -> Dict[str, Any]:
     """Deposits dated on or before start_day are the opening balance already inside start_equity."""
@@ -129,6 +172,7 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
     other = dict(innskudd_netto=0.0, rente=0.0, annet=0.0)
     unmatched: Dict[str, float] = defaultdict(float)
     unsupported = 0
+    closed: List[Dict[str, Any]] = []
     for a in acts:
         t = str(a.get("activity_type") or "").upper()
         sym = str(a.get("symbol") or "")
@@ -141,11 +185,14 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
                 continue
             sl = S[sleeve(sym)]
             if side == "buy":
-                lots[sym].append([q, p])
+                lots[sym].append([q, p, _when(a)[:10]])
                 sl["handler_kjop"] += 1
             elif side == "sell":
                 sl["handler_salg"] += 1
                 pl = 0.0
+                cost_sum = 0.0
+                hold_w = 0.0
+                qty_sold = q
                 while q > 1e-9:
                     if not lots[sym]:
                         unmatched[sym] += q
@@ -153,10 +200,16 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
                     lot = lots[sym][0]
                     m = min(q, lot[0])
                     pl += m * (p - lot[1])
+                    cost_sum += m * lot[1]
+                    hold_w += m * _days(lot[2] if len(lot) > 2 else "", _when(a)[:10])
                     lot[0] -= m
                     q -= m
                     if lot[0] <= 1e-9:
                         lots[sym].popleft()
+                matched = qty_sold - max(q, 0.0)
+                if matched > 1e-9 and cost_sum > 0:
+                    closed.append(dict(symbol=sym, del_=sleeve(sym), solgt=_when(a)[:10],
+                                       hold_dager=round(hold_w / matched, 1), pl=pl, pl_pst=pl / cost_sum * 100))
                 sl["realisert"] += pl
                 pb = per[_period(_when(a)[:10])][sleeve(sym)]
                 pb["realisert"] += pl
@@ -221,6 +274,7 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
                                 for sl, d in sd.items()} for n, sd in per.items()},
             "perioder_fra": dict(PERIODS), "annet": {k: _r(v) for k, v in other.items()},
             "sum_deler": _r(parts), "endring_uten_innskudd": _r(change), "rest": _r(rest),
+            "storste_handler": concentration(closed),
             "ikke_matchede_salg": {k: round(v, 6) for k, v in unmatched.items()},
             "ustottede_rader": unsupported, "antall_aktiviteter": len(acts)}
 
