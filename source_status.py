@@ -34,6 +34,9 @@ def _us_weekend(now: datetime) -> bool:
     return now.astimezone(ZoneInfo("America/New_York")).weekday() >= 5
 
 
+OPTIONAL_SOURCES = frozenset({"gdelt"})
+
+
 def _level(raw: str, diag: Dict[str, Any], key: str = "", now: datetime | None = None) -> str:
     text = f"{raw} {diag.get('state', '')}"
     # No delayed US context bars exist on a weekend: a valid empty answer from
@@ -44,6 +47,10 @@ def _level(raw: str, diag: Dict[str, Any], key: str = "", now: datetime | None =
         return "neutral"
     if re.match(r"(OK|CONNECTED|STREAMING)(?![A-Za-z0-9])", raw) and "DEGRADED" not in text:
         return "ok"
+    # Optional, low-weight source that is rate-limited from shared cloud IPs: the
+    # status text stays honest, but it does not count as needing attention.
+    if key in OPTIONAL_SOURCES and re.search(r"DEGRADED|Timeout|\b429\b|RETRYING", text, re.I):
+        return "neutral"
     if re.search(r"CONFIG|CONTACT_REQUIRED|ERROR|FAIL|DEGRADED|UNAVAILABLE|\b(403|429)\b|Timeout", text, re.I):
         return "warn"
     if raw.startswith("RETRYING") or diag.get("state") == "RETRYING":
@@ -63,6 +70,8 @@ def build_source_status(status: Dict[str, Any], now: datetime | None = None) -> 
         d = diags.get(key) if isinstance(diags.get(key), dict) else {}
         raw = _clean(health.get(key, "UNKNOWN"), 120)
         item: Dict[str, Any] = {"key": _clean(key), "status": raw, "level": _level(raw, d, key, now)}
+        if key in OPTIONAL_SOURCES:
+            item["optional"] = True
         for f in _TEXT_FIELDS:
             if d.get(f) not in (None, ""):
                 item[f] = _clean(d[f])

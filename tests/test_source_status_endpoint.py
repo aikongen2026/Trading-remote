@@ -21,6 +21,15 @@ STATUS = {
 
 
 class SourceStatusTests(unittest.TestCase):
+    def test_gdelt_timeout_is_optional_and_not_counted_but_stays_visible(self):
+        status = {"intelligence": {
+            "source_health": {"gdelt": "DEGRADED:ReadTimeout:BACKOFF_30M", "sec": "ERROR:HTTP:403"},
+            "source_diagnostics": {"gdelt": {"state": "DEGRADED"}}}}
+        out = build_source_status(status)
+        g = next(s for s in out["sources"] if s["key"] == "gdelt")
+        self.assertEqual((g["level"], g["optional"], g["status"]), ("neutral", True, "DEGRADED:ReadTimeout:BACKOFF_30M"))
+        self.assertEqual(out["needs_attention"], 1)  # only sec
+
     def test_empty_context_bars_are_neutral_only_on_a_us_weekend(self):
         status = {"intelligence": {
             "source_health": {"market_context_sip": "DEGRADED:NO_CONTEXT_BARS"},
