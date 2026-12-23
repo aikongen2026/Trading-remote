@@ -3055,6 +3055,26 @@ refreshLoop();
 </script><script src="/static/paper-research.js"></script><script src="/static/report-download.js?v={{ build_id }}"></script></body></html>\n"""
 
 
+def _initial_status_text(page: str) -> str:
+    """Server-side start text, so readers without JavaScript (and the seconds before the first
+    status fetch) see the real state instead of a placeholder. Display only; JS overwrites it."""
+    try:
+        control = safe_read_json(CONTROL_PATH, {}) or {}
+        status = safe_read_json(STATUS_PATH, {}) or {}
+        engine = str(status.get("engine_state") or "STARTING").upper()
+        live = bool(status.get("auth_ok")) and engine == "RUNNING"
+        running = control.get("armed") is True and not control.get("paused") and not control.get("kill")
+        chip = "PAPER AKTIV" if running else "TRADING PAUSET"
+        chip_cls = "on" if running else "off"
+        page = page.replace('<span id="headerRunChip" class="runChip off">LASTER STATUS …</span>',
+                            f'<span id="headerRunChip" class="runChip {chip_cls}">{chip}</span>', 1)
+        page = page.replace('<div id="liveText" class="sysValue">KOBLER TIL</div>',
+                            f'<div id="liveText" class="sysValue">{"ONLINE" if live else "IKKE KLAR"}</div>', 1)
+    except Exception:  # noqa: BLE001 - never break the page for a start text
+        pass
+    return page
+
+
 @app.get("/")
 def home():
     # Dashboard HTML contains modern JavaScript/CSS braces. Serving it directly
@@ -3063,6 +3083,7 @@ def home():
     _marker = '<section class="card tableCard sectionSpace" aria-label="Enkel resultatoversikt">'
     page = HTML.replace(_marker, PERFORMANCE_VIEW_HTML + _marker, 1) if _marker in HTML else HTML.replace("</body>", PERFORMANCE_VIEW_HTML + "</body>", 1)
     page = page.replace("</body>", MARKET_TERMINAL_HTML + "</body>").replace("{{ bot_version }}", str(BOT_VERSION)).replace("{{ build_id }}", str(BUILD_ID))
+    page = _initial_status_text(page)
     if g.get("read_only_viewer"):
         page = page.replace("</body>", VIEWER_HTML + "</body>", 1)
     resp = Response(page, mimetype="text/html")
