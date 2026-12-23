@@ -272,6 +272,76 @@ class FallbackControlTests(Base):
         self.assertIn('tbp-ctrend-btcusd-20261213-sm', [x[3] for x in self.api.submitted])
 
 
+class LateOrderRiskTests(Base):
+    """Loss limit and size caps must hold for fallback buys and unsettled orders."""
+
+    def _open_pending(self, market_value, net_cash_out=7000.0):
+        self.api.fill_limits = False
+        self.tick('2026-12-14 00:15')
+        self.cid = 'tbp-ctrend-btcusd-20261213-b'
+        self.api.pos['BTCUSD'] = {'qty': '40', 'market_value': str(market_value)}
+        state = ct.read_state(self.root)
+        state['net_cash_out'] = net_cash_out
+        ct.write_state(self.root, state)
+
+    def _sells(self):
+        return [x for x in self.api.submitted if x[0] == 'sell']
+
+    def test_loss_limit_cancels_pending_buy_and_sells_exactly_once(self):
+        self._open_pending(3800.0)  # 7000 paid, worth 3800: loss 3200 > 15 % of 20000
+        self.tick('2026-12-14 00:45')
+        self.assertEqual(self.api.cancelled, [self.cid])
+        self.assertTrue(ct.read_state(self.root).get('kill_requested'))
+        self.assertEqual(self._sells(), [])  # no sale while the order is unsettled
+        self.assertEqual(self.tick('2026-12-14 00:50')['state'], 'KILLED')
+        self.assertEqual(len(self._sells()), 1)
+        self.assertNotIn(self.cid + 'm', [x[3] for x in self.api.submitted])
+        for at in ('2026-12-14 00:55', '2026-12-14 01:30'):
+            self.tick(at)
+        self.assertEqual(len(self._sells()), 1)  # no double sale, no short
+        self.assertNotIn('BTCUSD', self.api.pos)
+
+    def test_loss_limit_with_pending_sell_sends_no_second_sell(self):
+        self._open_pending(3800.0)
+        state = ct.read_state(self.root)
+        state['orders']['tbp-ctrend-btcusd-20261213-s'] = {
+            'symbol': 'BTC/USD', 'side': 'sell', 'day': '2026-12-13', 'accounted': False, 'kind': 'limit'}
+        ct.write_state(self.root, state)
+        self.api.orders['tbp-ctrend-btcusd-20261213-s'] = {'id': 's1', 'status': 'new', 'filled_qty': '0'}
+        self.tick('2026-12-14 00:45')
+        self.assertEqual(self._sells(), [])
+
+    def test_small_loss_does_not_request_kill(self):
+        self._open_pending(6000.0)
+        self.tick('2026-12-14 00:45')
+        self.assertEqual(self.api.cancelled, [])
+        self.assertFalse(ct.read_state(self.root).get('kill_requested'))
+
+    def test_fallback_buy_blocked_when_coin_cap_already_reached(self):
+        self.api.fill_limits = False
+        self.tick('2026-12-14 00:15')
+        self.api.pos['BTCUSD'] = {'qty': '70', 'market_value': '7000'}  # already at the 7 % cap
+        state = ct.read_state(self.root)
+        state['net_cash_out'] = 7000.0
+        ct.write_state(self.root, state)
+        self.tick('2026-12-14 01:20')
+        self.tick('2026-12-14 01:25')
+        self.assertNotIn(self.cid_m(), [x[3] for x in self.api.submitted])
+
+    def cid_m(self):
+        return 'tbp-ctrend-btcusd-20261213-bm'
+
+    def test_fallback_buy_blocked_when_account_value_unknown(self):
+        self.api.fill_limits = False
+        self.tick('2026-12-14 00:15')
+        self.tick('2026-12-14 01:20')
+        def broken():
+            raise RuntimeError('down')
+        self.api.account = broken
+        self.tick('2026-12-14 01:25')
+        self.assertNotIn(self.cid_m(), [x[3] for x in self.api.submitted])
+
+
 class OwnedReadTests(Base):
     def test_unreadable_file_keeps_last_known_set(self):
         self.tick('2026-12-14 00:15')
