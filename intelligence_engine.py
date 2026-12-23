@@ -185,6 +185,7 @@ RATES = {"TLT"}
 GOLD = {"GLD"}
 # GDELT answers slowly (often >20 s) from shared cloud IPs; ReadTimeout every poll.
 GDELT_READ_TIMEOUT = 45
+CRYPTO_QUOTE_QUIET_SEC = 180  # display-health tolerance for a quiet coin's last quote
 CRYPTO = {"BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "DOGEUSD", "LINKUSD", "AVAXUSD"}
 
 BENCHMARK_BY_GROUP = {
@@ -1530,9 +1531,11 @@ class IntelligenceEngine:
                     candidates.append((ts0,source,q0,b,a))
             if candidates:
                 ts,quote_source,q,bid,ask=max(candidates,key=lambda x:(x[0],x[1]=='STREAM'))
-                valid=0<=(now-ts).total_seconds()<=30
+                age_s=(now-ts).total_seconds()
+                valid=0<=age_s<=30
+                quiet_ok=0<=age_s<=CRYPTO_QUOTE_QUIET_SEC
             else:
-                q,quote_source,bid,ask,valid={},None,0.,0.,False
+                q,quote_source,bid,ask,valid,quiet_ok={},None,0.,0.,False,False
             # REST-backed minute cache warms the display after restart. Stream
             # revisions win for matching completed timestamps from the same feed.
             marks=dict(bar_marks(self._crypto_context_bars.get(symbol,()),now))
@@ -1547,7 +1550,7 @@ class IntelligenceEngine:
             value=pct(marks[latest-900],marks[latest]) if complete else None
             if value is not None and not math.isfinite(value):
                 complete=False;value=None
-            market[symbol]={"quote_asof":q.get("ts"),"quote_source":quote_source,"fresh":valid,
+            market[symbol]={"quote_asof":q.get("ts"),"quote_source":quote_source,"fresh":valid,"recent":quiet_ok,
                 "spread_bps":(ask-bid)/((ask+bid)/2)*10000 if valid else None,
                 "return_15m":value,"return_state":"OK" if complete else "MISSING_BARS",
                 "return_asof":datetime.fromtimestamp(latest,UTC).isoformat() if complete else None,
@@ -1555,11 +1558,16 @@ class IntelligenceEngine:
                 "feed":"Alpaca crypto US minute cache + stream"}
         return {"asof":now.isoformat(),"market":market,"configured_count":len(configured),
                 "displayed_count":len(market),"fresh_quotes":sum(x["fresh"] for x in market.values()),
+                "recent_quotes":sum(x["recent"] for x in market.values()),
                 "complete_returns":sum(x["return_state"]=="OK" for x in market.values())}
 
     def _set_crypto_health(self, crypto):
         count=crypto["configured_count"]
-        fresh=crypto["fresh_quotes"];complete=crypto["complete_returns"]
+        # Alpaca sends a crypto quote only when bid/ask changes, so a quiet coin can
+        # be silent for >30 s while the stream is healthy. Coverage health (display
+        # only) counts a quote up to CRYPTO_QUOTE_QUIET_SEC old; the 30 s gate on
+        # `fresh` and all trading checks are unchanged.
+        fresh=crypto.get("recent_quotes",crypto["fresh_quotes"]);complete=crypto["complete_returns"]
         if not count:
             state="DEGRADED:NO_CONFIGURED_SYMBOLS"
         elif fresh!=count:
