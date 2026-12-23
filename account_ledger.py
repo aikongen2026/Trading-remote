@@ -160,6 +160,19 @@ def concentration(closed: List[Dict[str, Any]], top: int = 10) -> Dict[str, Any]
     return out
 
 
+def _costs(S: Dict[str, Dict[str, Any]], turnover: Dict[str, float]) -> Dict[str, Any]:
+    """Fees actually charged by the broker, per sleeve. Slippage is not in the broker data."""
+    out: Dict[str, Any] = {}
+    for n, sl in S.items():
+        fee = -sl["gebyr"]
+        trades = sl["handler_kjop"] + sl["handler_salg"]
+        out[n] = {"gebyr_usd": _r(fee), "omsetning_usd": _r(turnover[n]), "antall_utforelser": trades,
+                  "gebyr_pst_av_omsetning": round(fee / turnover[n] * 100, 3) if turnover[n] else 0.0,
+                  "gebyr_per_utforelse_usd": _r(fee / trades) if trades else 0.0}
+    out["merknad"] = "Kun gebyr fra megleren. Prisglidning (slippage) finnes ikke i meglerdata."
+    return out
+
+
 def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_now: float,
               positions: List[Dict[str, Any]], start_day: str = "") -> Dict[str, Any]:
     """Deposits dated on or before start_day are the opening balance already inside start_equity."""
@@ -173,6 +186,8 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
     unmatched: Dict[str, float] = defaultdict(float)
     unsupported = 0
     closed: List[Dict[str, Any]] = []
+    turnover = {"aksje": 0.0, "krypto": 0.0}
+    journal: List[Dict[str, Any]] = []
     for a in acts:
         t = str(a.get("activity_type") or "").upper()
         sym = str(a.get("symbol") or "")
@@ -184,6 +199,11 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
                 unsupported += 1
                 continue
             sl = S[sleeve(sym)]
+            turnover[sleeve(sym)] += q * p
+            entry = dict(dato=_when(a)[:16].replace("T", " "), symbol=sym, del_=sleeve(sym),
+                         retning="kjøp" if side == "buy" else "salg", antall=round(q, 6),
+                         pris=round(p, 4), verdi=_r(q * p))
+            journal.append(entry)
             if side == "buy":
                 lots[sym].append([q, p, _when(a)[:10]])
                 sl["handler_kjop"] += 1
@@ -208,6 +228,8 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
                         lots[sym].popleft()
                 matched = qty_sold - max(q, 0.0)
                 if matched > 1e-9 and cost_sum > 0:
+                    entry["resultat_usd"] = _r(pl)
+                    entry["holdt_dager"] = round(hold_w / matched, 1)
                     closed.append(dict(symbol=sym, del_=sleeve(sym), solgt=_when(a)[:10],
                                        hold_dager=round(hold_w / matched, 1), pl=pl, pl_pst=pl / cost_sum * 100))
                 sl["realisert"] += pl
@@ -275,6 +297,8 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
             "perioder_fra": dict(PERIODS), "annet": {k: _r(v) for k, v in other.items()},
             "sum_deler": _r(parts), "endring_uten_innskudd": _r(change), "rest": _r(rest),
             "storste_handler": concentration(closed),
+            "kostnader": _costs(S, turnover),
+            "handelsdagbok": journal[-40:][::-1],
             "ikke_matchede_salg": {k: round(v, 6) for k, v in unmatched.items()},
             "ustottede_rader": unsupported, "antall_aktiviteter": len(acts)}
 

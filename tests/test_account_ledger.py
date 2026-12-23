@@ -31,6 +31,20 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(a["netto_uten_topp5"], 0.0)
         self.assertNotIn("order_id", str(r))
 
+    def test_costs_and_journal(self):
+        rows = {r["id"]: al.slim(r) for r in ROWS}
+        r = al.reconcile(rows, start_equity=100000, equity_now=100000, positions=[])
+        k = r["kostnader"]["krypto"]
+        self.assertEqual(k["gebyr_usd"], 2.5)
+        self.assertEqual(k["antall_utforelser"], 2)
+        self.assertEqual(k["omsetning_usd"], 1000 + 0.9975 * 1100)
+        self.assertEqual(r["kostnader"]["aksje"]["gebyr_usd"], 0.0)
+        j = r["handelsdagbok"]
+        self.assertEqual(j[0]["symbol"], "BBB")  # newest first
+        sale = next(e for e in j if e["symbol"] == "AAA" and e["retning"] == "salg")
+        self.assertEqual((sale["resultat_usd"], sale["holdt_dager"]), (10.0, 1.0))
+        self.assertNotIn("order_id", str(j))
+
     def test_identity_and_sleeves(self):
         rows = {r["id"]: al.slim(r) for r in ROWS}
         pos = [{"symbol": "BBB", "unrealized_pl": "4"}]
