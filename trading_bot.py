@@ -3985,7 +3985,7 @@ def main() -> None:
                     symbols_state, broker_history.symbol_pnl_snapshot(), pos_raw,
                     cached_positions.get("ts"),
                     positions_reconciled=not broker_history.reconcile_needed.is_set(),
-                    crypto_symbols=crypto_symbols,
+                    crypto_symbols=crypto_symbols, poll_sec=poll_sec,
                 )
             except Exception as exc:
                 # A reporting problem must not interrupt existing position exits.

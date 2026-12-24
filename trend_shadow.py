@@ -59,17 +59,17 @@ def _sma(values, n):
     return sum(values[-n:]) / n if len(values) >= n else None
 
 
-def stock_targets(closes, regime_symbol='SPY'):
+def stock_targets(closes, regime_symbol='SPY', regime_filter=True):
     """closes: {symbol: [close, ...] oldest first}. Returns equal weights."""
     spy = closes.get(regime_symbol) or []
     spy_avg = _sma(spy, REGIME_SMA)
-    if spy_avg is None or spy[-1] <= spy_avg:
+    if regime_filter and (spy_avg is None or spy[-1] <= spy_avg):
         return {}, 'RISK_OFF' if spy_avg is not None else 'REGIME_HISTORY_SHORT'
     chosen = sorted(s for s, c in closes.items()
                     if s != regime_symbol and len(c) >= STOCK_SMA and c[-1] > _sma(c, STOCK_SMA))
     if not chosen:
         return {}, 'NO_TREND'
-    return {s: 1.0 / len(chosen) for s in chosen}, 'RISK_ON'
+    return {s: 1.0 / len(chosen) for s in chosen}, ('RISK_ON' if not regime_filter or (spy_avg is not None and spy[-1] > spy_avg) else 'FILTER_OFF')
 
 
 def etf_targets(closes):
@@ -196,7 +196,7 @@ def _drift(sleeve, prices):
     return {s: (w * ratio[s] / total if total > 0 else 0.0) for s, w in weights.items()}
 
 
-def paper_like_targets(closes, drifted):
+def paper_like_targets(closes, drifted, regime_filter=True):
     """Mirror of the PAPER stock/ETF engine (stock_trend_paper), for a fair
     comparison: ETFs held above their 200-day average, other names above
     their 100-day average while SPY is above its 200-day average. Names
@@ -207,7 +207,7 @@ def paper_like_targets(closes, drifted):
     import trend_rank
     spy = closes.get('SPY') or []
     spy_avg = _sma(spy, REGIME_SMA)
-    on = spy_avg is not None and spy[-1] > spy_avg
+    on = (spy_avg is not None and spy[-1] > spy_avg) or not regime_filter
     trending = set()
     for s, c in closes.items():
         if s == CASH_ETF:
@@ -256,7 +256,7 @@ def _apply(sleeve, prices, targets, side_bp):
             'prices': {s: prices[s] for s in targets if s in prices}}, gross, turnover
 
 
-def step(state, stock_day, stock_closes, crypto_day, crypto_closes, stock_universe=None):
+def step(state, stock_day, stock_closes, crypto_day, crypto_closes, stock_universe=None, regime_filter=True):
     """Advance each sleeve by at most one new completed session. Pure.
 
     Stocks and SPY advance on US sessions; crypto advances on its own UTC
@@ -276,7 +276,7 @@ def step(state, stock_day, stock_closes, crypto_day, crypto_closes, stock_univer
         week = f'{iso[0]}-{iso[1]:02d}'
         rebalance = state.get('stock_week') != week
         own = {k: v for k, v in stock_closes.items() if stock_universe is None or k in stock_universe}
-        targets, regime = stock_targets(own)
+        targets, regime = stock_targets(own, regime_filter=regime_filter)
         stock, _, s_turn = _apply(state.get('stock', {}), prices,
                                   targets if rebalance else None, STOCK_SIDE_BP)
         if rebalance:
@@ -293,7 +293,7 @@ def step(state, stock_day, stock_closes, crypto_day, crypto_closes, stock_univer
         paper_sleeve = state.get('paper_like', {})
         ptargets = None
         if rebalance:
-            ptargets, pregime = paper_like_targets(stock_closes, _drift(paper_sleeve, prices))
+            ptargets, pregime = paper_like_targets(stock_closes, _drift(paper_sleeve, prices), regime_filter)
             state['paper_like_regime'] = pregime
         paper_like, _, p_turn = _apply(paper_sleeve, prices, ptargets, STOCK_SIDE_BP)
         state.update(stock=stock, spy_reference=ref, stock_day=stock_day, paper_like=paper_like)
@@ -419,7 +419,12 @@ def tick(root, now=None, *, paper=False, fetch=None):
     sc = {s: [c for _, c in v] for s, v in stocks.items() if v[-1][0] == day} if day else {}
     cday = max((v[-1][0] for v in crypto.values()), default=None)
     cc = {s: [c for _, c in v] for s, v in crypto.items() if v[-1][0] == cday}
-    state, row = step(state, day, sc, cday, cc, stock_universe)
+    try:  # same switch as the PAPER engine (owner decision 20 Dec 2026)
+        import stock_trend_paper
+        regime_filter = stock_trend_paper.regime_filter_on(root)
+    except Exception:
+        regime_filter = True
+    state, row = step(state, day, sc, cday, cc, stock_universe, regime_filter)
     state['evaluated_utc_day'] = today
     write_state(root, state)
     try:  # read-only learning log; never allowed to disturb the shadow

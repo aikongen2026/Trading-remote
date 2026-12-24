@@ -65,7 +65,8 @@
       if(age!=='OK')realizedState=age;
     }
     if(['OK','FLAT'].includes(openState)){
-      const age=freshness(p.open_asof,now,30);
+      const oma=Number.isFinite(p.open_max_age_sec)&&p.open_max_age_sec>=30&&p.open_max_age_sec<=300?p.open_max_age_sec:30;
+      const age=freshness(p.open_asof,now,oma);
       if(age!=='OK')openState=age;
     }
     const realizedAmount=realizedState==='OK'?amount(p.realized_gross_usd):null;
