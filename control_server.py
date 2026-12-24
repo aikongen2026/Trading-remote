@@ -879,7 +879,7 @@ def logout():
     return redirect(url_for("login"))
 
 
-HTML = r"""\n<!doctype html>
+HTML = r"""<!-- Ingen doctype med vilje: siden er tegnet for quirks-modus; en doctype endrer layouten. -->
 <html lang="no">
 <head>
   <meta charset="utf-8"/>
