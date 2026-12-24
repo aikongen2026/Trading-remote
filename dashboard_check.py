@@ -19,6 +19,13 @@ def dashboard_avvik(state_dir, now=None, account_positions=None):
     now = time.time() if now is None else now
     root = Path(state_dir)
     out = []
+    control = _read(root / 'control.json')
+    if control.get('kill'):
+        out.append('Boten er stoppet (kill=true).')
+    if control.get('paused'):
+        out.append('Handel er PAUSET (paused=true).')
+    if control.get('armed') is False:
+        out.append('Boten er ikke armert (armed=false): ingen nye ordre.')
     status = _read(root / 'status.json')
     pnl = status.get('symbol_pnl') if isinstance(status.get('symbol_pnl'), dict) else {}
     if not pnl:

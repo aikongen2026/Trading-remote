@@ -31,6 +31,16 @@ class DashboardCheckTests(unittest.TestCase):
             write(d, 'trend_shadow.json', {'history': [{'stock_nav': 1.0}] * 10, 'stock_regime': 'RISK_OFF'})
             self.assertFalse(any('flat' in x for x in dashboard_avvik(d)))
 
+    def test_pause_and_disarm_flagged(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, 'status.json', {'symbol_pnl': {'positions_status': 'OK', 'open_positions_count': 0}})
+            write(d, 'control.json', {'armed': False, 'paused': True})
+            text = ' '.join(dashboard_avvik(d, account_positions=0))
+            self.assertIn('PAUSET', text)
+            self.assertIn('ikke armert', text)
+            write(d, 'control.json', {'armed': True, 'paused': False})
+            self.assertEqual(dashboard_avvik(d, account_positions=0), [])
+
 
 if __name__ == '__main__':
     unittest.main()
