@@ -213,5 +213,14 @@ class SymbolPnlViewTests(unittest.TestCase):
 
 
 
+class OpenMaxAgeTests(unittest.TestCase):
+    def test_slow_poll_widens_client_freshness_window(self):
+        now = datetime(2026, 12, 24, 11, 0, tzinfo=UTC)
+        pos = [{"symbol": "AAA", "qty": "1", "unrealized_pl": "2", "unrealized_plpc": "0.01"}]
+        for poll, expected in ((None, 30), (1, 30), (60, 135), (600, 300)):
+            display, _ = dashboard_symbol_pnl({"AAA": {"pnl": {}}}, {}, pos, now, now=now, poll_sec=poll)
+            self.assertEqual(display["AAA"]["pnl"]["open_max_age_sec"], expected)
+
+
 if __name__ == "__main__":
     unittest.main()

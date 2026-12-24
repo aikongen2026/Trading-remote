@@ -15,6 +15,17 @@ def series(n, start=100.0, step=1.0):
     return [start + i * step for i in range(n)]
 
 
+class RegimeSwitchTests(unittest.TestCase):
+    def test_filter_off_matches_paper_engine_when_spy_below_200d(self):
+        spy = series(200, start=200.0, step=1.0) + series(60, start=380.0, step=-1.0)
+        closes = {'SPY': spy, 'UP': series(260, step=1.0)}
+        self.assertEqual(ts.stock_targets(closes), ({}, 'RISK_OFF'))
+        w, _ = ts.stock_targets(closes, regime_filter=False)
+        self.assertEqual(w, {'UP': 1.0})
+        self.assertEqual(ts.paper_like_targets(closes, {})[0].get('UP'), None)
+        self.assertIn('UP', ts.paper_like_targets(closes, {}, regime_filter=False)[0])
+
+
 class PaperLikeTests(unittest.TestCase):
     def test_sizes_like_paper_engine_and_ranks_strongest_first(self):
         closes = {'SPY': series(260), 'WEAK': series(260, step=0.05), 'STRONG': series(260, step=3.0)}

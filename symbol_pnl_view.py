@@ -57,7 +57,7 @@ def reconciliation_health(meta,now):
 
 
 def dashboard_symbol_pnl(symbols, report, positions, positions_asof, *,
-                         positions_reconciled=True, crypto_symbols=(), now=None):
+                         positions_reconciled=True, crypto_symbols=(), now=None, poll_sec=None):
     """Return (display_symbols, metadata) with explicit basis, age and unknowns.
 
     Realized amounts are supplied by the cached, reconciled fill ledger. Open
@@ -66,6 +66,10 @@ def dashboard_symbol_pnl(symbols, report, positions, positions_asof, *,
     added only to this copied presentation payload after execution has finished.
     """
     now = _date(now) if now is not None else datetime.now(UTC)
+    # Under the Render usage guard the loop polls slowly; readers must tolerate
+    # a snapshot up to two poll cycles old instead of a fixed 30 s.
+    poll = _number(poll_sec)
+    open_max_age = int(min(300, max(30, 2*poll+15))) if poll and poll > 0 else 30
     if now is None:
         raise ValueError("A timezone-aware dashboard timestamp is required")
     report = report if isinstance(report, dict) else {}
@@ -140,6 +144,7 @@ def dashboard_symbol_pnl(symbols, report, positions, positions_asof, *,
                 if pnl["realized_gross_usd"] is None:
                     pnl["realized_state"] = "UNAVAILABLE"
         pnl.update(open_asof=position_at.isoformat() if position_at else None,
+                   open_max_age_sec=open_max_age,
                    unrealized_usd=None, unrealized_pct=None)
         if not position_fresh:
             pnl["open_state"] = "STALE" if quantities is not None and position_at else "UNAVAILABLE"

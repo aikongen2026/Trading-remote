@@ -156,7 +156,7 @@ def unrealized(status, now=None):
             return unknown
         try:
             stamp = datetime.fromisoformat(str(pnl.get('open_asof')).replace('Z', '+00:00'))
-            if stamp.tzinfo is None or not 0 <= now - stamp.timestamp() <= FRESH_SEC:
+            if stamp.tzinfo is None or not 0 <= now - stamp.timestamp() <= max(FRESH_SEC, min(300, pnl.get('open_max_age_sec') if type(pnl.get('open_max_age_sec')) in (int, float) else 0)):
                 return unknown
         except (ValueError, TypeError, OverflowError, OSError):
             return unknown

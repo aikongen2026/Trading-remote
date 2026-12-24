@@ -3311,6 +3311,11 @@ def api_kontroll():
         data["drawdown_guard"] = drawdown_guard.public_status(STATE_DIR)  # live, not cached
     except Exception:
         pass
+    try:
+        import dashboard_check
+        data["dashboard_avvik"] = dashboard_check.dashboard_avvik(STATE_DIR)  # local files only
+    except Exception:
+        pass
     resp = jsonify(data)
     resp.headers["Cache-Control"] = "no-store"
     return resp
