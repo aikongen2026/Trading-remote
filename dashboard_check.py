@@ -15,14 +15,12 @@ def _read(path):
         return {}
 
 
-def dashboard_avvik(state_dir, now=None):
+def dashboard_avvik(state_dir, now=None, account_positions=None):
     now = time.time() if now is None else now
     root = Path(state_dir)
     out = []
     status = _read(root / 'status.json')
     pnl = status.get('symbol_pnl') if isinstance(status.get('symbol_pnl'), dict) else {}
-    rows = status.get('symbols') if isinstance(status.get('symbols'), dict) else {}
-    held = sum(1 for r in rows.values() if isinstance(r, dict) and _num(r.get('pos_qty')) != 0)
     if not pnl:
         out.append('Dashbordet mangler regnskapsdata for symboler (symbol_pnl).')
     else:
@@ -33,12 +31,14 @@ def dashboard_avvik(state_dir, now=None):
         if pnl.get('open_unverified_rows'):
             out.append(f"{pnl.get('open_unverified_rows')} åpne posisjoner uten verdi.")
         count = pnl.get('open_positions_count')
-        if isinstance(count, int) and count != held:
-            out.append(f'Antall åpne posisjoner avviker: regnskap {count}, dashbord {held}.')
+        # Compare with the account (Alpaca), not with status.json rows, which may be trimmed.
+        if isinstance(count, int) and isinstance(account_positions, int) and count != account_positions:
+            out.append(f'Antall åpne posisjoner avviker: dashbord {count}, konto {account_positions}.')
     shadow = _read(root / 'trend_shadow.json')
     hist = shadow.get('history') or []
     stock_trend = _read(root / 'stock_trend_paper.json')
-    if len(hist) >= 10 and stock_trend.get('owned'):
+    # Flat is expected while the old SPY filter keeps the shadow in cash (RISK_OFF).
+    if len(hist) >= 10 and stock_trend.get('owned') and shadow.get('stock_regime') not in ('RISK_OFF', 'REGIME_HISTORY_SHORT'):
         navs = {h.get('stock_nav') for h in hist[-10:] if isinstance(h, dict)}
         if len(navs) == 1:
             out.append('Skyggetabellen «Trend aksjer» er helt flat (0.00 %) i 10 dager mens PAPER-motoren eier aksjer.')
