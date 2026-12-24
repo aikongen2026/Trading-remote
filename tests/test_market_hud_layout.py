@@ -21,7 +21,9 @@ class MarketHudLayoutTests(unittest.TestCase):
 
     def test_catalog_scope_and_trade_health_are_distinct(self):
         page = control_server.HTML
-        self.assertIn("fullKnown?full.catalog_count+' (siste katalog)':'Ukjent'", page)
+        self.assertIn("fullKnown?full.catalog_count+' (siste katalog)':ukjent", page)
+        self.assertIn("Satt på vent (sparer datatrafikk)", page)
+        self.assertIn("Svarer tregt, prøver igjen om ", page)
         self.assertIn("RESTORED · ", page)
         self.assertIn("Krypto: siste katalogobservasjon", page)
         self.assertIn("Krypto: handelsmotor", page)
