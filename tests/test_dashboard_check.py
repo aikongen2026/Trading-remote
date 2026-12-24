@@ -16,18 +16,20 @@ class DashboardCheckTests(unittest.TestCase):
             sym = {'AAA': {'pos_qty': 1}, 'BBB': {'pos_qty': 0}}
             ok = {'positions_status': 'OK', 'reconciliation_state': 'OK', 'open_positions_count': 1, 'open_unverified_rows': 0}
             write(d, 'status.json', {'symbols': sym, 'symbol_pnl': ok})
-            self.assertEqual(dashboard_avvik(d), [])
+            self.assertEqual(dashboard_avvik(d, account_positions=1), [])
             write(d, 'status.json', {'symbols': sym, 'symbol_pnl': {**ok, 'positions_status': 'STALE', 'open_positions_count': 2}})
-            text = ' '.join(dashboard_avvik(d))
+            text = ' '.join(dashboard_avvik(d, account_positions=11))
             self.assertIn('uavklart', text)
             self.assertIn('avviker', text)
 
     def test_flat_shadow_flagged(self):
         with tempfile.TemporaryDirectory() as d:
             write(d, 'status.json', {'symbols': {}, 'symbol_pnl': {'positions_status': 'OK', 'open_positions_count': 0}})
-            write(d, 'trend_shadow.json', {'history': [{'stock_nav': 1.0}] * 10})
+            write(d, 'trend_shadow.json', {'history': [{'stock_nav': 1.0}] * 10, 'stock_regime': 'RISK_ON'})
             write(d, 'stock_trend_paper.json', {'owned': ['AAA']})
             self.assertTrue(any('flat' in x for x in dashboard_avvik(d)))
+            write(d, 'trend_shadow.json', {'history': [{'stock_nav': 1.0}] * 10, 'stock_regime': 'RISK_OFF'})
+            self.assertFalse(any('flat' in x for x in dashboard_avvik(d)))
 
 
 if __name__ == '__main__':
