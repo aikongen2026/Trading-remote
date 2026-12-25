@@ -360,3 +360,9 @@ class ArchiveSchedulingTests(unittest.TestCase):
                 upload.assert_not_called()
                 self.assertIn("NO_NEW_UPLOAD", summary.read_text())
                 self.assertIn("archive_interval", summary.read_text())
+
+
+class ArchiveIntervalTest(unittest.TestCase):
+    def test_one_full_copy_per_week(self):
+        import archive_relay
+        self.assertEqual(archive_relay.INTERVAL, 7 * 24 * 3600)
