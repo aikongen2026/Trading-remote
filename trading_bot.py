@@ -641,6 +641,8 @@ class AlpacaRest:
         self.cfg = cfg
         self._cooldowns = {}
         self.s = requests.Session()
+        import traffic_meter
+        traffic_meter.attach(self.s)
         adapter = requests.adapters.HTTPAdapter(pool_connections=64, pool_maxsize=64, max_retries=0)
         self.s.mount("https://", adapter)
         self.s.mount("http://", adapter)

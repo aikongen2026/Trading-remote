@@ -545,6 +545,8 @@ def ai_training_scheduler():
                     if time.monotonic()-fee_summary_at>=3600:
                         print(status_snapshot.fee_line(trading_bot.STATE_DIR),flush=True)
                         fee_summary_at=time.monotonic()
+                        import traffic_meter
+                        print(traffic_meter.line(),flush=True)
                 except Exception as exc:
                     print('STATUS_SNAPSHOT_ERROR '+type(exc).__name__,flush=True)
                 if not feature_flags.enabled(trading_bot.CONTROL_PATH,'ai_training_enabled'):
