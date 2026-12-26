@@ -342,3 +342,97 @@ class OldEngineSeparationTests(Base):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class LostStateRecoveryTests(Base):
+    """The state file is gone but the broker still holds what the engine bought."""
+
+    def lose_state(self):
+        (self.root / stp.STATE_FILE).unlink()
+        stp._owned_cache.update(mtime=None, owned=frozenset())
+
+    def history(self):
+        # what the broker keeps: our orders, newest first, plus a foreign one
+        out = [dict(client_order_id=cid, symbol=sym, side=side, **o)
+               for cid, (sym, side, o) in self.api.history.items()]
+        out.append({'client_order_id': 'manual-1', 'symbol': 'ZZZ', 'side': 'buy', 'status': 'filled',
+                    'filled_qty': '1', 'filled_avg_price': '5'})
+        return out
+
+    def setUp(self):
+        super().setUp()
+        self.api.history = {}
+        api = self.api
+        orig_buy, orig_sell = api.submit_notional_order, api.submit_order
+
+        def buy(symbol, side, notional, **kw):
+            orig_buy(symbol, side, notional, **kw)
+            api.history[kw['client_order_id']] = (symbol, side, dict(api.orders[kw['client_order_id']]))
+
+        def sell(symbol, side, qty, **kw):
+            orig_sell(symbol, side, qty, **kw)
+            api.history[kw['client_order_id']] = (symbol, side, dict(api.orders[kw['client_order_id']]))
+
+        api.submit_notional_order, api.submit_order = buy, sell
+        api.get_orders = lambda limit=30, status='all', nested=True: self.history()
+
+    def test_positions_are_owned_again_without_any_new_order(self):
+        self.tick()
+        before = len(self.api.submitted)
+        self.lose_state()
+        result = self.tick('2026-12-15 15:30')
+        self.assertEqual(len(self.api.submitted), before)  # nothing bought or sold
+        state = stp.read_state(self.root)
+        self.assertEqual(sorted(state['owned']), ['AAPL', 'GLD', 'SPY'])
+        self.assertEqual(stp.owned_symbols(self.root), frozenset({'AAPL', 'GLD', 'SPY'}))
+        self.assertEqual(state['decided_week'], '2026-W51')  # this week's decision stays made
+        self.assertEqual(result['state'], 'MONITORED')
+        self.assertTrue(any(e.get('event') == 'RECOVERED' for e in state['history']))
+        self.assertNotIn('ZZZ', state['owned'])  # a manual order is never claimed
+
+    def test_cash_flow_is_rebuilt_so_the_loss_rule_sees_real_pnl(self):
+        self.tick()
+        self.lose_state()
+        self.tick('2026-12-15 15:30')
+        state = stp.read_state(self.root)
+        self.assertAlmostEqual(state['net_cash_out'], sum(n for s, _, n, _ in self.api.submitted if s == 'buy'), places=2)
+
+    def test_recovered_orders_cannot_be_sent_twice(self):
+        self.tick()
+        self.lose_state()
+        self.tick('2026-12-15 15:30')
+        self.assertTrue(all(r.get('accounted') for r in stp.read_state(self.root)['orders'].values()))
+        self.assertEqual(len(stp.read_state(self.root)['orders']), 3)
+
+    def test_old_decision_week_decides_again_with_owned_names_kept(self):
+        self.tick()
+        self.lose_state()
+        self.api.next_close = '2026-12-21T21:00:00Z'
+        result = self.tick('2026-12-21 15:30')  # a later week: normal decision, held names are not rebought
+        self.assertEqual(result['state'], 'DECIDED')
+        self.assertEqual(len([x for x in self.api.submitted if x[0] == 'buy']), 3)  # no rebuy of held names
+
+    def test_open_buy_order_claims_the_name(self):
+        self.api.history['tbp-strend-aapl-2026W51-b'] = ('AAPL', 'buy', {'status': 'new', 'filled_qty': '0', 'filled_avg_price': '0'})
+        self.api.orders['tbp-strend-aapl-2026W51-b'] = {'id': 'x', 'status': 'new', 'filled_qty': '0', 'filled_avg_price': '0'}
+        self.tick()
+        state = stp.read_state(self.root)
+        self.assertIn('AAPL', state['owned'])
+        self.assertFalse(state['orders']['tbp-strend-aapl-2026W51-b'].get('accounted'))
+
+    def test_broker_history_unreadable_changes_nothing(self):
+        def orders(limit=30, status='all', nested=True):
+            if status == 'all':
+                raise ConnectionError('history down')
+            return []
+        self.api.get_orders = orders
+        result = self.tick()  # recovery is skipped quietly; the tick itself carries on as before
+        self.assertEqual(result['state'], 'DECIDED')
+        self.assertFalse(any(e.get('event') == 'RECOVERED' for e in stp.read_state(self.root)['history']))
+
+    def test_intact_state_is_never_touched(self):
+        self.tick()
+        state_before = stp.read_state(self.root)
+        self.tick('2026-12-15 15:30')
+        self.assertFalse(any(e.get('event') == 'RECOVERED' for e in stp.read_state(self.root)['history']))
+        self.assertEqual(sorted(stp.read_state(self.root)['owned']), sorted(state_before['owned']))
