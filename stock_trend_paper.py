@@ -37,7 +37,7 @@ from pathlib import Path
 import trend_rank
 import trend_risk
 import trend_shadow
-from crypto_trend_paper import _event, _f, _reconcile, key
+from crypto_trend_paper import TERMINAL, _event, _f, _reconcile, key
 
 SCHEMA = 'stock_trend_paper_v1'
 STATE_FILE = 'stock_trend_paper.json'
@@ -232,6 +232,60 @@ def _adopt(api, state, positions, now):
     return changed
 
 
+def _recover(api, state, positions, week, now):
+    """Take ownership back after the state file was lost.
+
+    Without the state file the engine would not know that the positions it
+    bought are its own: no stop, no weekly sale. The broker still holds the
+    history, so rebuild from our own client order ids (prefix ``TAG``): the
+    names we bought and still hold (or have an open buy for), the cash flow
+    of every filled order (the 15 % loss rule needs it), and this week's
+    decision if it was already made. Never places an order. Returns True when
+    something was recovered.
+    """
+    limit = 500
+    try:
+        history = api.get_orders(limit=limit, status='all', nested=False) or []
+    except Exception:  # noqa: BLE001 - recovery is retried on the next tick while the state stays empty
+        return False
+    mine = [o for o in history if isinstance(o, dict) and str(o.get('client_order_id') or '').startswith(TAG)]
+    if not mine:
+        return False
+    truncated = len(history) >= limit
+    net_qty, in_flight, flows, orders, decided = {}, set(), 0.0, {}, False
+    for o in mine:
+        cid = str(o['client_order_id'])
+        sym, side = key(o.get('symbol')), str(o.get('side') or '')
+        parts = cid[len(TAG):].rsplit('-', 2)
+        day = parts[1][:4] + '-' + parts[1][4:] if len(parts) == 3 and len(parts[1]) >= 6 else ''
+        status = str(o.get('status') or '')
+        filled = _f(o.get('filled_qty'))
+        notional = filled * _f(o.get('filled_avg_price'))
+        sign = 1.0 if side == 'buy' else -1.0
+        terminal = status in TERMINAL
+        rec = {'symbol': o.get('symbol'), 'side': side, 'day': day, 'accounted': terminal, 'kind': 'market',
+               'status': status, 'submitted_at': now, 'recovered': True}
+        if terminal:
+            rec['filled_notional'] = round(notional, 2)
+            flows += sign * notional
+        elif side == 'buy':
+            in_flight.add(sym)
+        orders[cid] = rec
+        net_qty[sym] = net_qty.get(sym, 0.0) + sign * filled
+        decided = decided or day == week
+    owned = sorted(s for s in (in_flight | {k for k, q in net_qty.items() if q > 1e-9 and k in positions}))
+    state['orders'] = dict(orders, **(state.get('orders') or {}))
+    state['owned'] = sorted(set(state.get('owned') or []) | set(owned))
+    if truncated:  # history cut off: use the cost of what we hold instead of a partial cash flow
+        flows = sum(_f(positions[k].get('cost_basis'), _f(positions[k].get('market_value'))) for k in owned if k in positions)
+    state['net_cash_out'] = _f(state.get('net_cash_out')) + flows
+    if decided:
+        state['decided_week'] = week
+    _event(state, event='RECOVERED', owned=state['owned'], orders=len(orders), net_cash_out=round(flows, 2),
+           history_truncated=truncated, decided_this_week=decided)
+    return True
+
+
 def _sell_owned(api, state, symbol, week, qty, now, sleep):
     """Sell a name. An owner-approved stop on it is cancelled first and the sale
     waits until the broker no longer holds the shares for it. Without that the
@@ -290,8 +344,12 @@ def tick(root, now=None, *, paper=False, trading_base='', api=None, fetch=None, 
     stamp = datetime.fromtimestamp(now, UTC)
     iso = stamp.isocalendar()
     week = f'{iso[0]}-W{iso[1]:02d}'
-    state = read_state(root) or {'schema': SCHEMA, 'owned': [], 'orders': {}, 'net_cash_out': 0.0,
-                                 'killed': False, 'history': []}
+    state = read_state(root)
+    state_lost = not state
+    state = state or {'schema': SCHEMA, 'owned': [], 'orders': {}, 'net_cash_out': 0.0,
+                      'killed': False, 'history': []}
+    if state_lost and _recover(api, state, _positions(api), week, now):
+        write_state(root, state)  # claim the names at once; the old engine must not see them as unowned
     _reconcile(api, state, now)
     pending = sum(1 for r in (state.get('orders') or {}).values() if not r.get('accounted'))
     positions = _positions(api)
