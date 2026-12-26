@@ -188,6 +188,7 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
     closed: List[Dict[str, Any]] = []
     turnover = {"aksje": 0.0, "krypto": 0.0}
     journal: List[Dict[str, Any]] = []
+    dividends: List[Dict[str, Any]] = []
     for a in acts:
         t = str(a.get("activity_type") or "").upper()
         sym = str(a.get("symbol") or "")
@@ -267,6 +268,7 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
             other["innskudd_netto"] += -abs(net)
         elif t.startswith("DIV"):
             S[sleeve(sym)]["utbytte"] += net
+            dividends.append({"dato": _when(a)[:10], "symbol": sym, "type": t, "netto": _r(net)})
         elif t.startswith("INT"):
             other["rente"] += net
         elif t == "FEE":
@@ -299,6 +301,7 @@ def reconcile(rows: Dict[str, Dict[str, Any]], *, start_equity: float, equity_no
             "storste_handler": concentration(closed),
             "kostnader": _costs(S, turnover),
             "handelsdagbok": journal[-40:][::-1],
+            "utbytte_rader": dividends[-40:][::-1],
             "ikke_matchede_salg": {k: round(v, 6) for k, v in unmatched.items()},
             "ustottede_rader": unsupported, "antall_aktiviteter": len(acts)}
 

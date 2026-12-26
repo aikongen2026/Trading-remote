@@ -61,6 +61,12 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(r["per_periode"]["for_11_des"]["krypto"]["gebyr"], -2.5)
         self.assertEqual(r["sum_deler"] + r["rest"], r["endring_uten_innskudd"])
 
+    def test_dividend_rows_are_listed_with_symbol(self):
+        rows = {r["id"]: al.slim(r) for r in ROWS}
+        r = al.reconcile(rows, start_equity=100000, equity_now=100000, positions=[])
+        self.assertEqual(r["utbytte_rader"], [{"dato": "2026-03-05", "symbol": "AAA", "type": "DIV", "netto": 1.5}])
+        self.assertEqual(r["per_del"]["aksje"]["utbytte"], 1.5)
+
     def test_opening_deposit_ignored(self):
         rows = {"c0": al.slim({"id": "c0", "activity_type": "CSD", "net_amount": "100000", "date": "2026-02-13"})}
         r = al.reconcile(rows, start_equity=100000, equity_now=100010, positions=[], start_day="2026-02-13")
