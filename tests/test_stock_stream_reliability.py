@@ -25,6 +25,7 @@ class StockStreamReliabilityTests(unittest.TestCase):
         self.engine.source_health = {'stock_stream': 'STARTING'}
         self.engine._stop = threading.Event()
         self.engine._consume_stream_message = Mock()
+        self.engine._stock_stream_quotes_on = lambda: True  # these tests cover the quotes-on subscription
         self.socket = Mock()
 
     def run_stream(self, messages):
