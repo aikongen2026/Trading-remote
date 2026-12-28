@@ -174,6 +174,8 @@ def dashboard_symbol_pnl(symbols, report, positions, positions_asof, *,
                     report_incomplete_rows=sum(row.get("realized_state")=="INCOMPLETE" or
                         (row.get("realized_state")=="OK" and _number(row.get("realized_gross_usd")) is None)
                         for row in records.values()),
+                    incomplete_reasons={name:(row["pnl"].get("realized_reason") or "UNKNOWN")
+                        for name,row in display.items() if row["pnl"]["realized_state"]=="INCOMPLETE"},
                     positions_status="OK" if position_fresh else
                         "STALE" if quantities is not None and position_at else "UNAVAILABLE")
     if position_fresh:

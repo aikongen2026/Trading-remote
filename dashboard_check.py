@@ -15,6 +15,31 @@ def _read(path):
         return {}
 
 
+def _only_missing_basis(pnl):
+    """True when the only unknown result is a sale of a holding bought before the
+    fill history starts (e.g. AEP). Alpaca still agrees; only that symbol's gain is unknown."""
+    if pnl.get('reconciliation_state') != 'INCOMPLETE' or pnl.get('positions_status') != 'OK':
+        return False
+    if pnl.get('reason') or pnl.get('history_rows_omitted'):
+        return False
+    reasons = pnl.get('incomplete_reasons')
+    if not isinstance(reasons, dict) or not reasons:
+        return False
+    if len(reasons) != pnl.get('incomplete_rows') or pnl.get('report_incomplete_rows') != pnl.get('incomplete_rows'):
+        return False
+    return all(str(v) == 'MISSING_OPENING_COST_BASIS' for v in reasons.values())
+
+
+def dashboard_merknader(state_dir):
+    """Informational notes (not deviations)."""
+    status = _read(Path(state_dir) / 'status.json')
+    pnl = status.get('symbol_pnl') if isinstance(status.get('symbol_pnl'), dict) else {}
+    if _only_missing_basis(pnl):
+        names = ', '.join(sorted(pnl['incomplete_reasons']))
+        return [f'Kjøpskost mangler for {names} (kjøpt før historikken starter). Resultat for dem vises ikke; resten stemmer med kontoen.']
+    return []
+
+
 def dashboard_avvik(state_dir, now=None, account_positions=None):
     now = time.time() if now is None else now
     root = Path(state_dir)
@@ -33,7 +58,7 @@ def dashboard_avvik(state_dir, now=None, account_positions=None):
     else:
         if pnl.get('positions_status') != 'OK':
             out.append(f"Åpne posisjoner uavklart: positions_status={pnl.get('positions_status')}.")
-        if pnl.get('reconciliation_state') not in (None, 'OK'):
+        if pnl.get('reconciliation_state') not in (None, 'OK') and not _only_missing_basis(pnl):
             out.append(f"Resultat uavklart: reconciliation_state={pnl.get('reconciliation_state')}.")
         if pnl.get('open_unverified_rows'):
             out.append(f"{pnl.get('open_unverified_rows')} åpne posisjoner uten verdi.")
