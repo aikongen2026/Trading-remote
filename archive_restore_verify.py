@@ -17,7 +17,7 @@ REQUIRED={'learning_v3.sqlite','runtime_audit.sqlite','broker_history.sqlite','a
 OPTIONAL={'market_discovery.sqlite','research_archive.sqlite'}
 SUPPLEMENTAL={'trading_ai_models_v6.json','trading_ai_prospective.json',
               'trading_ai_supervisor.json','paper_research_results.json',
-              'drawdown_guard.json','stock_trend_paper.json','crypto_trend_paper.json',
+              'drawdown_guard.json','stock_trend_paper.json','crypto_trend_paper.json','spy_shelf.json',
               'crypto_experiment_paper.json','trend_shadow.json',
               'trade_plans_v4.json','execution_state_v4_2.json'}
 MAX_DB=2*1024**3

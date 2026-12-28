@@ -39,7 +39,7 @@ def _engine(block: Any) -> Dict[str, Any]:
     if not isinstance(block, dict):
         return {}
     ev = block.get("last_event") if isinstance(block.get("last_event"), dict) else {}
-    keep = ("at", "event", "bar_day", "entries", "exits", "held", "blocked", "pnl", "regime", "week")
+    keep = ("at", "event", "bar_day", "entries", "exits", "held", "blocked", "pnl", "regime", "week", "signal", "action")
     return {"killed": bool(block.get("killed")), "decided_utc_day": block.get("decided_utc_day"),
             "decided_week": block.get("decided_week"), "owned": list(block.get("owned") or [])[:20],
             "budget_usd": block.get("budget_usd"),
@@ -86,6 +86,7 @@ def build_control_summary(status: Dict[str, Any], fetch_orders: Callable[[str], 
         "read_only": True,
         "crypto_trend_paper": _engine(status.get("crypto_trend_paper")),
         "stock_trend_paper": _engine(status.get("stock_trend_paper")),
+        "spy_shelf": _engine(status.get("spy_shelf")),
         "trend_shadow": {"days": shadow.get("days"), "last": shadow.get("last") or {}},
     }
     since = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
