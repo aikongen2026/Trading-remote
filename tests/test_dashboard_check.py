@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dashboard_check import dashboard_avvik
+from dashboard_check import dashboard_avvik, dashboard_merknader, dashboard_merknader
 
 
 def write(root, name, data):
@@ -21,6 +21,21 @@ class DashboardCheckTests(unittest.TestCase):
             text = ' '.join(dashboard_avvik(d, account_positions=11))
             self.assertIn('uavklart', text)
             self.assertIn('avviker', text)
+
+    def test_missing_basis_only_is_note_not_deviation(self):
+        with tempfile.TemporaryDirectory() as d:
+            pnl = {'positions_status': 'OK', 'reconciliation_state': 'INCOMPLETE', 'open_positions_count': 1,
+                   'open_unverified_rows': 0, 'incomplete_rows': 1, 'report_incomplete_rows': 1,
+                   'incomplete_reasons': {'AEP': 'MISSING_OPENING_COST_BASIS'}}
+            write(d, 'status.json', {'symbol_pnl': pnl})
+            self.assertEqual(dashboard_avvik(d, account_positions=1), [])
+            self.assertIn('AEP', ' '.join(dashboard_merknader(d)))
+            for bad in ({'incomplete_reasons': {'AEP': 'INVALID_FILL'}},
+                        {'incomplete_reasons': {'AEP': 'MISSING_OPENING_COST_BASIS'}, 'report_incomplete_rows': 2},
+                        {'incomplete_reasons': {}}, {'reason': 'X'}):
+                write(d, 'status.json', {'symbol_pnl': {**pnl, **bad}})
+                self.assertTrue(any('uavklart' in x for x in dashboard_avvik(d, account_positions=1)), bad)
+                self.assertEqual(dashboard_merknader(d), [])
 
     def test_flat_shadow_flagged(self):
         with tempfile.TemporaryDirectory() as d:

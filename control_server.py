@@ -3321,6 +3321,7 @@ def api_kontroll():
         import dashboard_check
         data["dashboard_avvik"] = dashboard_check.dashboard_avvik(
             STATE_DIR, account_positions=(data.get("open_positions") or {}).get("total"))  # local files only
+        data["dashboard_merknader"] = dashboard_check.dashboard_merknader(STATE_DIR)
     except Exception:
         pass
     resp = jsonify(data)
