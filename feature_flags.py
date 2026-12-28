@@ -34,3 +34,13 @@ def enabled(control_path: Any, name: str, now: Any = None) -> bool:
     except (OSError, ValueError):
         return True
     return not (isinstance(data, dict) and data.get(name) is False)
+
+
+def explicitly_on(control_path: Any, name: str) -> bool:
+    """For flags that are OFF unless control.json says true (missing/unreadable = off)."""
+    try:
+        with open(control_path, encoding="utf-8") as fh:
+            data: Dict[str, Any] = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get(name) is True
