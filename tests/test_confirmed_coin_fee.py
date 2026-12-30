@@ -83,6 +83,16 @@ class ConfirmedCoinFeeTests(unittest.TestCase):
         row = self.report(self.roundtrip() + [self.fee(date=far)])["symbols"]["BTCUSD"]
         self.assertEqual(row["realized_state"], "INCOMPLETE")
 
+    def test_fee_price_truncated_to_cents_matches_the_lot(self):
+        rows = [self.fill("b", "buy", "100", "4.61846", 0, "UNI/USD"),
+                self.fill("s", "sell", "99.75", "5", 5, "UNI/USD"),
+                self.fee(symbol="UNIUSD", qty="-.25", price="4.61")]
+        row = self.report(rows)["symbols"]["UNIUSD"]
+        self.assertEqual(row["realized_state"], "OK")
+        # a price that is not the truncation of any buy is still unknown
+        rows[2] = self.fee(symbol="UNIUSD", qty="-.25", price="4.70")
+        self.assertEqual(self.report(rows)["symbols"]["UNIUSD"]["realized_state"], "INCOMPLETE")
+
     def test_conflicting_fee_duplicate_does_not_publish_a_number(self):
         fee = self.fee()
         for bad in (dict(fee, qty="-.003"), dict(fee, status="pending"),
