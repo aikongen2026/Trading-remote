@@ -71,6 +71,18 @@ class ConfirmedCoinFeeTests(unittest.TestCase):
         self.assertEqual(self.report(self.roundtrip() + [fee, dict(fee)])
                          ["symbols"]["BTCUSD"]["realized_gross_usd"], 9.975)
 
+    def test_fee_dated_in_eastern_time_just_after_utc_midnight_is_accepted(self):
+        # created 00:01 UTC, but Alpaca dates it in US/Eastern: previous calendar day.
+        self.day = datetime(2026, 1, 18, 0, tzinfo=UTC)
+        eastern = (self.day - timedelta(days=1)).date().isoformat()
+        row = self.report(self.roundtrip() + [self.fee(date=eastern)])["symbols"]["BTCUSD"]
+        self.assertEqual(row["realized_state"], "OK")
+        self.assertEqual(row["realized_gross_usd"], 9.975)
+        # two days off is still rejected
+        far = (self.day - timedelta(days=2)).date().isoformat()
+        row = self.report(self.roundtrip() + [self.fee(date=far)])["symbols"]["BTCUSD"]
+        self.assertEqual(row["realized_state"], "INCOMPLETE")
+
     def test_conflicting_fee_duplicate_does_not_publish_a_number(self):
         fee = self.fee()
         for bad in (dict(fee, qty="-.003"), dict(fee, status="pending"),
