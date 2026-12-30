@@ -12,6 +12,7 @@ from decimal import Decimal, InvalidOperation
 import json
 import math
 import re
+from zoneinfo import ZoneInfo
 
 WINDOW_DAYS = 7
 HISTORY_DAYS = 35
@@ -157,6 +158,15 @@ def _log_adjustment(kind, row):
         pass
 
 
+def _fee_days(stamp):
+    """Accepted CFEE `date` values for a creation time. Alpaca dates the row in
+    US/Eastern, so a fee created shortly after 00:00 UTC carries the previous UTC date."""
+    days = set()
+    for moment in (stamp, stamp.astimezone(ZoneInfo("America/New_York"))):
+        days.update((moment.date(), moment.date() + timedelta(days=1)))
+    return days
+
+
 def coin_crypto_fee(row):
     """Strict observed USD-spot coin deduction; not a cash fee or fill.
 
@@ -189,7 +199,7 @@ def coin_crypto_fee(row):
         return None
     if (qty is None or qty >= ZERO or price is None or price <= ZERO
             or amount != ZERO or stamp is None
-            or day not in (stamp.date(), stamp.date() + timedelta(days=1))):
+            or day not in _fee_days(stamp)):
         return None
     if row.get("transaction_time") not in (None, ""):
         if _date(row.get("transaction_time")) != stamp:
