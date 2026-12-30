@@ -167,6 +167,30 @@ def _fee_days(stamp):
     return days
 
 
+def _log_lot_ambiguity(symbol, fee_stamp, fee_price, order_id, candidates, buys):
+    """Diagnostic only (no ids, no amounts): why a coin fee found no unique lot."""
+    if _ADJ_LOGGED[0] >= 24:
+        return
+    _ADJ_LOGGED[0] += 1
+    try:
+        same_day = [k for k in buys if k[0] == fee_stamp.date()]
+        info = {"symbol": symbol, "n_candidates": len(candidates), "order_id_on_fee": bool(order_id),
+                "buy_buckets_same_day": len(same_day),
+                "price_matches_any_buy": any(k[1] == fee_price for k in same_day),
+                "price_matches_unlinked": (fee_stamp.date(), fee_price, "") in buys,
+                "buy_dates": sorted({str(k[0]) for k in buys}),
+                "fee_date": str(fee_stamp.date()),
+                "first_candidate_after_fee": bool(candidates) and candidates[0][0] > fee_stamp,
+                "secs_fee_minus_first": (round((fee_stamp - candidates[0][0]).total_seconds())
+                                         if candidates else None),
+                "second_candidate_not_after_fee": len(candidates) > 1 and candidates[1][0] <= fee_stamp,
+                "buy_prices_same_day": sorted({str(k[1]) for k in same_day})[:6],
+                "fee_price": str(fee_price)}
+        print("PNL_LOT_DIAG " + json.dumps(info, sort_keys=True), flush=True)
+    except Exception:
+        pass
+
+
 def coin_crypto_fee(row):
     """Strict observed USD-spot coin deduction; not a cash fee or fill.
 
@@ -554,6 +578,7 @@ def build_realized_report(activities, positions, *, asof, history_since,
                 if (not candidates or candidates[0][0] > fee_stamp
                         or (len(candidates) > 1 and candidates[1][0] <= fee_stamp)):
                     reasons[symbol].add("CRYPTO_FEE_LOT_AMBIGUOUS")
+                    _log_lot_ambiguity(symbol, fee_stamp, fee_price, order_id, candidates, buys)
                     continue
                 _, identity, qty = candidates[0]
                 if deductions[identity] + fee_qty >= qty:
