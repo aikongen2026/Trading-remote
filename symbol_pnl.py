@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+import json
 import math
 import re
 
@@ -118,6 +119,42 @@ def cash_crypto_fee(row):
         except (TypeError,ValueError):
             return False
     return True
+
+
+_ADJ_LOGGED = [0]
+
+
+def _log_adjustment(kind, row):
+    """Diagnostic only: which structural checks an unrecognised symbol-bearing
+    activity fails. Logs field presence/shape, never amounts, ids or prices."""
+    if _ADJ_LOGGED[0] >= 12:
+        return
+    _ADJ_LOGGED[0] += 1
+    try:
+        def has(k):
+            return row.get(k) not in (None, "")
+        info = {"kind": kind, "sub": str(row.get("activity_sub_type") or "")[:12],
+                "status": str(row.get("status") or "")[:12],
+                "currency": str(row.get("currency") or "")[:4],
+                "price_currency": str(row.get("price_currency") or "")[:4],
+                "asset_class": str(row.get("asset_class") or "")[:10],
+                "has": [k for k in ("id", "qty", "price", "net_amount", "created_at",
+                                    "transaction_time", "date", "order_id", "description") if has(k)],
+                "qty_sign": (_number(row.get("qty")) or ZERO) < ZERO,
+                "net_zero": _number(row.get("net_amount")) == ZERO,
+                "symbol_shape": "slash" if "/" in str(row.get("symbol") or "") else "compact"}
+        stamp, d = _date(row.get("created_at")), None
+        try:
+            d = datetime.fromisoformat(str(row.get("date"))).date()
+        except (TypeError, ValueError):
+            pass
+        info["day_minus_created"] = (d - stamp.date()).days if stamp and d else None
+        tt = _date(row.get("transaction_time"))
+        info["tt_equals_created"] = (tt == stamp) if tt and stamp else None
+        info["coin_fee_ok"] = coin_crypto_fee(row) is not None
+        print("PNL_ADJ_DIAG " + json.dumps(info, sort_keys=True), flush=True)
+    except Exception:
+        pass
 
 
 def coin_crypto_fee(row):
@@ -384,6 +421,7 @@ def build_realized_report(activities, positions, *, asof, history_since,
             if symbol:
                 symbols.add(symbol)
                 reasons[symbol].add("QUANTITY_OR_BASIS_ADJUSTMENT")
+                _log_adjustment(kind, row)
             elif (kind == "CFEE"
                   and str(row.get("asset_class") or "").lower() in {"", "crypto"}
                   and str(row.get("activity_sub_type") or "").strip().upper()
