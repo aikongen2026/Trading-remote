@@ -1184,7 +1184,16 @@ class IntelligenceEngine:
         error.provider_code = code if type(code) is int and 400 <= code <= 599 else None
         raise error
 
-    def _stock_stream_handshake(self, ws, symbols, feed):
+    def _stock_stream_quotes_on(self) -> bool:
+        """Quote ticks are ~90 % of the stock stream traffic and feed only the data-only legacy engine
+        and learning; off unless control.json has stock_stream_quotes_enabled=true. Minute bars stay on."""
+        try:
+            import feature_flags
+            return feature_flags.explicitly_on(os.path.join(self.state_dir, "control.json"), "stock_stream_quotes_enabled")
+        except Exception:
+            return False
+
+    def _stock_stream_handshake(self, ws, symbols, feed, quotes_on=True):
         """Require authentication and actual quote/bar subscriptions before reporting coverage."""
         for _ in range(3):
             messages = self._crypto_stream_messages(ws.recv())
@@ -1195,7 +1204,10 @@ class IntelligenceEngine:
                 break
         else:
             raise PermissionError("stock_stream_auth_not_confirmed")
-        ws.send(json.dumps({"action": "subscribe", "quotes": symbols, "bars": symbols}))
+        sub = {"action": "subscribe", "bars": symbols}
+        if quotes_on:
+            sub["quotes"] = symbols
+        ws.send(json.dumps(sub))
         expected = set(symbols)
         for _ in range(3):
             messages = self._crypto_stream_messages(ws.recv())
@@ -1209,8 +1221,8 @@ class IntelligenceEngine:
                     if not quotes and not bars:
                         raise RuntimeError("stock_stream_empty_subscription")
                     # Only count confirmed symbols; partial coverage is not a full connection.
-                    if quotes == expected and bars == expected:
-                        return f"CONNECTED:{len(expected)}:{feed.upper()}"
+                    if bars == expected and (quotes == expected or not quotes_on):
+                        return f"CONNECTED:{len(expected)}:{feed.upper()}" + ("" if quotes_on else ":BARS_ONLY")
                     return (f"DEGRADED:PARTIAL_SUBSCRIPTION:{len(quotes)}/{len(expected)}:"
                             f"{len(bars)}/{len(expected)}:{feed.upper()}")
         raise RuntimeError("stock_stream_subscription_not_confirmed")
@@ -1226,7 +1238,7 @@ class IntelligenceEngine:
             try:
                 headers = [f"APCA-API-KEY-ID: {self.cfg.key}", f"APCA-API-SECRET-KEY: {self.cfg.secret}"]
                 ws = websocket.create_connection(url, header=headers, timeout=20)
-                self.source_health["stock_stream"] = self._stock_stream_handshake(ws, symbols, feed)
+                self.source_health["stock_stream"] = self._stock_stream_handshake(ws, symbols, feed, self._stock_stream_quotes_on())
                 ws.settimeout(30)
                 while not self._stop.is_set():
                     try:

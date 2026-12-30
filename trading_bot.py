@@ -254,6 +254,8 @@ DEFAULT_CONTROL: Dict[str, Any] = {
     "v7_shadow_enabled": True,
     "research_worker_enabled": True,
     "ai_pilot_trial_enabled": True,
+    # Stock quote ticks on the WebSocket (traffic): OFF by default; minute bars stay on.
+    "stock_stream_quotes_enabled": False,
     "sector_confirmation_enabled": True,
     "champion_challenger_enabled": True,
     "shadow_log_interval_sec": 60,

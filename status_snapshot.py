@@ -163,6 +163,7 @@ def build(state_dir, now=None, memory=None):
     trend = _read(root / 'trend_shadow.json')
     crypto = _read(root / 'crypto_trend_paper.json')
     stock_trend = _read(root / 'stock_trend_paper.json')
+    spy_shelf = _read(root / 'spy_shelf.json')
 
     positions = {}
     for sym, row in (st.get('symbols') or {}).items():
@@ -220,6 +221,12 @@ def build(state_dir, now=None, memory=None):
                               'regime': stock_trend.get('regime'),
                               'decided_week': stock_trend.get('decided_week'),
                               'last_event': (stock_trend.get('history') or [None])[-1]} if stock_trend else None,
+        'spy_shelf': {'killed': spy_shelf.get('killed'), 'owned': spy_shelf.get('owned'),
+                      'budget_usd': spy_shelf.get('budget_usd'),
+                      'net_cash_out': _num(spy_shelf.get('net_cash_out')),
+                      'realized_usd': _num(spy_shelf.get('realized_usd')),
+                      'signal': spy_shelf.get('signal'),
+                      'last_event': (spy_shelf.get('history') or [None])[-1]} if spy_shelf else None,
         'trend_shadow': {'last': trend_hist[-1], 'days': len(trend_hist)} if trend_hist else None,
         'storage_backup': st.get('storage_backup'),
         'storage': {k: budget.get(k) for k in ('used_mb', 'remaining_mb', 'new_entries_blocked')},
@@ -274,7 +281,8 @@ def trend_weekly(state_dir):
     shadow = _read(root / 'trend_shadow.json')
     hist = shadow.get('history') or []
     out = {'stock_trend_paper': _engine_result(_read(root / 'stock_trend_paper.json')),
-           'crypto_trend_paper': _engine_result(_read(root / 'crypto_trend_paper.json'))}
+           'crypto_trend_paper': _engine_result(_read(root / 'crypto_trend_paper.json')),
+           'spy_shelf': _engine_result(_read(root / 'spy_shelf.json'))}
     if hist:
         first, last = hist[0], hist[-1]
         pct = lambda v: round((v - 1) * 100, 2) if isinstance(v, (int, float)) else None

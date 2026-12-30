@@ -429,6 +429,7 @@ def ai_training_scheduler():
     crypto_trend_reported=None
     crypto_exp_reported=None
     stock_trend_reported=None
+    spy_shelf_reported=None
     snapshot_at=-1e9
     fix_reported=None
     fee_summary_at=-1e9
@@ -510,6 +511,24 @@ def ai_training_scheduler():
                     stock_trend_reported=stt_sig
                 except Exception as exc:
                     print('STOCK_TREND_PAPER_ERROR '+type(exc).__name__,flush=True)
+                try:
+                    # S&P 500 shelf (owner decision 28 Dec 2026), Alpaca PAPER only: 20 % of the idle
+                    # cash in SPY while SPY is above its 200-day average. Own cap and own stop.
+                    import spy_shelf
+                    import trend_shadow
+                    ss_api=trading_bot.AlpacaRest(cfg)
+                    try:
+                        ss=spy_shelf.tick(trading_bot.STATE_DIR,paper=cfg.paper,
+                            trading_base=cfg.trading_base,api=ss_api,
+                            fetch=trend_shadow.alpaca_daily_fetch(cfg))
+                    finally:
+                        ss_api.s.close()
+                    ss_sig=(ss.get('state'),ss.get('signal'),tuple(ss.get('owned') or ()),ss.get('pending_orders'))
+                    if ss.get('orders_sent') or ss_sig!=spy_shelf_reported:
+                        print('SPY_SHELF '+json.dumps(ss,sort_keys=True),flush=True)
+                    spy_shelf_reported=ss_sig
+                except Exception as exc:
+                    print('SPY_SHELF_ERROR '+type(exc).__name__,flush=True)
                 try:
                     # Owner-approved one-off (13 Dec 2026): close the legacy -1 XLV short on PAPER.
                     import paper_position_fix
