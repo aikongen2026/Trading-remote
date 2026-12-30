@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 import json
 import math
 import re
@@ -565,8 +565,13 @@ def build_realized_report(activities, positions, *, asof, history_since,
             for stamp, identity, side, qty, price in rows:
                 if side == "buy" and identity in crypto_fills:
                     candidate = (stamp, identity, qty)
-                    for key in ((stamp.date(), price, ""),
-                                (stamp.date(), price, crypto_fills[identity])):
+                    # Alpaca quotes the fee reference price truncated to cents
+                    # (4.61846 -> 4.61), so also index the truncated price. Ties
+                    # still produce two candidates and stay ambiguous.
+                    cents = price.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+                    for key in {(stamp.date(), price, ""), (stamp.date(), cents, ""),
+                                (stamp.date(), price, crypto_fills[identity]),
+                                (stamp.date(), cents, crypto_fills[identity])}:
                         bucket = buys[key]
                         if len(bucket) < 2 and (not bucket or bucket[-1] != candidate):
                             bucket.append(candidate)
